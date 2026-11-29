@@ -17,6 +17,14 @@ test('cold device receives server position before native launch',()=>{const x=fi
 test('authoritative reset clears old local position',()=>{const x=fixture(),d=x.data();d.timeline.time=555;x.run(d);x.reply({t:0,p:0,op:'reset'});assert.equal(d.timeline.time,0)});
 test('waits for browser pending before resolve',()=>{const x=fixture();x.web(true);x.run(x.data());assert.equal(x.requests.length,0);x.web(false);x.tick();assert.equal(x.requests.length,1)});
 test('waits for native pending before resolve',()=>{const x=fixture();x.native(true);x.run(x.data());assert.equal(x.requests.length,0);x.native(false);x.tick();assert.equal(x.requests.length,1)});
+test('scope the native barrier to the selected card instead of unrelated queued progress',()=>{
+ const x=fixture();x.native(true);
+ x.ctx.AndroidJS.tlPendingCardOwned=(owner,card,hash)=>{
+  assert.equal(JSON.parse(owner).profile.id,'u_default');assert.equal(card,'42_tv');assert.equal(hash,'111');
+  return '{"pending":false}';
+ };
+ x.run(x.data());assert.equal(x.requests.length,1);
+});
 test('profile switch cancels an in-flight reply',()=>{const x=fixture();x.run(x.data());x.user.owner.profile.id='child';x.reply();assert.equal(x.ok,0)});
 test('navigation cancels an in-flight reply',()=>{const x=fixture();x.run(x.data());x.navigate();x.reply();assert.equal(x.ok,0)});
 test('new live playback cancels an earlier VOD reply',()=>{const x=fixture();x.run(x.data());x.run({live:true});assert.equal(x.ok,1);x.reply();assert.equal(x.ok,1)});

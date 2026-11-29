@@ -321,6 +321,19 @@ public class OpsController : BaseController
     }
 
     [HttpGet, AllowAnonymous]
+    [Route("home/ops/dvb")]
+    public ActionResult DvbStatus()
+    {
+        try
+        {
+            var data = JObject.Parse(System.IO.File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "database", "ops_dvb.json")));
+            data["stale"] = HomeDb.Now() / 1000 - ((long?)data["checked_at"] ?? 0) > 120;
+            return Json(data);
+        }
+        catch { return Json(new { state = "unknown", stale = true, issues = new[] { "Монитор тюнеров пока недоступен" } }); }
+    }
+
+    [HttpGet, AllowAnonymous]
     [Route("home/ops/status")]
     public async Task<ActionResult> Status()
     {

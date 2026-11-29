@@ -967,7 +967,13 @@
         var b=window.__home_tl_barrier&&window.__home_tl_barrier(target.c);
         if(!b||!b.ready)return false;
         if(window.__homeTlQ&&window.__homeTlQ.pending&&window.__homeTlQ.pending(target.c)){window.__homeTlQ.flush();return false;}
-        if(window.AndroidJS){var native=JSON.parse(AndroidJS.tlPendingOwned(own));if(native.error)throw Error(native.error);if(native.pending)return false;}
+        if(window.AndroidJS){
+          var result=typeof AndroidJS.tlPendingCardOwned==='function'
+            ? AndroidJS.tlPendingCardOwned(own,target.c,String(target.h)) : AndroidJS.tlPendingOwned(own);
+          var native=JSON.parse(result);
+          if(native.error)throw Error(native.error);
+          if(native.pending)return false;
+        }
         return true;
       }
       function poll() {

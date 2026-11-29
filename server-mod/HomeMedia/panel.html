@@ -492,6 +492,29 @@
     var cm = o.channel_manager || {};
     box.appendChild(kv('Lampac', el('span', { text: 'версия ' + (o.version || '—') })));
     box.appendChild(kv('Channel Manager', badge(cm.ok ? 'отвечает · ' + cm.ms + ' мс' : 'не отвечает', cm.ok ? 'ok' : 'bad')));
+    var dvbBox = el('div'); box.appendChild(dvbBox);
+    (function refreshDvb() {
+      if (!document.body.contains(dvbBox)) return;
+      api('/home/ops/dvb').then(function (r) {
+        if (!document.body.contains(dvbBox)) return;
+        dvbBox.textContent = '';
+        var d = r.ok && r.json, fresh = d && !d.stale && Date.now() / 1000 - (d.checked_at || 0) <= 120;
+        if (!fresh) {
+          dvbBox.appendChild(kv('Спутниковые тюнеры', badge('нет свежих данных монитора', 'warn')));
+          return;
+        }
+        var adapters = d.dvb_adapters || [], access = d.dvb_access || [];
+        ['TBS 6902 · вход 1', 'TBS 6902 · вход 2', 'Montage DS3000'].forEach(function (name, n) {
+          var present = adapters.indexOf(n) >= 0, allowed = access.indexOf(n + ' ok') >= 0;
+          dvbBox.appendChild(kv(name + ' · adapter' + n, badge(!present ? 'не обнаружен' : allowed ? 'обнаружен · доступ есть' : 'нет доступа Tvheadend', present && allowed ? 'ok' : 'bad')));
+        });
+        dvbBox.appendChild(kv('Драйвер TBS после обновления ядра', badge(d.tbs_ready_for_latest_kernel ? 'готов · ' + d.latest_installed_kernel : 'требуется сборка · ' + d.latest_installed_kernel, d.tbs_ready_for_latest_kernel ? 'ok' : 'bad')));
+        (d.issues || []).forEach(function (issue) { dvbBox.appendChild(el('p', { class: 'muted', text: issue })); });
+        dvbBox.appendChild(el('p', { class: 'muted', text: 'Проверено: ' + new Date(d.checked_at * 1000).toLocaleString('ru') + '. Обновление каждые 30 секунд. Обнаружение тюнера не подтверждает спутниковый сигнал.' }));
+      }).catch(function () {
+        if (document.body.contains(dvbBox)) { dvbBox.textContent = ''; dvbBox.appendChild(kv('Спутниковые тюнеры', badge('монитор недоступен', 'warn'))); }
+      }).then(function () { if (document.body.contains(dvbBox)) setTimeout(refreshDvb, 30000); });
+    })();
     box.appendChild(kv('Последняя очистка памяти', el('span', { text: o.last_clean })));
     box.appendChild(kv('Обмен с Кинопабом', el('span', { text: o.bridge_result || '—' })));
     box.appendChild(kv('Закладки → «Мои фильмы»', el('span', { text: o.import_result || '—' })));

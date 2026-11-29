@@ -27,6 +27,7 @@ object Prefs {
     private const val APP_URL = "url"
     private const val APP_URL_HISTORY = "lampa_history"
     private const val APP_PLAYER = "player"
+    private const val TORRENT_PLAYER = "torrent_player"
     private const val IPTV_PLAYER = "iptv_player"
     private const val PLAYER_KEEP_CONN_KEY = "player_keep_connection"
     private const val KODI_PLAYLIST_ENABLED_KEY = "kodi_playlist_enabled"
@@ -72,6 +73,10 @@ object Prefs {
     var Context.appPlayer: String?
         get() = appPrefs.getString(top.rootu.lampa.ProfileRuntime.scopeKey(APP_PLAYER), "")
         set(player) = appPrefs.edit { putString(top.rootu.lampa.ProfileRuntime.scopeKey(APP_PLAYER), player) }
+
+    var Context.torrentPlayer: String?
+        get() = appPrefs.getString(TORRENT_PLAYER, "")
+        set(player) = appPrefs.edit { putString(TORRENT_PLAYER, player) }
 
     var Context.tvPlayer: String?
         get() = appPrefs.getString(IPTV_PLAYER, "")

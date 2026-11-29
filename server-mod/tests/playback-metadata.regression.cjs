@@ -83,10 +83,31 @@ test('wrestling progress cannot inherit an unrelated open movie',()=>{
 });
 
 test('anime opened above an unrelated card retains its own episode identity',()=>{
-  const text=fs.readFileSync(path.join(root,'anime.js'),'utf8'),begin=text.indexOf('  function play(d, s, idx)'),end=text.indexOf('  // ---------- меню:',begin);let data;
+  const text=fs.readFileSync(path.join(root,'anime.js'),'utf8'),begin=text.indexOf('  function voiceLine('),end=text.indexOf('  // ---------- меню:',begin);
+  const norm=text.match(/^  function normV\(x\).*$/m)[0];
+  let data;
   const active={card:{id:11,title:'Unrelated'}};
   const ctx={window:{},BASE:'http://fixture',$:{extend:Object.assign},localStorage:{getItem:()=>null},api(){},epLabel:()=> 'Episode',Lampa:{Activity:{active:()=>active},Timeline:{view:h=>({hash:h})},Player:{play:d=>data=d,playlist(){}}}};
-  vm.createContext(ctx);vm.runInContext(text.slice(begin,end),ctx);
-  ctx.play({tmdb:42,media:'tv',card:'42_tv',orig:'Anime title'},{season:2,source:'AL',release:7,voice:'Voice',episodes:[{hash:'9876',url:'/anime/play?ep=1',n:3}]},0);
+  const stored={hash:'9876',time:1850,percent:100};
+  ctx.Lampa.Timeline.view=()=>stored;
+  vm.createContext(ctx);vm.runInContext(norm+'\n'+text.slice(begin,end),ctx);
+  ctx.play({tmdb:42,media:'tv',card:'42_tv',orig:'Anime title'},{season:2,source:'AL',release:7,voice:'Voice',episodes:[{hash:'9876',url:'/anime/play?ep=1',n:3}]},0,true);
+  assert.equal(data.timeline.time,0);assert.equal(stored.time,1850);
   const r=fixture(active,data);const meta=JSON.parse(r.tl_meta)[0];assert.equal(meta.id,'tv-42-s2e3');assert.equal(meta.c,'42_tv');assert.equal(r.audio_key,'42_tv');assert.equal(r.card.id,42);
+});
+
+test('paused KinoPub reports a position once with the time it was sampled',()=>{
+  const text=fs.readFileSync(path.join(root,'kinopub.js'),'utf8');
+  const from=text.indexOf('  function samplePosition()'), to=text.indexOf('\n  //',text.indexOf('    postTl(rows);',from));
+  const rows=[];
+  let now=100000,position=120;
+  const ctx={Date:{now:()=>now},posState:{tmdb:42,seen:{}},
+    Lampa:{Player:{playdata:()=>({kp:{hash:'12345',season:1,video:1},timeline:{time:position,duration:1000}})}},
+    postTl:batch=>rows.push(...batch)};
+  vm.createContext(ctx);vm.runInContext(text.slice(from,to),ctx);
+  ctx.samplePosition();now+=1000;ctx.pushPositions();
+  now+=60000;ctx.samplePosition();ctx.pushPositions();
+  assert.equal(rows.length,1);assert.equal(rows[0].watched_at,100000);
+  position=121;ctx.samplePosition();ctx.pushPositions();
+  assert.equal(rows.length,2);assert.equal(rows[1].position,121);
 });

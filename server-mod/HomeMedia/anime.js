@@ -183,7 +183,10 @@
       if (u.charAt(0) === '/') u = BASE + u + (mh > 0 ? '&h=' + mh : '');      // поток AnimeLib выбирается сервером по профилю устройства
       var q = src.quality || '';
       var entry = { title: epLabel(d, src, e), url: u, season: src.season, episode: e.n, timeline: Lampa.Timeline.view(e.hash), hs: { src: 'anime', release: src.release, season: src.season, ep: e.n, voice: src.voice || '', q: /2160/.test(q) ? '4K' : /1080/.test(q) ? 'FHD' : /720/.test(q) ? 'HD' : '' } };
-      if (restart && e === wanted) entry.home_start_mode = 'restart';
+      if (restart && e === wanted) {
+        entry.home_start_mode = 'restart';
+        entry.timeline = $.extend({}, entry.timeline, { time: 0, percent: 0 });
+      }
       playlist.push(entry);
       if (e === wanted) start = playlist.length - 1;
     });

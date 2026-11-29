@@ -532,11 +532,15 @@
     try {
       var cur = Lampa.Player.playdata();
       if (cur && cur.kp && cur.timeline && cur.timeline.time > 1) {
+        var position = Math.round(cur.timeline.time);
+        var previous = posState.seen[cur.kp.hash];
+        if (previous && previous.time === position) return;
         posState.seen[cur.kp.hash] = {
           kp: cur.kp,
-          time: Math.round(cur.timeline.time),
+          time: position,
           duration: Math.round(cur.timeline.duration || 0),
-          percent: cur.timeline.percent || 0
+          percent: cur.timeline.percent || 0,
+          sampledAt: Date.now()
         };
       }
     } catch (e) {}
@@ -558,7 +562,7 @@
         position: r.time,
         duration: r.duration,
         percent: Math.round(pct * 10) / 10,
-        watched_at: Date.now()
+        watched_at: r.sampledAt
       });
     });
     if (!rows.length) return;
@@ -743,7 +747,10 @@
         }
         var name = season ? title + ' · S' + season + 'E' + v.number + (v.title ? ' · ' + splitTitle(v.title).ru : '') : (v.title ? title + ' · ' + v.title : title);
         var entry = { title: name, url: url, timeline: tl, hls_type: 'hlsjs', kp: { item: item.id, season: season, video: v.number, hash: hash, native: hasNativeKey(item, season, row.count) }, hs: { src: 'kinopub', item: item.id, season: season || 0, ep: v.number, q: qLab } };
-        if (restart && row === wanted) entry.home_start_mode = 'restart';
+        if (restart && row === wanted) {
+          entry.home_start_mode = 'restart';
+          entry.timeline = $.extend({}, entry.timeline, { time: 0, percent: 0 });
+        }
         playlist.push(entry);
         if (row === wanted) start = playlist.length - 1;
       });

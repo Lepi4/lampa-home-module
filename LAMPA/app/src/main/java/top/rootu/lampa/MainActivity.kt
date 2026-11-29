@@ -122,6 +122,7 @@ import top.rootu.lampa.helpers.Prefs.migrate
 import top.rootu.lampa.helpers.Prefs.schdToRemove
 import top.rootu.lampa.helpers.Prefs.thrwToRemove
 import top.rootu.lampa.helpers.Prefs.tvPlayer
+import top.rootu.lampa.helpers.Prefs.torrentPlayer
 import top.rootu.lampa.helpers.Prefs.urlHistory
 import top.rootu.lampa.helpers.Prefs.viewToRemove
 import top.rootu.lampa.helpers.Prefs.wathToAdd
@@ -2586,12 +2587,14 @@ class MainActivity : BaseActivity(),
         finishAffinity() // exitProcess(1)
     }
 
-    fun setPlayerPackage(packageName: String, isIPTV: Boolean) {
-        SELECTED_PLAYER = packageName.lowercase(Locale.getDefault())
-        if (isIPTV)
-            tvPlayer = SELECTED_PLAYER!!
-        else
-            appPlayer = SELECTED_PLAYER!!
+    fun setPlayerPackage(packageName: String, isIPTV: Boolean, isTorrent: Boolean = false) {
+        val selected = packageName.lowercase(Locale.ROOT)
+        SELECTED_PLAYER = selected
+        when {
+            isIPTV -> tvPlayer = selected
+            isTorrent -> torrentPlayer = selected
+            else -> appPlayer = selected
+        }
     }
 
     @SuppressLint("InflateParams")
@@ -2997,7 +3000,7 @@ class MainActivity : BaseActivity(),
             val isIPTV = jsonObject.optBoolean("iptv", false)
             val isLIVE = jsonObject.optBoolean("need_check_live_stream", false)
             val isContinueWatch = jsonObject.optBoolean("from_state", false)
-            // «Штатный» плеер Lampa (home_player=true) и ТВ — наш встроенный; «Android» — внешний (VIMU, если установлен)
+            // «Android» открывает выбор внешнего плеера, если для этого режима ещё нет назначения.
             // Media Center: страница Lampa сообщает свои настройки плеера (AndroidJS.mcPlayerPrefs); если страница не пометила запуск сама,
             // решаем по ним: «встроенный» (не «android») — наш плеер без диалога; «android» — внешний с выбором
             val isTorrentLaunch = jsonObject.has("torrent_hash") || Regex("/stream[/?].*[?&]link=").containsMatchIn(videoUrl)
@@ -3007,11 +3010,14 @@ class MainActivity : BaseActivity(),
                     Log.i(TAG, "mc плеер: torrent=$isTorrentLaunch pref=$pref url=${videoUrl.take(60)}")
                     pref.isNotEmpty() && pref != "android"
                 } else false
-            val selectedPlayer = if(jsonObject.optString("home_source")=="lift" || (ProfileRuntime.enabled()&&ProfileRuntime.isChild())) packageName else launchPlayer.takeIf { it.isNotBlank() }
-                ?: (if (isIPTV || isLIVE) tvPlayer else appPlayer).takeIf { !it.isNullOrBlank() }
-                ?: (if (isIPTV || isLIVE || homePlayer) null else listOf("net.gtvbox.videoplayer", "net.gtvbox.vimuhd")
-                    .firstOrNull { pkg -> try { packageManager.getPackageInfo(pkg, 0); true } catch (_: Exception) { false } })
-                ?: packageName
+            val selectedPlayer = when {
+                jsonObject.optString("home_source") == "lift" || (ProfileRuntime.enabled() && ProfileRuntime.isChild()) -> packageName
+                launchPlayer.isNotBlank() -> launchPlayer
+                isIPTV || isLIVE -> tvPlayer.takeUnless { it.isNullOrBlank() } ?: packageName
+                homePlayer -> packageName
+                isTorrentLaunch -> torrentPlayer.takeUnless { it.isNullOrBlank() }
+                else -> appPlayer.takeUnless { it.isNullOrBlank() }
+            }
             val videoTitle =
                 jsonObject.optString("title", if (isIPTV) "LAMPA TV" else "LAMPA video")
             // The card sent with the play request names this video; the stored activity is only as
@@ -3120,7 +3126,7 @@ class MainActivity : BaseActivity(),
                     } else {
                         // Show player selection dialog
                         Log.i(TAG, "runPlayer: ДИАЛОГ выбора плеера: selected='$selectedPlayer' homePlayer=$homePlayer доступно=${availablePlayers.map { p -> p.activityInfo.packageName }}")
-                        showPlayerSelectionDialog(availablePlayers, jsonObject, isIPTV)
+                        showPlayerSelectionDialog(availablePlayers, jsonObject, isIPTV || isLIVE, isTorrentLaunch)
                     }
                 }
             }
@@ -4248,7 +4254,8 @@ class MainActivity : BaseActivity(),
     private fun showPlayerSelectionDialog(
         players: List<ResolveInfo>,
         jsonObject: JSONObject,
-        isIPTV: Boolean
+        isIPTV: Boolean,
+        isTorrent: Boolean
     ) {
         val mainActivity = this
         val listAdapter = AppListAdapter(mainActivity, players)
@@ -4264,7 +4271,7 @@ class MainActivity : BaseActivity(),
             val selectedPlayer = listAdapter.getItemPackage(which)
 
             if (setDefaultPlayer) {
-                setPlayerPackage(selectedPlayer, isIPTV)
+                setPlayerPackage(selectedPlayer, isIPTV, isTorrent)
             }
 
             dialog.dismiss()

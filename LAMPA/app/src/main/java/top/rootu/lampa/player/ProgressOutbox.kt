@@ -257,12 +257,23 @@ object ProgressOutbox {
         return ok
     }
 
-    fun pendingFor(base: String, profile: String): Boolean = synchronized(lock) {
+    private val movieIdentity = Regex("movie-([0-9]+)")
+    private val episodeIdentity = Regex("tv-([0-9]+)-s[0-9]+e[0-9]+")
+
+    fun pendingFor(base: String, profile: String, card: String?, hash: String?): Boolean = synchronized(lock) {
         val q=load()
         if(unreadable) return@synchronized true
         for(k in q.keys()) {
             val r=q.optJSONObject(k)?:continue
-            if(r.optString("_base")==base && r.optString("_profile","u_default")==profile) return@synchronized true
+            if (r.optString("_base") != base || r.optString("_profile","u_default") != profile) continue
+            if (card == null) return@synchronized true
+            val rowCard = r.optString("c").ifBlank { r.optString("card") }.ifBlank {
+                val id = r.optString("id")
+                movieIdentity.matchEntire(id)?.let { "${it.groupValues[1]}_movie" }
+                    ?: episodeIdentity.matchEntire(id)?.let { "${it.groupValues[1]}_tv" }.orEmpty()
+            }
+            if (rowCard == card || (rowCard.isBlank() && r.optString("h").ifBlank { r.optString("hash") } == hash))
+                return@synchronized true
         }
         false
     }
@@ -333,27 +344,32 @@ object ProgressOutbox {
                     val src = snapshot.getJSONObject(k)
                     rows.put(JSONObject(src.toString()).apply { remove("_base"); remove("_n"); remove("_t"); remove("ended"); remove("_owner"); remove("_profile"); remove("origin_unknown"); remove("_resume_n") })
                 }
-                var code: Int
-                val acked = HashMap<String, JSONObject>()          // "h|event" -> статус из ответа сервера
-                try {
-                    val c = URL("$base/home/tl/set").openConnection() as HttpURLConnection
-                    c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 5000; c.readTimeout = 10000
-                    c.setRequestProperty("Content-Type", "application/json")
-                    val grant=owner?.optString("progress_grant").orEmpty()
-                    if(grant.isNotBlank() && rows.let { a -> (0 until a.length()).all { a.getJSONObject(it).optString("op") in listOf("progress","completed") } }) c.setRequestProperty("X-Home-Progress",grant)
-                    else owner?.optString("token")?.takeIf { it.isNotBlank() }?.let { c.setRequestProperty("X-Home-Session",it) }
-                    c.outputStream.use { it.write(JSONObject().put("rows", rows).toString().toByteArray()) }
-                    code = c.responseCode
-                    val body = try { (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: "" } catch (_: Exception) { "" }
-                    val jb = try { JSONObject(body) } catch (_: Exception) { null }
-                    jb?.optJSONArray("results")?.let { ra ->
-                        for (i in 0 until ra.length()) {
-                            val o = ra.optJSONObject(i) ?: continue
-                            acked[o.optString("h") + "|" + (if (o.isNull("event")) "" else o.optString("event"))] = o
-                        }
+                val grant = owner?.optString("progress_grant").orEmpty()
+                val useGrant = grant.isNotBlank() && (0 until rows.length()).all {
+                    rows.getJSONObject(it).optString("op") in listOf("progress", "completed")
+                }
+                val body = JSONObject().put("rows", rows).toString().toByteArray(Charsets.UTF_8)
+                val header = if (useGrant) "X-Home-Progress" else "X-Home-Session"
+                val credential = if (useGrant) grant else owner?.optString("token").orEmpty()
+                var (code, response) = sendBatch(base, body, header, credential)
+                if (code == 401) {
+                    val fresh = top.rootu.lampa.ProfileRuntime.ownerFor(base)
+                    val token = fresh?.optString("token").orEmpty()
+                    if (fresh?.optJSONObject("profile")?.optString("id") == profile &&
+                        token.isNotBlank() && (useGrant || token != credential)) {
+                        // The same event and timestamp must survive an authentication retry.
+                        val retry = sendBatch(base, body, "X-Home-Session", token)
+                        code = retry.first
+                        response = retry.second
                     }
-                    c.disconnect()
-                } catch (_: Exception) { code = -1 }
+                }
+                val acked = HashMap<String, JSONObject>()
+                response?.optJSONArray("results")?.let { results ->
+                    for (i in 0 until results.length()) {
+                        val row = results.optJSONObject(i) ?: continue
+                        acked[row.optString("h") + "|" + (if (row.isNull("event")) "" else row.optString("event"))] = row
+                    }
+                }
                 if (code != 200) DLog.log("w", "outbox_http", if (code == -1) "no_connection" else code.toString(), "rows=" + rows.length())
 
                 synchronized(lock) {
@@ -389,6 +405,30 @@ object ProgressOutbox {
         }
         checkWaiters()
         if (again) scheduleRetry() else retryMs = 15_000L
+    }
+
+    private fun sendBatch(base: String, body: ByteArray, header: String, credential: String): Pair<Int, JSONObject?> {
+        val connection = try { URL("$base/home/tl/set").openConnection() as HttpURLConnection }
+            catch (_: Exception) { return -1 to null }
+        return try {
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.connectTimeout = 5000
+            connection.readTimeout = 10000
+            connection.setRequestProperty("Content-Type", "application/json")
+            if (credential.isNotBlank()) connection.setRequestProperty(header, credential)
+            connection.outputStream.use { it.write(body) }
+            val code = connection.responseCode
+            val response = runCatching {
+                val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                stream?.bufferedReader()?.use { JSONObject(it.readText()) }
+            }.getOrNull()
+            code to response
+        } catch (_: Exception) {
+            -1 to null
+        } finally {
+            connection.disconnect()
+        }
     }
 
     private fun compactResume(row: JSONObject): Boolean {

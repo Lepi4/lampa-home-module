@@ -240,11 +240,18 @@ class HomePlayerActivity : Activity() {
     }
 
     private fun tlRemember() {
-        if (!::player.isInitialized) return
+        if (!::player.isInitialized || tlMeta == null || live || errored) return
         val i = player.currentMediaItemIndex
+        val position = player.currentPosition.coerceAtLeast(0)
+        if (i !in tlPos) {
+            val tracks = player.currentTracks
+            val audioOnly = tracks.isTypeSelected(C.TRACK_TYPE_AUDIO) &&
+                tracks.groups.none { it.type == C.TRACK_TYPE_VIDEO }
+            if (position == 0L || !player.isPlaying || (!firstFrameSeen && !audioOnly)) return
+        }
         val d = player.duration
         if (d != C.TIME_UNSET && d > 0) tlDur[i] = d
-        tlPos[i] = player.currentPosition.coerceAtLeast(0)
+        tlPos[i] = position
     }
 
     // Откуда запущено воспроизведение, для журнала: хост:порт и первый сегмент пути (без адреса целиком и параметров), плюс тип файла/потока
@@ -295,7 +302,6 @@ class HomePlayerActivity : Activity() {
 
     // idxs — элементы для отправки; ended — серия закончилась целиком (автопереход или конец списка)
     private fun tlSend(idxs: List<Int>, ended: Boolean, force: Boolean = false) {
-        if (liftSource && !firstFrameSeen) return // A failed preflight is not a new viewing position.
         val meta = tlMeta ?: return
         val base = homeBase.ifBlank { return }
         val rows = JSONArray()
@@ -309,7 +315,7 @@ class HomePlayerActivity : Activity() {
                 ?.takeIf { it > 0 }
             if (!force && durKnown == null) continue
             val dur = durKnown ?: 0L
-            val pos = if (ended && dur > 0) dur else (tlPos[i] ?: if (force) 0L else continue)
+            val pos = if (ended && dur > 0) dur else (tlPos[i] ?: continue)
             if (dur > 0) { tlDur[i] = dur; if (ended) tlPos[i] = pos }
             if (!force && pos < 5_000 && !ended) continue
             // неподвижная позиция — не новое действие, даже при закрытии/уходе в фон (force): иначе плеер, забытый на паузе, перетирает чужой просмотр новой датой
@@ -1121,6 +1127,7 @@ class HomePlayerActivity : Activity() {
                 ui.post {
                     if (finished) return@post
                     if (frameGate.onFrame(key, output)) {
+                        if (eventTime.windowIndex == player.currentMediaItemIndex) tlRemember()
                         liveRetry.reset()
                         frameWatchdogHits = 0
                         ui.removeCallbacks(delayedSpinner)
@@ -1224,7 +1231,10 @@ class HomePlayerActivity : Activity() {
         if (!live && tlMeta != null && homeBase.isNotBlank()) { tlCur = startIndex; ui.postDelayed(tlTick, 10_000) }
         if (!live && audioKey.isNotBlank() && homeBase.isNotBlank()) { loadAudioMemory(); loadViewMemory() }
         player.addListener(object : Player.Listener {
-            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) { if (!liftSource) applyAudioMemory(); applyTextMemory(); if (!liftSource) applyDefaultQuality() }
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                if (!liftSource) applyAudioMemory()
+                applyTextMemory(); if (!liftSource) applyDefaultQuality()
+            }
 
             override fun onPlaybackStateChanged(state: Int) {
                 statusView.text = if (state == Player.STATE_BUFFERING && !live) "Загрузка…" else ""
@@ -1260,6 +1270,7 @@ class HomePlayerActivity : Activity() {
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) tlRemember()
                 playBtn.text = if (isPlaying) "⏸" else "▶"
                 ui.removeCallbacks(hideOverlay)
                 // пошло воспроизведение — панель прячется через несколько секунд
@@ -2527,8 +2538,10 @@ class HomePlayerActivity : Activity() {
                 completed -> res.putExtra("end_by", "playback_completion")
                 else -> {
                     res.putExtra("end_by", "user")
-                    res.putExtra("position", pos.toInt())
-                    res.putExtra("duration", dur.toInt())
+                    if (tlMeta == null || tlCur in tlPos || extHandoff) {
+                        res.putExtra("position", pos.toInt())
+                        res.putExtra("duration", dur.toInt())
+                    }
                     if (extHandoff) {
                         res.putExtra("open_external", true)
                         res.putExtra("ext_audio_label", extAudioLabel)

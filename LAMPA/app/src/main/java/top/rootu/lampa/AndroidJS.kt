@@ -249,7 +249,17 @@ class AndroidJS(private val mainActivity: MainActivity, private val browser: Bro
 
     @JavascriptInterface
     @org.xwalk.core.JavascriptInterface
-    fun tlPendingOwned(context: String): String {
+    fun tlPendingOwned(context: String): String = tlPendingOwned(context, null, null)
+
+    @JavascriptInterface
+    @org.xwalk.core.JavascriptInterface
+    fun tlPendingCardOwned(context: String, card: String, hash: String): String {
+        if (!Regex("[0-9]+_(tv|movie)").matches(card) || hash.isBlank())
+            return JSONObject().put("error", "bad_playback_identity").toString()
+        return tlPendingOwned(context, card, hash)
+    }
+
+    private fun tlPendingOwned(context: String, card: String?, hash: String?): String {
         return try {
             val owner=JSONObject(context)
             val current=top.rootu.lampa.ProfileRuntime.snapshot()
@@ -260,7 +270,7 @@ class AndroidJS(private val mainActivity: MainActivity, private val browser: Bro
                 return JSONObject().put("error","owner_changed").toString()
             top.rootu.lampa.player.ProgressOutbox.init(mainActivity)
             val profile=owner.optJSONObject("profile")?.optString("id").orEmpty().ifBlank{"u_default"}
-            val pending=top.rootu.lampa.player.ProgressOutbox.pendingFor(base,profile)
+            val pending=top.rootu.lampa.player.ProgressOutbox.pendingFor(base,profile,card,hash)
             if(pending)top.rootu.lampa.player.ProgressOutbox.flush(base)
             JSONObject().put("pending",pending).toString()
         } catch (_: Exception) {JSONObject().put("error","queue_unavailable").toString()}
@@ -475,6 +485,7 @@ class AndroidJS(private val mainActivity: MainActivity, private val browser: Bro
     fun clearDefaultPlayer() {
         mainActivity.runOnUiThread {
             mainActivity.setPlayerPackage("", false)
+            mainActivity.setPlayerPackage("", false, isTorrent = true)
             mainActivity.setPlayerPackage("", true)
             App.toast(R.string.select_player_reset)
         }
