@@ -26,9 +26,29 @@ public class ServiceControl : BaseController
     [HttpGet,AllowAnonymous,Route("home/health")]
     public ActionResult Health()
     {
-        try { HomeDb.With(c=>HomeDb.Query(c,"SELECT 1"));return J(new{ok=true,module="HomeMedia",profiles=Profiles.Enabled}); }
+        try
+        {
+            HomeDb.With(c=>HomeDb.Query(c,"SELECT 1"));
+            return J(new { ok = true, module = "HomeMedia", profiles = Profiles.Enabled, tmdb = ReadTmdbHealth() });
+        }
         catch { return J(new{ok=false},503); }
     }
+    static object ReadTmdbHealth()
+    {
+        try
+        {
+            var path = Path.Combine(Directory.GetCurrentDirectory(), "database", "tmdb-health.json");
+            var snapshot = JObject.Parse(System.IO.File.ReadAllText(path));
+            long age = HomeDb.Now() / 1000 - ((long?)snapshot["checked_at"] ?? 0);
+            return new
+            {
+                ok = age >= 0 && age <= 300 && (bool?)snapshot["ok"] == true,
+                stale = age < 0 || age > 300
+            };
+        }
+        catch { return null; }
+    }
+
     [HttpGet,AllowAnonymous,Route("home/admin/services")]
     public ActionResult State()
     {

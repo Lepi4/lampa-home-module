@@ -1282,6 +1282,10 @@
     }, 8000);
   })();
 
+  function canonicalTmdbImageUrl(url) {
+    return url.replace(/(\/tmdb\/img\/t\/p\/[^/?#]+)\/{2,}/, '$1/');
+  }
+
   // ---------- автоповтор постеров ----------
   // Картинка с сервера не загрузилась (сервер перезапускался, сеть мигнула) — Lampa сама её не перезапрашивает и на постере остаётся
   // подпись с адресом. Перезапрашиваем через 1,5 / 4 / 9 секунд.
@@ -1296,7 +1300,7 @@
         if (src.indexOf('/tmdb/img/') < 0) return;
         var n = parseInt(t.getAttribute('data-home-try') || '0', 10);
         if (n >= 3) return;
-        t.setAttribute('data-home-src', src.split('?')[0]);
+        t.setAttribute('data-home-src', canonicalTmdbImageUrl(src.split('?')[0]));
         t.setAttribute('data-home-try', String(n + 1));
         setTimeout(function () {
           if (!document.body.contains(t)) return;
@@ -1318,7 +1322,10 @@
       var probe = new Image(), done = false;
       var enable = function () {
         if (done) return; done = true;
-        Lampa.TMDB.image = function (u) { u = String(u == null ? '' : u); return BASE + '/tmdb/img/' + u.replace(/^\/+/, ''); };
+        Lampa.TMDB.image = function (u) {
+          u = String(u == null ? '' : u);
+          return canonicalTmdbImageUrl(BASE + '/tmdb/img/' + u.replace(/^\/+/, ''));
+        };
         Lampa.TMDB.api = function (u) { u = String(u == null ? '' : u); return BASE + '/tmdb/api/3/' + u.replace(/^\/+/, ''); };
       };
       probe.onload = enable;

@@ -1,0 +1,32 @@
+rest:
+  - resource: http://LAMPAC_SERVER:9118/home/health
+    scan_interval: 30
+    timeout: 8
+    binary_sensor:
+      - name: Lampac TMDB
+        unique_id: lampac_tmdb
+        value_template: "{{ value_json.ok and value_json.tmdb is mapping and value_json.tmdb.ok }}"
+
+automation:
+  - id: lampac_tmdb_issue_notification
+    alias: Lampac TMDB — сбой
+    triggers:
+      - trigger: template
+        value_template: "{{ not is_state('binary_sensor.lampac_tmdb', 'on') }}"
+        for: "00:02:00"
+    actions:
+      - action: persistent_notification.create
+        data:
+          notification_id: lampac_tmdb
+          title: Lampac — сбой TMDB
+          message: Home Assistant не получает подтверждение работы карточек, постеров или маршрута TMDB.
+  - id: lampac_tmdb_recovery_notification
+    alias: Lampac TMDB — восстановление
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.lampac_tmdb
+        to: "on"
+    actions:
+      - action: persistent_notification.dismiss
+        data:
+          notification_id: lampac_tmdb
