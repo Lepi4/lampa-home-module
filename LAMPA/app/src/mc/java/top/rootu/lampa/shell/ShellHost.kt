@@ -761,6 +761,9 @@ class ShellHost(private val a: MainActivity) : McHostApi {
         @JavascriptInterface fun vimuProgressRequested(): Boolean =
             top.rootu.lampa.player.ViMuSessionReader.requested(a)
 
+        @JavascriptInterface fun hasVimuProgressAccess(): Boolean =
+            top.rootu.lampa.player.ViMuSessionReader.hasAccess(a)
+
         @JavascriptInterface fun setVimuProgress(enabled: Boolean) =
             top.rootu.lampa.player.ViMuSessionReader.setRequested(a, enabled)
 
@@ -769,11 +772,26 @@ class ShellHost(private val a: MainActivity) : McHostApi {
 
         @JavascriptInterface fun vimuProgressSettings() {
             a.runOnUiThread {
-                try { a.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
-                catch (_: android.content.ActivityNotFoundException) {
-                    settings()
-                    top.rootu.lampa.App.toast("Найдите «Доступ к уведомлениям» в настройках Android", true)
+                val component = top.rootu.lampa.player.ViMuSessionReader.listenerComponent(a).flattenToString()
+                val intents = mutableListOf<Intent>()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    intents.add(Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
+                        .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, component))
                 }
+                intents.add(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                for (intent in intents) {
+                    try {
+                        a.startActivity(intent)
+                        return@runOnUiThread
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        // Some Android TV firmware versions ship neither Settings activity.
+                    } catch (_: SecurityException) {
+                        // Try the list if the details screen is private.
+                    }
+                }
+                val shellComponent = component.replace("$", "\\$")
+                val command = "adb shell 'cmd notification allow_listener $shellComponent 0'"
+                js("window.__mc && window.__mc.vimuAccessUnavailable(${JSONObject.quote(command)})")
             }
         }
 

@@ -18,7 +18,7 @@ internal class ViMuSessionReader(private val context: Context) {
 
     fun read(packageName: String, after: Long): Sample? {
         val manager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
-        val component = ComponentName(context, Listener::class.java)
+        val component = listenerComponent(context)
         return try {
             manager.getActiveSessions(component).filter { it.packageName == packageName }.mapNotNull { controller ->
                 val state = controller.playbackState ?: return@mapNotNull null
@@ -40,6 +40,7 @@ internal class ViMuSessionReader(private val context: Context) {
         private const val DISABLED_FOR_INSTALL = "disabled_for_install"
         private const val PROMPTED_FOR_INSTALL = "prompted_for_install"
         private val packages = listOf("net.gtvbox.videoplayer", "net.gtvbox.vimuhd", "net.gtvbox.vimu")
+        fun listenerComponent(context: Context) = ComponentName(context, Listener::class.java)
 
         private fun preferences(context: Context) =
             context.getSharedPreferences("vimu_progress", Context.MODE_PRIVATE)
@@ -64,7 +65,7 @@ internal class ViMuSessionReader(private val context: Context) {
         fun hasAccess(context: Context): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return false
             val manager = context.getSystemService(NotificationManager::class.java)
-            return manager?.isNotificationListenerAccessGranted(ComponentName(context, Listener::class.java)) == true
+            return manager?.isNotificationListenerAccessGranted(listenerComponent(context)) == true
         }
 
         fun enabled(context: Context): Boolean = requested(context) && hasAccess(context)

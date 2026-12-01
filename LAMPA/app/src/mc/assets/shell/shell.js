@@ -1197,6 +1197,22 @@
     menuShow('Разрешения Лампы', permissions);
   }
 
+  function openVimuProgress() {
+    var requested = MC.vimuProgressRequested();
+    var hasAccess = MC.hasVimuProgressAccess();
+    var options = [[hasAccess ? 'Управлять доступом Android' : 'Разрешить доступ к уведомлениям',
+      'Нужен для сохранения позиции во время просмотра', function () { MC.vimuProgressSettings(); }]];
+    options.push([requested ? 'Выключить сбор прогресса' : 'Включить сбор прогресса',
+      requested ? 'Сохранять позицию при обычном выходе из ViMu' : 'Сохранять позицию во время просмотра', function () {
+        MC.setVimuProgress(!requested);
+        openVimuProgress();
+      }]);
+    options.push(['Назад', null, openSettings]);
+    menuShow('Прогресс ViMu', options);
+    state.vimuProgressMenu = state.setupItems[0];
+    state.vimuProgressAccess = hasAccess;
+  }
+
   function confirmEthernetTest(back) {
     menuShow('Переключить Ethernet?', [
       ['Переключить', 'Один цикл выключения и включения', function () { menuClose(); MC.testEthernet(); }],
@@ -1493,20 +1509,11 @@
         if(!d.ok){toast('Не удалось очистить историю');return;}state.mem={};save(rowKey('history'),[]);menuClose();startHome(true);
       });}],['Отмена',null,openSettings]]);
     });
-    if (MC.vimuProgressRequested) state.vimuProgressRow = row('Прогресс ViMu во время просмотра',
-      'Включён по умолчанию. Для чтения позиции ViMu нужен доступ Android к уведомлениям.',
+    if (MC.hasVimuProgressAccess) state.vimuProgressRow = row('Прогресс ViMu во время просмотра',
+      'Здесь можно выдать доступ Android, даже если выбрали «Позже».',
       function () {
         return !MC.vimuProgressRequested() ? 'выключен' : MC.vimuProgressEnabled() ? 'включён' : 'нужен доступ Android';
-      }, null, function () {
-        var options = [['Выключить', 'Сохранять позицию при обычном выходе из ViMu', function () {
-          MC.setVimuProgress(false); menuClose(); openSettings();
-        }]];
-        if (!MC.vimuProgressEnabled()) options.unshift(['Включить', 'Сохранять позицию во время просмотра', function () {
-          MC.setVimuProgress(true); menuClose(); openSettings();
-          if (!MC.vimuProgressEnabled()) MC.vimuProgressSettings();
-        }]);
-        menuShow('Прогресс ViMu', options);
-      });
+      }, null, openVimuProgress);
     row('Перезапуск Lampa', 'пересоздаёт лаунчер и страницу Lampa', function () { return '›'; }, null, function () {
       menuShow('Перезапустить приложение?', [
         ['Да, перезапустить', 'лаунчер и Lampa загрузятся заново', function () { menuClose(); try { MC.restartLampa(); } catch (e) {} toast('Lampa перезапускается…'); }],
@@ -1767,8 +1774,25 @@
     profileRefreshed:function(next,generation){if(generation===userGeneration)applyUserPolicy(next);},
     home: function () { if (state.setupOpen) return; state.nav.forEach(function (n) { if (n.strip) n.strip.scrollLeft = 0; }); setFocus(state.nav.length > 1 ? 1 : 0, 0); $('scroll').scrollTop = 0; },
     refreshConnection: function () { startHome(true); },
+    vimuAccessUnavailable: function (command) {
+      menuShow('Доступ ViMu через ADB', [
+        ['Разрешить доступ к уведомлениям с компьютера', command, function () {
+          toast('Выполните команду на компьютере с ADB, подключённом к этой приставке');
+        }],
+        ['Проверить доступ', null, function () {
+          if (MC.hasVimuProgressAccess()) openVimuProgress();
+          else toast('Android ещё не выдал разрешение');
+        }],
+        ['Назад', null, openVimuProgress]
+      ]);
+      state.setupItems[0].classList.add('adb-command');
+    },
     resume: function (away) {
-      if (state.vimuProgressRow && state.vimuProgressRow.isConnected) state.vimuProgressRow._repaint();
+      var progressRow = state.vimuProgressRow;
+      if (progressRow && progressRow.isConnected) progressRow._repaint();
+      if (state.setupOpen && state.vimuProgressMenu && state.vimuProgressMenu.isConnected &&
+          state.vimuProgressAccess !== MC.hasVimuProgressAccess())
+        openVimuProgress();
       syncAfr();
       state.waiting=false;hideWait();
       if(refreshUserPolicy())return;
