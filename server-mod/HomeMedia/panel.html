@@ -492,6 +492,28 @@
     var cm = o.channel_manager || {};
     box.appendChild(kv('Lampac', el('span', { text: 'версия ' + (o.version || '—') })));
     box.appendChild(kv('Channel Manager', badge(cm.ok ? 'отвечает · ' + cm.ms + ' мс' : 'не отвечает', cm.ok ? 'ok' : 'bad')));
+    var sourceBox = el('div'); box.appendChild(sourceBox);
+    var sourceNames = [['tmdb', 'TMDB'], ['youtube', 'YouTube'], ['jacred', 'JacRed'], ['kinopub', 'Кинопаб']];
+    function showSources(status, waiting) {
+      sourceBox.textContent = '';
+      sourceNames.forEach(function (item) {
+        var check = status && status[item[0]], state = check && check.state;
+        var label = { ok: 'работает', degraded: 'частично', unavailable: 'ошибка', unconfigured: 'не настроено' }[state];
+        sourceBox.appendChild(kv(item[1], badge(label ? label + ' · ' + check.detail : waiting ? 'проверяется…' : 'нет данных',
+          state === 'ok' ? 'ok' : state === 'unavailable' ? 'bad' : 'warn')));
+      });
+    }
+    showSources(null, true);
+    (function refreshSources() {
+      if (!document.body.contains(sourceBox)) return;
+      api('/home/ops/sources').then(function (r) {
+        if (document.body.contains(sourceBox)) showSources(r.ok ? r.json : null, false);
+      }).catch(function () {
+        if (document.body.contains(sourceBox)) showSources(null, false);
+      }).then(function () {
+        if (document.body.contains(sourceBox)) setTimeout(refreshSources, 120000);
+      });
+    })();
     var dvbBox = el('div'); box.appendChild(dvbBox);
     (function refreshDvb() {
       if (!document.body.contains(dvbBox)) return;
@@ -528,6 +550,18 @@
       box.appendChild(kv('Дежурная проверка (хост)', badge('не настроена', 'warn')));
     }
     box.appendChild(el('div', { class: 'row' },
+      el('button', { text: 'Сбросить кеш ответов', onclick: function () {
+        if (!confirm('Удалить кеш картинок, запросов и HTML на сервере? Настройки и история просмотров сохранятся.')) return;
+        var button = this;
+        button.disabled = true;
+        api('/home/ops/cache/reset', { method: 'POST', headers: { 'X-Home-Cache-Reset': '1' } }).then(function (r) {
+          var result = r.json;
+          if (!r.ok || !result) { toast(r.status === 409 ? 'Сброс сейчас недоступен' : 'Не удалось сбросить кеш'); return; }
+          toast('Удалено: ' + result.removed + ' · ' + fmtBytes(result.bytes) + (result.failed ? ' · ошибок: ' + result.failed : ''));
+          load();
+        }).catch(function () { toast('Не удалось сбросить кеш'); })
+          .then(function () { button.disabled = false; });
+      } }),
       el('button', { text: 'Очистить память', onclick: function () { api('/home/ops/clean').then(function (r) { toast('Готово: ' + (r.json && r.json.result)); load(); }); } }),
       el('button', { text: 'Сделать копию базы', onclick: function () { api('/home/ops/backup').then(function () { toast('Копия создана'); load(); }); } })));
   }

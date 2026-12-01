@@ -46,7 +46,21 @@
     var result;try{result=JSON.parse(MC.profileBoot(''));}catch(e){toast('Не удалось загрузить профили');return false;}
     if(result.ready){if(userContext&&userContext.token!==result.token){userGeneration++;clearMetadataQueues();state.mem={};}userContext=result;return true;}
     if(result.locked)pinPad('ПИН: '+result.profile.name,function(pin){var r=JSON.parse(MC.profileBoot(pin));if(r.ready){userContext=r;menuClose();startHome(true);}else toast('Проверьте ПИН-код');},function(){ensureUser();});
-    else menuShow('Сервер недоступен', [['Повторить',null,function(){menuClose();startHome(true);}]]);
+    else {
+      var actions = [['Повторить', null, function () {
+        menuClose();
+        if (MC.retryServerConnection) MC.retryServerConnection(); else startHome(true);
+      }]];
+      if (MC.openNetworkSettings) actions.push(['Сеть Android', null, function () {
+        menuClose(); MC.openNetworkSettings();
+      }]);
+      if (!(result.profile && result.profile.is_child)) {
+        if (MC.canTestEthernet && MC.canTestEthernet())
+          actions.push(['Переключить Ethernet', MC.ethernetSettingsInfo(), function () { confirmEthernetTest(ensureUser); }]);
+        actions = actions.concat(playbackAccessOptions());
+      }
+      menuShow('Сервер недоступен', actions);
+    }
     return false;
   }
   function autoTorrentSettings() {
@@ -925,6 +939,7 @@
     function btn(t, f) { var e = el('div', 'btn', t); e._act = f; bar.appendChild(e); }
     btn('Поиск', function () { openSearch(); });
     btn('Настройки', function () { openSettings(); });
+    btn('Рестарт приложения', function () { try { MC.restartLampa(); } catch (e) {} });
     if (!(userContext && userContext.profile.is_child)) btn('Android', function () { MC.settings(); });
     btn('Lampa', function () { lampaGo('{}'); });
     if(userContext&&userContext.profiles_enabled)btn(userContext.profile.name,switchUsers);
@@ -939,18 +954,25 @@
   }
   function savePinned(list) { save('mc_pinned', list); }
 
-  function buildApps() {
+  function readApps(pins) {
+    try { return JSON.parse(MC.appsWithPins ? MC.appsWithPins(JSON.stringify(pins)) : MC.apps()) || []; } catch (e) { return []; }
+  }
+
+  var appTimer = null, appsGeneration = 0;
+  function buildApps(known) {
+    clearTimeout(appTimer);
+    var generation = ++appsGeneration, pins = pinnedList();
     var box = $('apps'); box.innerHTML = '';
     box.appendChild(el('h2', null, 'Приложения'));
     var strip = el('div', 'strip'); box.appendChild(strip);
-    try { ALL_APPS = JSON.parse(MC.apps()); } catch (e) { ALL_APPS = []; }
-    var byPkg = {}; ALL_APPS.forEach(function (a) { byPkg[a.p] = a; });
+    ALL_APPS = known || readApps(pins);
+    var byPkg = Object.create(null); ALL_APPS.forEach(function (a) { byPkg[a.p] = a; });
     function sys(label, glyph, act) {
       var t = el('div', 'app sys'); t.appendChild(el('div', 'glyph', glyph)); t.appendChild(el('span', null, label)); t._act = act; strip.appendChild(t);
       return t;
     }
     sys('ТВ', '📺', function () { MC.tv(); });
-    pinnedList().forEach(function (pk) {
+    pins.forEach(function (pk) {
       var a = byPkg[pk]; if (!a) return;
       var t = el('div', 'app'); var im = document.createElement('img');
       var ic = MC.icon(a.p); if (ic) im.src = 'data:image/png;base64,' + ic; t.appendChild(im);
@@ -965,34 +987,29 @@
     refreshMyChannels();
     refreshMyVk();
     // Первый запрос к системе иногда отдаёт не все пакеты. Добираем ряд, пока не появятся закреплённые.
-    var pins = pinnedList(), missing = pins.filter(function (pk) { return !byPkg[pk]; });
-    if (missing.length && !state.setupOpen && !state.move) watchApps(pins, byPkg);
+    if (pins.some(function (pk) { return !byPkg[pk]; })) watchApps(pins, byPkg, generation, 0);
   }
 
-  var appsWatch = 0;
-  function watchApps(pins, known) {
-    if (appsWatch >= 5 || state.setupOpen || state.move) return;
-    var step = appsWatch++;
-    setTimeout(function () {
-      if (state.setupOpen || state.move) return;
-      var next = [];
-      try { next = JSON.parse(MC.apps()) || []; } catch (e) { next = []; }
-      var by = {};
-      next.forEach(function (a) { by[a.p] = 1; });
-      var appeared = pins.some(function (pk) { return !known[pk] && by[pk]; });
-      if (appeared || next.length > ALL_APPS.length) {
+  function watchApps(pins, known, generation, step) {
+    var delays = [400, 900, 1600, 2800, 4500];
+    if (step >= delays.length) return;
+    appTimer = setTimeout(function () {
+      if (generation !== appsGeneration) return;
+      if (state.setupOpen || state.move) { watchApps(pins, known, generation, step); return; }
+      var added = readApps(pins).filter(function (a) { return !known[a.p]; });
+      if (added.some(function (a) { return pins.indexOf(a.p) >= 0; })) {
         var focus = document.querySelector('.focus');
         var pkg = focus && focus._pkg;
-        var keep = focus && focus.isConnected && !focus.classList.contains('app');
-        buildApps();
+        buildApps(ALL_APPS.concat(added));
+        rebuildNav();
         if (pkg) {
           var tiles = [].slice.call(document.querySelectorAll('#apps .app'));
           var at = 0;
           tiles.forEach(function (t, i) { if (t._pkg === pkg) at = i; });
           for (var i = 0; i < state.nav.length; i++) if (state.nav[i].id === 'apps') { setFocus(i, at, true); break; }
-        } else if (keep) focus.classList.add('focus');
-      } else if (pins.some(function (pk) { return !by[pk]; })) watchApps(pins, known);
-    }, [400, 900, 1600, 2800, 4500][step] || 4500);
+        }
+      } else watchApps(pins, known, generation, step + 1);
+    }, delays[step]);
   }
 
   function refreshMyChannels() {
@@ -1020,7 +1037,14 @@
     }
     if(!enabled){paint(false);return;}
     var pack=ytPackName();
-    api('/yt/subs?profile='+encodeURIComponent(pack),function(d){paint((d.channels||[]).length>0);},function(){},10000);
+    function loadChannels(attempt) {
+      if (strip !== $('apps').querySelector('.strip') || request !== strip._channelsRequest) return;
+      api('/yt/subs?profile='+encodeURIComponent(pack),function(d){paint(Array.isArray(d.channels)&&d.channels.length>0);},function(status){
+        if (status === 401 || status === 403) { paint(false); return; }
+        if (attempt < 2) setTimeout(function () { loadChannels(attempt + 1); }, [500, 1400][attempt]);
+      },10000);
+    }
+    loadChannels(0);
   }
 
   function refreshMyVk() {
@@ -1150,6 +1174,59 @@
     next();
   }
 
+  function playbackAccessOptions() {
+    var permissions = [];
+    if (MC.takeVimuAccessPrompt && MC.takeVimuAccessPrompt()) {
+      permissions.push(['Прогресс ViMu во время просмотра', 'Открыть настройки Android и разрешить доступ к уведомлениям', function () {
+        menuClose(); MC.vimuProgressSettings();
+      }]);
+    }
+    if (MC.takeEthernetPrompt && MC.takeEthernetPrompt()) {
+      var ethernetTitle = MC.shieldEthernetSupported() ? 'Автоперезапуск Ethernet' : 'Проверка Ethernet';
+      permissions.push([ethernetTitle, 'Требуется однократная выдача права через ADB', function () {
+        openShieldEthernetAccess(menuClose);
+      }]);
+    }
+    return permissions;
+  }
+
+  function promptPlaybackAccess() {
+    var permissions = playbackAccessOptions();
+    if (!permissions.length) return;
+    permissions.push(['Позже', null, menuClose]);
+    menuShow('Разрешения Лампы', permissions);
+  }
+
+  function confirmEthernetTest(back) {
+    menuShow('Переключить Ethernet?', [
+      ['Переключить', 'Один цикл выключения и включения', function () { menuClose(); MC.testEthernet(); }],
+      ['Отмена', null, back]
+    ]);
+  }
+
+  function openShieldEthernetAccess(back) {
+    if (!MC.shieldEthernetSupported()) {
+      menuShow('Проверка Ethernet', [
+        ['Разрешение Android', 'adb shell pm grant app.lampac.home.mc android.permission.WRITE_SECURE_SETTINGS', function () {
+          if (MC.shieldEthernetGranted()) { menuClose(); if (back !== menuClose) back(); }
+          else toast('После выдачи права откройте «Переключить Ethernet» в настройках');
+        }],
+        ['Назад', null, function () { menuClose(); if (back !== menuClose) back(); }]
+      ]);
+      return;
+    }
+    var hasAccess = MC.shieldEthernetGranted(), enabled = MC.shieldEthernetRequested();
+    var hint = hasAccess ? 'Проверять сеть и при необходимости перезапускать Ethernet'
+      : 'adb shell pm grant app.lampac.home.mc android.permission.WRITE_SECURE_SETTINGS';
+    menuShow('Автоперезапуск Ethernet', [
+      [enabled ? 'Выключить' : 'Проверить доступ и включить', enabled ? 'Оставить проверки связи' : hint, function () {
+        if (!enabled && !MC.shieldEthernetGranted()) { toast('Сначала выдайте указанное право через ADB'); return; }
+        MC.setShieldEthernetRecovery(!enabled); menuClose(); if (back !== menuClose) back();
+      }],
+      ['Назад', null, function () { menuClose(); if (back !== menuClose) back(); }]
+    ]);
+  }
+
   function startHome(fresh) {
     state.server = MC.server(); state.profile = load('mc_profile', 'main');
     if (!state.server) { setupFind(); return; }
@@ -1162,6 +1239,7 @@
     buildRows(local);
     local.forEach(function (r) { var c = load(rowKey(r.id), null); if (c) fillRow(r, c, true); else r._box.classList.add('hidden'); });
     rebuildNav(); setFocus(state.nav.length > 1 ? 1 : 0, 0, true);
+    if (!state.setupOpen && !(userContext && userContext.profile.is_child)) promptPlaybackAccess();
     var dev = MC.deviceId();
     api('/home/shell/config?dev=' + encodeURIComponent(dev) + '&profile=' + encodeURIComponent(state.profile), function (c) {
       state.dev = c.dev || {}; save('mc_dev', state.dev); try { localStorage.setItem(clockCacheKey(), String((state.dev || {}).mc_clock != null ? state.dev.mc_clock : '1')); } catch (e) {}
@@ -1304,6 +1382,18 @@
       lampaGo(JSON.stringify({ js: '(function(){var n=0;var generation=window.__mc_nav_id;var t=null;function run(){if(generation!==window.__mc_nav_id)return;if(window.Lampa&&Lampa.Settings){clearInterval(t);Lampa.Settings.open()}else if(++n>60)clearInterval(t)},500)})', arg: '' }));
     });
     row('Настройки Android', 'сеть, экран, звук, приложения', function () { return '›'; }, null, function () { setupShow(false); MC.settings(); });
+    if (MC.retryServerConnection) row('Проверить связь с сервером', 'Повторное подключение с показом статуса', function () { return '›'; }, null, function () {
+      setupShow(false); rebuildNav(); MC.retryServerConnection();
+    });
+    if (MC.openNetworkSettings) row('Сеть Android', 'Параметры Ethernet и Wi-Fi', function () { return '›'; }, null, function () {
+      setupShow(false); MC.openNetworkSettings();
+    });
+    if (MC.testEthernet) row('Переключить Ethernet', MC.ethernetSettingsInfo(),
+      function () { return '›'; }, null, function () { confirmEthernetTest(openSettings); });
+    if (MC.shieldEthernetSupported && MC.shieldEthernetSupported()) row('Автоперезапуск Ethernet',
+      'До двух перезапусков при потере связи с сервером', function () {
+        return !MC.shieldEthernetGranted() ? 'нужен доступ ADB' : MC.shieldEthernetRequested() ? 'включён' : 'выключен';
+      }, null, function () { openShieldEthernetAccess(openSettings); });
     if(userContext&&userContext.profiles_enabled){row('Ленты профиля','Порядок и видимость',function(){return '›';},null,profileRowsSettings);if(!userContext.profile.is_child)row('Автовыбор торрентов','Выключен по умолчанию; удержание открывает ручной выбор',function(){return '›';},null,autoTorrentSettings);}
     group('Звук — все источники');
     function audioPassthrough() { try { return !!MC.audioPassthrough(); } catch (e) { return false; } }
@@ -1403,9 +1493,23 @@
         if(!d.ok){toast('Не удалось очистить историю');return;}state.mem={};save(rowKey('history'),[]);menuClose();startHome(true);
       });}],['Отмена',null,openSettings]]);
     });
-    row('Перезапуск Lampa', 'закрывает страницу Lampa и открывает заново; оболочка не перезапускается', function () { return '›'; }, null, function () {
-      menuShow('Перезапустить Lampa?', [
-        ['Да, перезапустить', 'страница Lampa загрузится заново', function () { menuClose(); try { MC.restartLampa(); } catch (e) {} toast('Lampa перезапускается…'); }],
+    if (MC.vimuProgressRequested) state.vimuProgressRow = row('Прогресс ViMu во время просмотра',
+      'Включён по умолчанию. Для чтения позиции ViMu нужен доступ Android к уведомлениям.',
+      function () {
+        return !MC.vimuProgressRequested() ? 'выключен' : MC.vimuProgressEnabled() ? 'включён' : 'нужен доступ Android';
+      }, null, function () {
+        var options = [['Выключить', 'Сохранять позицию при обычном выходе из ViMu', function () {
+          MC.setVimuProgress(false); menuClose(); openSettings();
+        }]];
+        if (!MC.vimuProgressEnabled()) options.unshift(['Включить', 'Сохранять позицию во время просмотра', function () {
+          MC.setVimuProgress(true); menuClose(); openSettings();
+          if (!MC.vimuProgressEnabled()) MC.vimuProgressSettings();
+        }]);
+        menuShow('Прогресс ViMu', options);
+      });
+    row('Перезапуск Lampa', 'пересоздаёт лаунчер и страницу Lampa', function () { return '›'; }, null, function () {
+      menuShow('Перезапустить приложение?', [
+        ['Да, перезапустить', 'лаунчер и Lampa загрузятся заново', function () { menuClose(); try { MC.restartLampa(); } catch (e) {} toast('Lampa перезапускается…'); }],
         ['Отмена', null, menuClose]
       ]);
     });
@@ -1662,7 +1766,9 @@
     search: function (query) { if (state.searchOpen) closeSearch(); openSearch(String(query || '')); },
     profileRefreshed:function(next,generation){if(generation===userGeneration)applyUserPolicy(next);},
     home: function () { if (state.setupOpen) return; state.nav.forEach(function (n) { if (n.strip) n.strip.scrollLeft = 0; }); setFocus(state.nav.length > 1 ? 1 : 0, 0); $('scroll').scrollTop = 0; },
+    refreshConnection: function () { startHome(true); },
     resume: function (away) {
+      if (state.vimuProgressRow && state.vimuProgressRow.isConnected) state.vimuProgressRow._repaint();
       syncAfr();
       state.waiting=false;hideWait();
       if(refreshUserPolicy())return;

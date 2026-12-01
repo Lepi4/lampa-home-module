@@ -44,7 +44,7 @@ public static class JacredSearch
 
     static readonly Regex Btih = new("btih:([0-9a-fA-F]{40}|[A-Za-z2-7]{32})", RegexOptions.Compiled);
 
-    internal static JArray Hosts()
+    internal static JArray Hosts(bool persistDefaults = true)
     {
         var cfg = KpStore.Load();
         if (cfg["search_hosts"] is not JArray hosts)
@@ -55,10 +55,39 @@ public static class JacredSearch
                 new JObject { ["host"] = "https://jacred.su", ["enable"] = true },
                 new JObject { ["host"] = "https://jr.maxvol.pro", ["enable"] = true },
             };
-            cfg["search_hosts"] = hosts;
-            KpStore.Write(cfg);
+            if (persistDefaults)
+            {
+                cfg["search_hosts"] = hosts;
+                KpStore.Write(cfg);
+            }
         }
         return hosts;
+    }
+
+    static IEnumerable<JObject> Enabled(JArray hosts) =>
+        hosts.Children<JObject>().Where(h => (bool?)h["enable"] != false && !string.IsNullOrEmpty((string)h["host"]));
+
+    static async Task<JArray> Fetch(HttpClient http, JObject source, string query, CancellationToken ct)
+    {
+        string host = ((string)source["host"]).TrimEnd('/');
+        string url = $"{host}/api/v2.0/indexers/all/results?{query}";
+        string key = (string)source["apikey"];
+        if (!string.IsNullOrEmpty(key)) url += "&apikey=" + Uri.EscapeDataString(key);
+        string body = await http.GetStringAsync(url, ct);
+        return JObject.Parse(body)["Results"] as JArray;
+    }
+
+    internal static async Task<(int valid, int total)> Probe()
+    {
+        var sources = Enabled(Hosts(false)).Take(12).ToArray();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+        var http = Client();
+        var checks = await Task.WhenAll(sources.Select(async source =>
+        {
+            try { return await Fetch(http, source, "query=Matrix", cts.Token) != null; }
+            catch { return false; }
+        }));
+        return (checks.Count(ok => ok), checks.Length);
     }
 
     static string KeyOf(JObject r)
@@ -72,19 +101,14 @@ public static class JacredSearch
     public static async Task<JArray> Aggregate(string qs, bool applyHideFilter = false, string profileId = null)
     {
         qs = KpSearchController.CleanQuery(qs);
-        var hosts = Hosts().Children<JObject>().Where(h => (bool?)h["enable"] != false && !string.IsNullOrEmpty((string)h["host"])).ToList();
+        var hosts = Enabled(Hosts()).ToList();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(7));
         var http = Client();
         var tasks = hosts.Select(async h =>
         {
-            string host = ((string)h["host"]).TrimEnd('/');
             try
             {
-                string url = $"{host}/api/v2.0/indexers/all/results?{qs}";
-                string key = (string)h["apikey"];
-                if (!string.IsNullOrEmpty(key)) url += "&apikey=" + Uri.EscapeDataString(key);
-                string body = await http.GetStringAsync(url, cts.Token);
-                return (JObject.Parse(body)["Results"] as JArray ?? new JArray()).Children<JObject>().ToList();
+                return (await Fetch(http, h, qs, cts.Token) ?? new JArray()).Children<JObject>().ToList();
             }
             catch { return new List<JObject>(); }
         }).ToList();

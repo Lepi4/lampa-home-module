@@ -290,6 +290,7 @@ public static class Ops
     }
 
     static long cacheBytes, cacheAt;
+    public static void InvalidateCacheBytes() => Interlocked.Exchange(ref cacheAt, 0);
     public static long CacheBytes()
     {
         if (HomeDb.Now() - cacheAt < 10 * 60_000) return cacheBytes;

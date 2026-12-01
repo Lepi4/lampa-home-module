@@ -14,7 +14,7 @@ interface McHostApi {
     fun hide()
     fun onHome()
     fun search(query: String)
-    fun onResume()
+    fun onResume(awaySec: Long?)
     fun noteWake(awaySec: Long) {}
     fun onPause()
     fun onResult(requestCode: Int, resultCode: Int, data: Intent?)

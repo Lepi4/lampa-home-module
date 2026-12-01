@@ -48,10 +48,10 @@ public static class KpMap
     public static string MediaOf(string kpType)
         => kpType == "serial" || kpType == "docuserial" || kpType == "tvshow" ? "tv" : "movie";
 
-    static async Task<JObject> Tmdb(string pathAndQuery)
+    internal static async Task<JObject> Tmdb(string pathAndQuery, HttpClient client = null)
     {
         string sep = pathAndQuery.Contains('?') ? "&" : "?";
-        string json = await Loop.GetStringAsync($"{TmdbBase}/{pathAndQuery}{sep}api_key={TmdbKey}");
+        string json = await (client ?? Loop).GetStringAsync($"{TmdbBase}/{pathAndQuery}{sep}api_key={TmdbKey}");
         return JObject.Parse(json);
     }
 

@@ -1,18 +1,25 @@
 package top.rootu.lampa.shell
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
 import android.util.LruCache
 import android.view.KeyEvent
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -20,6 +27,8 @@ import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.TextView
 import top.rootu.lampa.WakeTrace
 import top.rootu.lampa.player.DLog
 import org.json.JSONArray
@@ -44,7 +53,6 @@ class ShellHost(private val a: MainActivity) : McHostApi {
     private val pool = Executors.newFixedThreadPool(48)
     private val iconCache = LruCache<String, String>(200)
     private val ui = android.os.Handler(android.os.Looper.getMainLooper())
-    private var pausedAt = 0L
     private var lastRestartAt = 0L
     private var destroyed = false
     private var pendingSearch: String? = null
@@ -60,6 +68,10 @@ class ShellHost(private val a: MainActivity) : McHostApi {
         // даже если корень Lampa не загрузился (сервер недоступен на холодном старте) — иначе
         // needsRecovery() не срабатывает и приложение не восстанавливается до ручного перезапуска.
         a.mcBeginDocument()
+        EthernetRecovery.restorePending(a)
+        val powerEvents = IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_SCREEN_ON) }
+        androidx.core.content.ContextCompat.registerReceiver(a, powerReceiver, powerEvents,
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
         web = WebView(a)
         web.setBackgroundColor(Color.BLACK)
         web.settings.apply {
@@ -178,7 +190,164 @@ class ShellHost(private val a: MainActivity) : McHostApi {
         }, 8_000)
     }
 
-    override fun noteWake(awaySec: Long) { softReload(awaySec) }
+    private class Reconnect(val away: Long?, val server: String, val document: Long, val test: Boolean) {
+        var attempts = 0
+        var running = false
+        var transportFailures = 0
+        var ethernetCycles = 0
+    }
+
+    private data class ServerHealth(val ok: Boolean, val detail: String, val ethernetFailure: Boolean = false)
+    private val reconnectDelays = longArrayOf(350L, 1000L, 3000L, 8000L)
+    private var reconnect: Reconnect? = null
+    private var screenOffAt = 0L
+    private var wokeAt = 0L
+    private var asleepFor = 0L
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val now = SystemClock.elapsedRealtime()
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> { screenOffAt = now; wokeAt = 0L }
+                Intent.ACTION_SCREEN_ON -> {
+                    if (screenOffAt == 0L) return
+                    asleepFor = now - screenOffAt
+                    screenOffAt = 0L
+                    wokeAt = now
+                    if (a.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
+                        reconnectAfterSleep()
+                }
+            }
+        }
+    }
+    private val clearStatus = Runnable { connectionStatus(null) }
+    private var statusView: TextView? = null
+    private val connectivity by lazy {
+        a.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    }
+    private var networkRegistered = false
+    private val wakeProbe = Runnable { reconnect?.let(::checkConnection) }
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) {
+            ui.post {
+                val current = reconnect ?: return@post
+                if (!destroyed && shown && !current.running && current.attempts == reconnectDelays.size) {
+                    current.attempts = 0
+                    current.transportFailures = 0
+                    ui.postDelayed(wakeProbe, reconnectDelays.first())
+                }
+            }
+        }
+    }
+
+    override fun noteWake(awaySec: Long) {
+        ui.post {
+            if (!reconnectAfterSleep() && reconnect == null && shown)
+                js("window.__mc && window.__mc.resume && window.__mc.resume(${minOf(awaySec, 120L)})")
+        }
+    }
+
+    private fun reconnectAfterSleep(): Boolean {
+        if (destroyed || !shown || wokeAt == 0L || asleepFor < 120_000L ||
+            SystemClock.elapsedRealtime() - wokeAt > 20_000L) return false
+        beginReconnect(asleepFor / 1000)
+        wokeAt = 0L
+        return true
+    }
+
+    private fun beginReconnect(awaySec: Long?, test: Boolean = false) {
+        if (destroyed || reconnect?.running == true) return
+        reconnect = Reconnect(awaySec, a.appUrl, MainActivity.mcDocument.generation, test)
+        ui.removeCallbacks(wakeProbe)
+        ui.postDelayed(wakeProbe, reconnectDelays.first())
+    }
+
+    private fun checkConnection(current: Reconnect) {
+        if (destroyed || !shown || current.running || current.attempts >= reconnectDelays.size) return
+        current.running = true
+        val attempt = ++current.attempts
+        val total = reconnectDelays.size
+        val restartEthernet = if (current.test)
+            attempt == 1 && current.ethernetCycles == 0 && EthernetRecovery.ready(a, manual = true)
+            else current.away != null && current.transportFailures >= 2 && current.ethernetCycles < 2 &&
+                EthernetRecovery.ready(a)
+        if (restartEthernet) {
+            current.ethernetCycles++
+            connectionStatus(if (current.test) "Тест · переключаем Ethernet"
+                else "Перезапуск Ethernet · ${current.ethernetCycles} из 2")
+        } else connectionStatus(if (attempt == 1) "Проверка соединения с сервером…"
+            else "Подключение к серверу · попытка $attempt из $total")
+        Thread {
+            if (restartEthernet) {
+                val restored = EthernetRecovery.restart(a, manual = current.test)
+                android.util.Log.i("MediaCenter", "Ethernet cycle restored=$restored; manual=${current.test}")
+                ui.post {
+                    if (reconnect === current) connectionStatus(if (restored) "Ethernet включён · ждём подключения"
+                        else "Не удалось переключить Ethernet · проверяем подключение")
+                }
+                if (restored) android.os.SystemClock.sleep(3500L)
+            }
+            val health = probeHealth(current.server, bindToNetwork = attempt > 1)
+            ui.post {
+                if (destroyed || reconnect !== current) return@post
+                current.running = false
+                if (!shown || current.server != a.appUrl || current.document != MainActivity.mcDocument.generation) {
+                    cancelReconnect()
+                    return@post
+                }
+                if (health.ok) {
+                    reconnect = null
+                    connectionStatus(if (attempt > 1 || current.away == null) "Сервер доступен · обновляем Лампу" else null)
+                    ui.postDelayed(clearStatus, 3500L)
+                    current.away?.let(::softReload)
+                        ?: js("window.__mc && window.__mc.refreshConnection && window.__mc.refreshConnection()")
+                    if (attempt > 1 || current.away == null || !MainActivity.mcReady) a.mcReloadUnderShell()
+                    DLog.flush()
+                } else {
+                    if (health.ethernetFailure) current.transportFailures++ else current.transportFailures = 0
+                    android.util.Log.w("MediaCenter", "server check $attempt/$total: ${health.detail}")
+                    DLog.log("w", "wake_network", "attempt_$attempt", health.detail)
+                    if (attempt < total) {
+                        connectionStatus("${health.detail} · повторяем подключение")
+                        ui.postDelayed(wakeProbe, reconnectDelays[attempt])
+                    } else {
+                        connectionStatus("${health.detail} · проверка $attempt из $total")
+                    }
+                }
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun connectionStatus(message: String?) {
+        ui.removeCallbacks(clearStatus)
+        if (message == null || !shown) {
+            statusView?.visibility = View.GONE
+            return
+        }
+        val view = statusView ?: TextView(a).apply {
+            val density = resources.displayMetrics.density
+            fun dp(value: Int) = (value * density).toInt()
+            textSize = 17f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = GradientDrawable().apply { setColor(0xe6222222.toInt()); cornerRadius = dp(8).toFloat() }
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            lp.setMargins(dp(24), 0, dp(24), dp(20))
+            a.addContentView(this, lp)
+            statusView = this
+        }
+        view.text = message
+        view.visibility = View.VISIBLE
+        view.bringToFront()
+    }
+
+    private fun cancelReconnect() {
+        reconnect = null
+        ui.removeCallbacks(wakeProbe)
+        connectionStatus(null)
+    }
 
     override fun show() {
         MainActivity.mcShellHidden = false
@@ -202,6 +371,7 @@ class ShellHost(private val a: MainActivity) : McHostApi {
         hiddenAt = MainActivity.mcHiddenAt
         ui.post {
             shown = false
+            cancelReconnect()
             web.visibility = View.GONE
             try { a.findViewById<View>(R.id.webView)?.requestFocus() } catch (_: Exception) {}
         }
@@ -240,34 +410,61 @@ class ShellHost(private val a: MainActivity) : McHostApi {
     private var probeDelay = 15_000L
     @Volatile private var nextProbeAt = 0L
 
-    private fun probeServer(now: Long, generation: Long) {
-        if (now < nextProbeAt || !probing.compareAndSet(false, true)) return
-        val url = a.appUrl
-        Thread {
-            var ok = false
+    private fun probeHealth(base: String, bindToNetwork: Boolean): ServerHealth {
+        var link = "Сеть"
+        return try {
+            val network = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) connectivity.activeNetwork else null
+            val caps = network?.let(connectivity::getNetworkCapabilities)
+            link = when {
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "Ethernet"
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
+                else -> "Сеть"
+            }
+            if (bindToNetwork && network == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                return ServerHealth(false, "Нет активной сети Android", ethernetFailure = true)
+            val url = URL(base.trimEnd('/') + "/home/health")
+            val connection = (if (bindToNetwork && network != null) network.openConnection(url)
+                else url.openConnection()) as HttpURLConnection
             try {
-                val c = java.net.URL(url.trimEnd('/') + "/home/health").openConnection() as java.net.HttpURLConnection
-                c.connectTimeout = 4000; c.readTimeout = 4000; c.requestMethod = "GET"
-                try {
-                    if (c.responseCode == 200) {
-                        val health = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
-                        ok = health.optBoolean("ok") && health.optString("module") == "HomeMedia"
-                    }
-                } finally { c.disconnect() }
-            } catch (_: Exception) {}
+                connection.connectTimeout = 4000
+                connection.readTimeout = 4000
+                connection.useCaches = false
+                connection.instanceFollowRedirects = false
+                connection.setRequestProperty("Connection", "close")
+                connection.setRequestProperty("Cache-Control", "no-cache")
+                val code = connection.responseCode
+                if (code != 200) return ServerHealth(false, "Сервер ответил HTTP $code")
+                val health = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+                if (health.optBoolean("ok") && health.optString("module") == "HomeMedia") ServerHealth(true, link)
+                else ServerHealth(false, "Сервер вернул неверный статус")
+            } finally { connection.disconnect() }
+        } catch (_: org.json.JSONException) {
+            ServerHealth(false, "Сервер вернул неверный статус")
+        } catch (_: javax.net.ssl.SSLException) {
+            ServerHealth(false, "$link · ошибка TLS")
+        } catch (_: Exception) {
+            ServerHealth(false, "$link · сервер недоступен", ethernetFailure = link == "Ethernet" || link == "Сеть")
+        }
+    }
+
+    private fun probeServer(now: Long, generation: Long) {
+        if (now < nextProbeAt || reconnect != null || !probing.compareAndSet(false, true)) return
+        val base = a.appUrl
+        Thread {
+            val health = probeHealth(base, bindToNetwork = false)
             ui.post {
                 probing.set(false)
-                if (destroyed || generation != MainActivity.mcDocument.generation ||
+                if (destroyed || reconnect != null || base != a.appUrl || generation != MainActivity.mcDocument.generation ||
                     !a.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@post
-                if (ok) probeDelay = 15_000L else probeDelay = (probeDelay * 2).coerceAtMost(120_000L)
+                probeDelay = if (health.ok) 15_000L else (probeDelay * 2).coerceAtMost(120_000L)
                 val checkedAt = android.os.SystemClock.elapsedRealtime()
                 nextProbeAt = checkedAt + probeDelay
-                if (ok && checkedAt - lastRestartAt > 60_000L && MainActivity.mcDocument.acceptsRecovery(generation, checkedAt)) {
+                if (health.ok && checkedAt - lastRestartAt > 60_000L && MainActivity.mcDocument.acceptsRecovery(generation, checkedAt)) {
                     val reason = if (MainActivity.mcReady) "no_pong" else "not_ready"
                     DLog.log("w", "watchdog_restart", reason, "fresh health; document=$generation")
                     DLog.flush()
                     Bridge().restartLampa()
-                } else if (!ok) {
+                } else if (!health.ok) {
                     DLog.log("w", "watchdog_hold", "server_down", "document=$generation")
                 }
             }
@@ -285,19 +482,24 @@ class ShellHost(private val a: MainActivity) : McHostApi {
         }
     }
 
-    override fun onResume() {
+    override fun onResume(awaySec: Long?) {
         appUpdater.resume()
-        val away = if (pausedAt > 0) (android.os.SystemClock.elapsedRealtime() - pausedAt) / 1000 else 0L
         try { web.resumeTimers() } catch (_: Exception) {}
         ui.removeCallbacks(watchdog); ui.postDelayed(watchdog, 20_000)
-        if (shown && away > 30) softReload(away)
-        else if (shown) js("window.__mc && window.__mc.resume && window.__mc.resume($away)")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !networkRegistered) {
+            try { connectivity.registerDefaultNetworkCallback(networkCallback); networkRegistered = true } catch (_: Exception) {}
+        }
+        if (shown && awaySec != null) js("window.__mc && window.__mc.resume && window.__mc.resume($awaySec)")
     }
 
     override fun onPause() {
         appUpdater.pause()
         try { DLog.flush() } catch (_: Exception) {}
-        pausedAt = android.os.SystemClock.elapsedRealtime()
+        cancelReconnect()
+        if (networkRegistered) {
+            try { connectivity.unregisterNetworkCallback(networkCallback) } catch (_: Exception) {}
+            networkRegistered = false
+        }
         ui.removeCallbacks(watchdog)
     }
 
@@ -318,6 +520,9 @@ class ShellHost(private val a: MainActivity) : McHostApi {
         appUpdater.destroy()
         ui.removeCallbacks(watchdog)
         pool.shutdownNow()
+        cancelReconnect()
+        try { a.unregisterReceiver(powerReceiver) } catch (_: IllegalArgumentException) {}
+        if (networkRegistered) try { connectivity.unregisterNetworkCallback(networkCallback) } catch (_: Exception) {}
         try { web.destroy() } catch (_: Exception) {}
     }
 
@@ -443,7 +648,9 @@ class ShellHost(private val a: MainActivity) : McHostApi {
         }
 
         // Список приложений: [{p: пакет, l: название}]
-        @JavascriptInterface fun apps(): String {
+        @JavascriptInterface fun apps(): String = appsWithPins("[]")
+
+        @JavascriptInterface fun appsWithPins(pins: String): String {
             return try {
                 val pm = a.packageManager
                 val out = JSONArray()
@@ -460,6 +667,17 @@ class ShellHost(private val a: MainActivity) : McHostApi {
                 }
                 add(Intent.CATEGORY_LEANBACK_LAUNCHER)
                 add(Intent.CATEGORY_LAUNCHER)
+                // A package can resolve individually before it appears in the bulk list.
+                val requested = JSONArray(pins)
+                for (i in 0 until minOf(requested.length(), 100)) {
+                    val pkg = requested.optString(i)
+                    if (pkg.isBlank() || pkg == a.packageName || pkg in seen) continue
+                    try {
+                        if (pm.getLeanbackLaunchIntentForPackage(pkg) == null && pm.getLaunchIntentForPackage(pkg) == null) continue
+                        val label = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+                        if (seen.add(pkg)) out.put(JSONObject().put("p", pkg).put("l", label))
+                    } catch (_: Exception) {}
+                }
                 out.toString()
             } catch (_: Exception) { "[]" }
         }
@@ -537,10 +755,68 @@ class ShellHost(private val a: MainActivity) : McHostApi {
             }
         }
 
-        // Перезапуск Lampa (не оболочки): окно пересоздаётся, страница Lampa загружается заново
+        @JavascriptInterface fun vimuProgressEnabled(): Boolean =
+            top.rootu.lampa.player.ViMuSessionReader.enabled(a)
+
+        @JavascriptInterface fun vimuProgressRequested(): Boolean =
+            top.rootu.lampa.player.ViMuSessionReader.requested(a)
+
+        @JavascriptInterface fun setVimuProgress(enabled: Boolean) =
+            top.rootu.lampa.player.ViMuSessionReader.setRequested(a, enabled)
+
+        @JavascriptInterface fun takeVimuAccessPrompt(): Boolean =
+            top.rootu.lampa.player.ViMuSessionReader.takeAccessPrompt(a)
+
+        @JavascriptInterface fun vimuProgressSettings() {
+            a.runOnUiThread {
+                try { a.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+                catch (_: android.content.ActivityNotFoundException) {
+                    settings()
+                    top.rootu.lampa.App.toast("Найдите «Доступ к уведомлениям» в настройках Android", true)
+                }
+            }
+        }
+
+        @JavascriptInterface fun retryServerConnection() {
+            a.runOnUiThread { beginReconnect(null) }
+        }
+
+        @JavascriptInterface fun openNetworkSettings() {
+            a.runOnUiThread {
+                try { a.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+                catch (_: android.content.ActivityNotFoundException) { settings() }
+            }
+        }
+
+        @JavascriptInterface fun shieldEthernetSupported() = EthernetRecovery.autoSupported(a)
+        @JavascriptInterface fun shieldEthernetGranted() = EthernetRecovery.granted(a)
+        @JavascriptInterface fun shieldEthernetRequested() = EthernetRecovery.requested(a)
+        @JavascriptInterface fun setShieldEthernetRecovery(enabled: Boolean) = EthernetRecovery.setRequested(a, enabled)
+        @JavascriptInterface fun takeEthernetPrompt() = EthernetRecovery.takePermissionPrompt(a)
+        @JavascriptInterface fun ethernetSettingsInfo() = EthernetRecovery.describe(a)
+        @JavascriptInterface fun canTestEthernet() = EthernetRecovery.supported(a) && EthernetRecovery.granted(a)
+
+        @JavascriptInterface fun testEthernet() {
+            a.runOnUiThread {
+                if (!shown || destroyed || reconnect?.running == true) return@runOnUiThread
+                val issue = when {
+                    !EthernetRecovery.supported(a) -> "Переключение Ethernet: прошивка не поддерживается"
+                    !EthernetRecovery.granted(a) -> "Переключение Ethernet: нужен доступ через ADB"
+                    !EthernetRecovery.ready(a, manual = true) -> "Для проверки сначала включите Ethernet в Android"
+                    else -> null
+                }
+                if (issue == null) beginReconnect(null, test = true)
+                else top.rootu.lampa.App.toast(issue, true)
+            }
+        }
+
+        // Пересоздаёт окно лаунчера и оба WebView, сохраняя настройки и прогресс.
         @JavascriptInterface fun restartLampa() {
             a.runOnUiThread {
-                lastRestartAt = android.os.SystemClock.elapsedRealtime()
+                if (destroyed) return@runOnUiThread
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (lastRestartAt != 0L && now - lastRestartAt < 2_000L) return@runOnUiThread
+                lastRestartAt = now
                 a.mcBeginDocument()
                 // пересозданное окно стартует с главной оболочки, а не с последней команды Lampa
                 try { a.intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME); a.recreate() } catch (_: Exception) {}

@@ -1,4 +1,5 @@
 <resources>
+    <string name="vimu_progress_listener">Lampa — ViMu playback progress</string>
     <string name="app_name" translatable="false">Lampa Home</string>
     <string name="provider_auth" translatable="false">app.lampac.home</string>
     <string name="no_activity_found">There is no application to open this type of link.</string>

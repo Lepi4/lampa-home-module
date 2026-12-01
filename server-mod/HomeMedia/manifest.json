@@ -36,6 +36,7 @@
     "NetworkProxy.cs",
     "ServiceUi.cs",
     "Ops.cs",
+    "SourceOperations.cs",
     "TcWatch.cs",
     "TlV2.cs",
     "TlV2Test.cs",

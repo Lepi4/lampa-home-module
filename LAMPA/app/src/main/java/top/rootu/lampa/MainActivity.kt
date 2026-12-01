@@ -173,6 +173,25 @@ class MainActivity : BaseActivity(),
     private lateinit var progressIndicator: LinearProgressIndicator
     private lateinit var playerStateManager: PlayerStateManager
     private var playbackUiOwner = ""
+    private var resultScreen: String? = null
+    private data class ViMuLaunch(
+        val screen: String, val stateTime: Long, val sampledAt: Long, val id: String,
+        val packageName: String, val elapsed: Long, val title: String
+    ) {
+        val saved = mutableMapOf<Int, ViMuSample>()
+    }
+    private data class ViMuSample(val position: Int, val duration: Int, val elapsed: Long)
+    private var viMuLaunch: ViMuLaunch? = null
+    private val viMuHandler = Handler(Looper.getMainLooper())
+    private val viMuSampler = object : Runnable {
+        override fun run() {
+            val launch = viMuLaunch ?: return
+            if (playbackUiOwner != ProfileRuntime.scopeKey("playback_ui") ||
+                !top.rootu.lampa.player.ViMuSessionReader.enabled(this@MainActivity)) return
+            sampleViMuProgress(launch)
+            viMuHandler.postDelayed(this, 7_000L)
+        }
+    }
 
     // Data class for menu items
     private data class MenuItem(
@@ -362,6 +381,14 @@ class MainActivity : BaseActivity(),
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        playbackUiOwner = savedInstanceState?.getString("player_owner").orEmpty()
+        resultScreen = savedInstanceState?.getString("player_screen")
+        viMuLaunch = savedInstanceState?.getBundle("vimu_launch")?.let { saved ->
+            val screen = saved.getString("screen") ?: return@let null
+            ViMuLaunch(screen, saved.getLong("state_time"), saved.getLong("sampled_at"),
+                saved.getString("id") ?: return@let null, saved.getString("package") ?: return@let null,
+                saved.getLong("elapsed"), saved.getString("title").orEmpty())
+        }
         super.onCreate(savedInstanceState)
         top.rootu.lampa.player.DLog.ver = BuildConfig.VERSION_NAME
         LAMPA_URL = appUrl
@@ -391,6 +418,7 @@ class MainActivity : BaseActivity(),
         setupBrowser()
         setupUI()
         setupIntents()
+        if (viMuLaunch != null) viMuHandler.postDelayed(viMuSampler, 1_000L)
         if (BuildConfig.APPLICATION_ID.endsWith(".mc")) {
             try {
                 mcHost = Class.forName("top.rootu.lampa.shell.ShellHost").getConstructor(MainActivity::class.java).newInstance(this) as McHostApi
@@ -539,15 +567,16 @@ class MainActivity : BaseActivity(),
 
     override fun onResume() {
         super.onResume()
-        mcHost?.onResume()
+        val away = if (pausedAt > 0) android.os.SystemClock.elapsedRealtime() - pausedAt else 0L
+        val fromPlayer = isPlayerLaunching || (launchedOutAt > 0 && pausedAt - launchedOutAt in 0..15000L)
+        val longWake = BuildConfig.APPLICATION_ID.endsWith(".mc") && !fromPlayer && away > 120_000L && TvLaunch.channel < 0
+        mcHost?.onResume(if (longWake) null else if (fromPlayer) minOf(away / 1000, 120L) else away / 1000)
         try { top.rootu.lampa.player.ProgressOutbox.init(this); top.rootu.lampa.player.ProgressOutbox.flush(LAMPA_URL) } catch (_: Exception) {}
         if (mcReturnToShell) { mcReturnToShell = false; mcHost?.show() }
         if (intent?.hasCategory(Intent.CATEGORY_HOME) == true) homeMode = true
         // выход из сна: процесс жив, страница не перезагружается и обычный автозапуск ТВ не срабатывает — просим страницу выполнить его
-        val away = if (pausedAt > 0) android.os.SystemClock.elapsedRealtime() - pausedAt else 0L
-        val fromPlayer = isPlayerLaunching || (launchedOutAt > 0 && pausedAt - launchedOutAt in 0..15000L)
         // Включение приставки — не кнопка «Домой»: без этого остаётся спрятанная страница Lampa.
-        if (BuildConfig.APPLICATION_ID.endsWith(".mc") && !fromPlayer && away > 2 * 60 * 1000L && TvLaunch.channel < 0) {
+        if (longWake) {
             Log.i(TAG, "после сна ${away / 1000} с показываем лаунчер")
             mcHost?.show()
             mcHost?.noteWake(away / 1000)
@@ -594,6 +623,7 @@ class MainActivity : BaseActivity(),
     }
 
     override fun onDestroy() {
+        viMuHandler.removeCallbacks(viMuSampler)
         Log.w(TAG, "onDestroy: finishing=$isFinishing config=$isChangingConfigurations", Throwable("onDestroy"))
         try { mcHost?.destroy() } catch (_: Exception) {}
         mcDocumentJob?.cancel()
@@ -923,10 +953,10 @@ class MainActivity : BaseActivity(),
     @Volatile private var pendingTlUpdates: Map<String, Long> = emptyMap()   // хеш серии -> время последнего действия в плеере (мс)
 
     // Итог плеера записывается в Lampa временем действия, а не временем закрытия: иначе забытый на паузе плеер перетирает чужой просмотр, сделанный позже
-    private fun withActionTime(json: String): String {
+    private fun withActionTime(json: String, updates: Map<String, Long> = pendingTlUpdates): String {
         return try {
             val o = org.json.JSONObject(json)
-            val u = pendingTlUpdates[o.optString("hash")] ?: return json
+            val u = updates[o.optString("hash")] ?: return json
             o.put("received", true); o.put("updated", u); o.put("home_native", true); o.toString()
         } catch (_: Exception) { json }
     }
@@ -936,6 +966,13 @@ class MainActivity : BaseActivity(),
     private fun handlePlayerResult(result: androidx.activity.result.ActivityResult) {
         endPlayerSession() // player closed, returning result
         val data: Intent? = result.data
+        val viMu = viMuLaunch
+        viMuLaunch = null
+        viMuHandler.removeCallbacks(viMuSampler)
+        if (viMu != null) {
+            if (data != null) handleViMuPlayerResult(data, result.resultCode, viMu)
+            return
+        }
         pendingCompletedUrls = data?.getStringArrayListExtra("completed_urls")?.toList() ?: emptyList()
         pendingTlUpdates = try {
             val o = org.json.JSONObject(data?.getStringExtra("tl_updates") ?: "{}")
@@ -983,9 +1020,6 @@ class MainActivity : BaseActivity(),
                 // UPlayer
                 "com.uapplication.uplayer.result", "com.uapplication.uplayer.beta.result" ->
                     handleUPlayerResult(intent, resultCode, videoUrl)
-                // ViMu
-                "net.gtvbox.videoplayer.result", "net.gtvbox.vimuhd.result" ->
-                    handleViMuPlayerResult(intent, resultCode, videoUrl)
                 "top.rootu.dddplayer.intent.result.VIEW" ->
                     handleDddPlayerResult(intent, resultCode, videoUrl)
                 // Others
@@ -1004,12 +1038,13 @@ class MainActivity : BaseActivity(),
         val pkg = listOf("net.gtvbox.videoplayer", "net.gtvbox.vimuhd").firstOrNull {
             try { packageManager.getPackageInfo(it, 0); true } catch (_: Exception) { false }
         } ?: return
+        val screen = resultScreen ?: lampaActivity
         lifecycleScope.launch {
-            val st = playerStateManager.getState(lampaActivity)
+            val st = playerStateManager.getState(screen)
             val url = videoUrl.takeUnless { it.isBlank() || it == "null" } ?: st.currentUrl ?: return@launch
             val upd = updateCurrentPlaylistItem(st.playlist, url, pos, dur, false) ?: return@launch
             playerStateManager.saveState(
-                activityJson = lampaActivity,
+                activityJson = screen,
                 playlist = upd.first,
                 currentIndex = upd.second,
                 currentUrl = url,
@@ -1020,7 +1055,7 @@ class MainActivity : BaseActivity(),
             upd.first[upd.second].timeline?.let { timeline ->
                 runVoidJsFunc("Lampa.Timeline.update", playerStateManager.convertTimelineToJsonString(timeline))
             }
-            val state = playerStateManager.getState(lampaActivity)
+            val state = playerStateManager.getState(screen)
             val currentItem = state.playlist.getOrNull(state.currentIndex) ?: return@launch
             val playJson = playerStateManager.getStateJson(state).apply {
                 currentItem.title?.takeIf { it.isNotEmpty() }?.let { if (!has("title")) put("title", it) }
@@ -1045,7 +1080,7 @@ class MainActivity : BaseActivity(),
                     }
                 }
             }
-            runPlayer(playJson, pkg, lampaActivity)
+            runPlayer(playJson, pkg, screen)
         }
     }
 
@@ -1303,26 +1338,88 @@ class MainActivity : BaseActivity(),
         }
     }
 
-    private fun handleViMuPlayerResult(intent: Intent, resultCode: Int, videoUrl: String) {
-        when (resultCode) {
-            RESULT_FIRST_USER -> {
-                Log.i(TAG, "Playback completed")
-                resultPlayer(videoUrl, 0, 0, true)
+    private fun handleViMuPlayerResult(intent: Intent, resultCode: Int, launch: ViMuLaunch) {
+        val report = top.rootu.lampa.player.ViMuResult.parse(intent, resultCode) ?: return
+        val state = playerStateManager.getState(launch.screen)
+        if (state.lastUpdated != launch.stateTime || state.extras["isIPTV"] == true || state.extras["isLIVE"] == true) return
+        val index = (if (report.url == null) {
+            state.currentIndex.takeIf { state.playlist.size == 1 }
+        } else {
+            state.playlist.indices.singleOrNull {
+                val item = state.playlist[it]
+                isCurrentPlaybackItem(item, report.url) || encodeUrlIfNeeded(item.url) == report.url
             }
-
-            RESULT_CANCELED, RESULT_VIMU_START, RESULT_VIMU_ENDED -> {
-                val pos = intent.getIntExtra("position", 0)
-                val dur = intent.getIntExtra("duration", 0)
-                if (pos > 0 && dur > 0) { // ViMu duration can be -1 on playback error
-                    val ended = isAfterEndCreditsPosition(pos.toLong(), dur.toLong())
-                    Log.i(TAG, "Playback stopped [position=$pos, duration=$dur, ended=$ended]")
-                    resultPlayer(videoUrl, pos, dur, ended)
-                }
-            }
-
-            RESULT_VIMU_ERROR -> Log.e(TAG, "Playback error")
-            else -> Log.e(TAG, "Invalid state [resultCode=$resultCode]")
+        }) ?: return
+        val item = state.playlist.getOrNull(index) ?: return
+        val timeline = item.timeline?.takeIf { it.hash.isNotBlank() && it.hash != "0" }
+        val sample = launch.saved[index]
+        val duration = report.duration.takeIf { it > 0 } ?: sample?.duration?.takeIf { it > 0 }
+            ?: ((timeline?.duration ?: 0.0) * 1000).toInt()
+        val position = if (report.completed && report.position == 0) duration else report.position
+        val completed = report.completed || isAfterEndCreditsPosition(position.toLong(), duration.toLong())
+        val previous = ((timeline?.time ?: 0.0) * 1000).toInt()
+        if (!completed && kotlin.math.abs(position.toLong() - previous) < 1000) return
+        val items = state.playlist.toMutableList()
+        items[index] = createUpdatedPlaylistItem(item, position, duration, completed)
+        playerStateManager.saveState(launch.screen, items, index, item.url, position.toLong(),
+            state.startIndex, state.extras)
+        val sameSample = sample != null && !completed && kotlin.math.abs(position.toLong() - sample.position) < 1000
+        val elapsed = if (sameSample) sample!!.elapsed else if (sample != null) android.os.SystemClock.elapsedRealtime() else launch.elapsed
+        val native = timeline != null && (sameSample || enqueueViMuProgress(state, timeline.hash, item.url, position, duration, completed, launch, elapsed))
+        if (timeline != null) items[index].timeline?.let {
+            val json = JSONObject(playerStateManager.convertTimelineToJsonString(it))
+            if (native) json.put("home_native", true).put("received", true).put("updated", viMuUnixTime(launch, elapsed))
+            runVoidJsFunc("Lampa.Timeline.update", json.toString())
         }
+        Log.i(TAG, "ViMu playback result [code=$resultCode, item=$index, position=$position, duration=$duration, queued=$native]")
+        lifecycleScope.launch { updatePlayNext(completed, launch.screen, clear = false) }
+    }
+
+    private fun sampleViMuProgress(launch: ViMuLaunch) {
+        val state = playerStateManager.getState(launch.screen)
+        if (state.lastUpdated != launch.stateTime || state.extras["isIPTV"] == true || state.extras["isLIVE"] == true) return
+        val sample = top.rootu.lampa.player.ViMuSessionReader(this).read(launch.packageName, launch.elapsed) ?: return
+        val index = state.playlist.indices.singleOrNull { i ->
+            val item = state.playlist[i]
+            if (!sample.url.isNullOrBlank()) isCurrentPlaybackItem(item, sample.url)
+            else {
+                val title = item.title ?: if (state.playlist.size == 1) launch.title else "Item ${i + 1}"
+                sample.title.isNotBlank() && sample.title == title
+            }
+        } ?: return
+        val item = state.playlist[index]
+        val hash = item.timeline?.hash?.takeIf { it.isNotBlank() && it != "0" } ?: return
+        val last = launch.saved[index]
+        val previous = last?.position ?: ((item.timeline.time) * 1000).toInt()
+        if (sample.position < 1000 || kotlin.math.abs(sample.position.toLong() - previous) < 1000 ||
+            (last != null && sample.elapsed <= last.elapsed)) return
+        val duration = sample.duration.takeIf { it > 0 } ?: ((item.timeline.duration) * 1000).toInt()
+        if (enqueueViMuProgress(state, hash, item.url, sample.position, duration, false, launch, sample.elapsed))
+            launch.saved[index] = ViMuSample(sample.position, duration, sample.elapsed)
+    }
+
+    private fun viMuUnixTime(launch: ViMuLaunch, elapsed: Long): Long =
+        launch.sampledAt + (elapsed - launch.elapsed).coerceAtLeast(0)
+
+    private fun enqueueViMuProgress(state: PlayerStateManager.PlaybackState, hash: String, url: String,
+                                    position: Int, duration: Int, completed: Boolean, launch: ViMuLaunch, elapsed: Long): Boolean {
+        val base = (state.extras["home_base"] as? String)?.takeIf { it.isNotBlank() } ?: return false
+        val meta = try { org.json.JSONArray(state.extras["tl_meta"] as? String ?: return false) }
+                   catch (_: JSONException) { return false }
+        val m = (0 until meta.length()).mapNotNull { meta.optJSONObject(it) }.singleOrNull { it.optString("h") == hash } ?: return false
+        val row = JSONObject().put("id", m.optString("id")).put("h", hash).put("c", m.optString("c"))
+            .put("t", position / 1000).put("d", duration / 1000)
+            .put("p", if (completed) 100.0 else if (duration > 0) (position * 100.0 / duration).coerceIn(0.0, 100.0) else 0.0)
+            .put("u", viMuUnixTime(launch, elapsed)).put("session", launch.id).put("event", "${launch.id}:$elapsed")
+            .put("op", if (completed) "completed" else "progress").put("ended", completed)
+        m.optJSONObject("r")?.let {
+            val resume = JSONObject(it.toString())
+            resume.remove("pi")
+            if (resume.optString("src") == "url") resume.put("url", url)
+            if (resume.toString().length <= 32000) row.put("resume", resume)
+        }
+        top.rootu.lampa.player.ProgressOutbox.init(this)
+        return top.rootu.lampa.player.ProgressOutbox.enqueue(base, org.json.JSONArray().put(row))
     }
 
     private fun handleGenericPlayerResult(intent: Intent, resultCode: Int, videoUrl: String) {
@@ -1347,13 +1444,36 @@ class MainActivity : BaseActivity(),
     private fun setupIntents() {
         resultLauncher =
             registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-                if(playbackUiOwner.isNotEmpty()&&playbackUiOwner!=ProfileRuntime.scopeKey("playback_ui"))endPlayerSession()
-                else handlePlayerResult(result)
+                if (playbackUiOwner.isNotEmpty() && playbackUiOwner != ProfileRuntime.scopeKey("playback_ui")) {
+                    resultScreen = null
+                    viMuLaunch = null
+                    viMuHandler.removeCallbacks(viMuSampler)
+                    endPlayerSession()
+                } else {
+                    try { handlePlayerResult(result) } finally { resultScreen = null }
+                }
             }
         speechLauncher =
             registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
                 handleSpeechResult(result)
             }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("player_owner", playbackUiOwner)
+        outState.putString("player_screen", resultScreen)
+        viMuLaunch?.let { launch ->
+            outState.putBundle("vimu_launch", Bundle().apply {
+                putString("screen", launch.screen)
+                putLong("state_time", launch.stateTime)
+                putLong("sampled_at", launch.sampledAt)
+                putString("id", launch.id)
+                putString("package", launch.packageName)
+                putLong("elapsed", launch.elapsed)
+                putString("title", launch.title)
+            })
+        }
     }
 
     private fun setupUI() {
@@ -3099,8 +3219,8 @@ class MainActivity : BaseActivity(),
                     card = card
                 )
             }
-            state?.let {
-                createBaseIntent(it)?.let {
+            state?.let { playState ->
+                createBaseIntent(playState)?.let {
                     // Get available players
                     val availablePlayers =
                         getAvailablePlayers(it).takeIf { it.isNotEmpty() } ?: run {
@@ -3122,11 +3242,22 @@ class MainActivity : BaseActivity(),
                             playActivity
                         )
                         // Launch Player
-                        launchPlayer(it)
+                        val vimu = if (selectedPlayer.lowercase(Locale.ROOT) in VIMU_PACKAGES) {
+                            val elapsed = android.os.SystemClock.elapsedRealtime()
+                            val anchor = playState.extras["home_clock_ms"] as? Number
+                            val anchorElapsed = playState.extras["home_clock_elapsed"] as? Number
+                            // ViMu provides no sample time. Use the launch as a conservative lower bound
+                            // so a late callback cannot replace progress from a newer session.
+                            val sampledAt = if (anchor != null && anchorElapsed != null && elapsed >= anchorElapsed.toLong())
+                                anchor.toLong() + elapsed - anchorElapsed.toLong() else System.currentTimeMillis()
+                            ViMuLaunch(playActivity, playState.lastUpdated, sampledAt, java.util.UUID.randomUUID().toString(),
+                                selectedPlayer, elapsed, videoTitle)
+                        } else null
+                        launchPlayer(it, resultActivity = playActivity, viMu = vimu)
                     } else {
                         // Show player selection dialog
                         Log.i(TAG, "runPlayer: ДИАЛОГ выбора плеера: selected='$selectedPlayer' homePlayer=$homePlayer доступно=${availablePlayers.map { p -> p.activityInfo.packageName }}")
-                        showPlayerSelectionDialog(availablePlayers, jsonObject, isIPTV || isLIVE, isTorrentLaunch)
+                        showPlayerSelectionDialog(availablePlayers, jsonObject, isIPTV || isLIVE, isTorrentLaunch, playActivity)
                     }
                 }
             }
@@ -3919,8 +4050,10 @@ class MainActivity : BaseActivity(),
             // Handle playback position
             when (playerTimeCode) {
                 "continue", "again" -> {
-                    putExtra("position", position.toInt())
-                    putExtra("startfrom", position.toInt())
+                    val start = position.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+                    putExtra("position", start)
+                    putExtra("startfrom", start)
+                    putExtra("forceresume", false)
                 }
 
                 "ask" -> {
@@ -4192,7 +4325,7 @@ class MainActivity : BaseActivity(),
         setLampaScreensaver(true)
     }
 
-    private fun launchPlayer(intent: Intent, policyChecked: Boolean = false) {
+    private fun launchPlayer(intent: Intent, resultActivity: String, policyChecked: Boolean = false, viMu: ViMuLaunch? = null) {
         if(ProfileRuntime.enabled() && !policyChecked){
             val owner=ProfileRuntime.snapshot()
             val meta=try { org.json.JSONArray(intent.getStringExtra("tl_meta") ?: "[]") } catch (_: Exception) { org.json.JSONArray() }
@@ -4216,7 +4349,7 @@ class MainActivity : BaseActivity(),
                 runOnUiThread {
                     if(ProfileRuntime.contextJson()!=owner.toString()) return@runOnUiThread
                     when {
-                        code==200 -> launchPlayer(intent,true)
+                        code==200 -> launchPlayer(intent,resultActivity,true,viMu)
                         code==401 -> App.toast("Сессия истекла — откройте профиль заново",true)
                         code==403 -> App.toast(if(error.contains("source_disabled")) "Источник выключен в профиле" else "Просмотр не разрешён в этом профиле",true)
                         else -> App.toast("Проверка доступа недоступна — повторите",true)
@@ -4226,6 +4359,8 @@ class MainActivity : BaseActivity(),
             return
         }
         playbackUiOwner=ProfileRuntime.scopeKey("playback_ui")
+        resultScreen = resultActivity
+        viMuLaunch = viMu
         try {
             if(intent.getStringExtra("home_source")!="lift")debugLogIntentData(TAG, intent)
             // Mark that the upcoming onPause() is caused by launching our external player,
@@ -4244,7 +4379,13 @@ class MainActivity : BaseActivity(),
                 setLampaScreensaver(false)
             }
             resultLauncher.launch(intent)
+            if (viMu != null) {
+                viMuHandler.removeCallbacks(viMuSampler)
+                viMuHandler.postDelayed(viMuSampler, 3_000L)
+            }
         } catch (e: Exception) {
+            resultScreen = null
+            viMuLaunch = null
             endPlayerSession() // no player launched -> onPause won't be a player launch
             logDebug("Failed to launch player: ${e.message}")
             App.toast(R.string.no_launch_player, true)
@@ -4255,7 +4396,8 @@ class MainActivity : BaseActivity(),
         players: List<ResolveInfo>,
         jsonObject: JSONObject,
         isIPTV: Boolean,
-        isTorrent: Boolean
+        isTorrent: Boolean,
+        activity: String
     ) {
         val mainActivity = this
         val listAdapter = AppListAdapter(mainActivity, players)
@@ -4275,7 +4417,7 @@ class MainActivity : BaseActivity(),
             }
 
             dialog.dismiss()
-            runPlayer(jsonObject, selectedPlayer)
+            runPlayer(jsonObject, selectedPlayer, activity)
         }
 
         val playerChooserDialog = playerChooser.create()
@@ -4311,9 +4453,14 @@ class MainActivity : BaseActivity(),
             logDebug("Skipping invalid update - zero position/duration for non-ended playback")
             return
         }
+        val screen = resultScreen ?: lampaActivity
+        val proven = pendingCompletedUrls
+        pendingCompletedUrls = emptyList()
+        val updates = pendingTlUpdates
+        pendingTlUpdates = emptyMap()
         lifecycleScope.launch {
             // Get current state and resolve which video URL we're processing
-            val currentState = playerStateManager.getState(lampaActivity)
+            val currentState = playerStateManager.getState(screen)
             val videoUrl = endedVideoUrl.takeUnless { it.isBlank() || it == "null" }
                 ?: currentState.currentUrl
                 ?: return@launch  // Exit if no valid URL found
@@ -4325,9 +4472,19 @@ class MainActivity : BaseActivity(),
                 durationMillis,
                 ended
             ) ?: return@launch  // Exit if current item not found
+            // Only completed items named by the player may be changed.
+            proven.forEach { u ->
+                val idx = updatedPlaylist.indexOfFirst { isCurrentPlaybackItem(it, u) }
+                if (idx >= 0 && idx != foundIndex) {
+                    updatedPlaylist[idx] = createCompletedPlaylistItem(updatedPlaylist[idx])
+                    updatedPlaylist[idx].timeline?.let { tl ->
+                        runVoidJsFunc("Lampa.Timeline.update", withActionTime(playerStateManager.convertTimelineToJsonString(tl), updates))
+                    }
+                }
+            }
             // Persist the updated state
-            playerStateManager.saveState(
-                activityJson = lampaActivity,
+            val saved = playerStateManager.saveState(
+                activityJson = screen,
                 playlist = updatedPlaylist,
                 currentIndex = foundIndex,
                 currentUrl = videoUrl,
@@ -4335,36 +4492,25 @@ class MainActivity : BaseActivity(),
                 startIndex = currentState.startIndex, // Maintain original starting point
                 extras = currentState.extras // Don't loose extras
             )
-            // Серии, которые реально досмотрели до конца (автопереход во встроенном плеере), отмечаем по одной.
-            // Раньше отмечался весь диапазон между стартом и текущей серией: ручной прыжок E1→E6 закрывал E2–E5, которые не открывались.
-            val proven = pendingCompletedUrls; pendingCompletedUrls = emptyList()
-            proven.forEach { u ->
-                val idx = updatedPlaylist.indexOfFirst { isCurrentPlaybackItem(it, u) }
-                if (idx >= 0 && idx != foundIndex) {
-                    updatedPlaylist[idx] = createCompletedPlaylistItem(updatedPlaylist[idx])
-                    updatedPlaylist[idx].timeline?.let { tl ->
-                        runVoidJsFunc("Lampa.Timeline.update", withActionTime(playerStateManager.convertTimelineToJsonString(tl)))
-                    }
-                }
-            }
             // Notify UI of current item's timeline update
             updatedPlaylist[foundIndex].timeline?.let { timeline ->
                 runVoidJsFunc(
                     "Lampa.Timeline.update",
-                    withActionTime(playerStateManager.convertTimelineToJsonString(timeline))
+                    withActionTime(playerStateManager.convertTimelineToJsonString(timeline), updates)
                 )
             }
             // Update PlayNext (must finish before clearState)
             // Critical section - ensure ordering
             if (ended) {
                 val updateJob = launch(Dispatchers.Default) {
-                    updatePlayNext(true) // Runs in background
+                    updatePlayNext(true, screen, clear = false)
                 }
                 updateJob.join() // Wait for completion before clearing state
-                playerStateManager.clearState(lampaActivity)
+                if (playerStateManager.getState(screen).lastUpdated == saved.lastUpdated)
+                    playerStateManager.clearState(screen)
             } else {
                 launch(Dispatchers.Default) {
-                    updatePlayNext(false) // Fire-and-forget for non-ended case
+                    updatePlayNext(false, screen) // Fire-and-forget for non-ended case
                 }
             }
         }
@@ -4450,7 +4596,8 @@ class MainActivity : BaseActivity(),
                 hash = item.timeline?.hash ?: "0",
                 time = if (ended) 0.0 else positionMillis / 1000.0,
                 duration = if (ended) 0.0 else durationMillis / 1000.0,
-                percent = if (ended) 100 else percent
+                percent = if (ended) 100 else percent,
+                profile = item.timeline?.profile
             )
         )
     }
@@ -4503,14 +4650,14 @@ class MainActivity : BaseActivity(),
     /**
      * Updates Watch Next on Android TV.
      */
-    private suspend fun updatePlayNext(ended: Boolean) = withContext(Dispatchers.Default) {
+    private suspend fun updatePlayNext(ended: Boolean, activity: String = lampaActivity, clear: Boolean = true) = withContext(Dispatchers.Default) {
         if (!isTvContentProviderAvailable) return@withContext
         try {
             // The card runPlayer stored with this state came with the play request; the activity can be
             // the page before.
-            val card = (playerStateManager.getState(lampaActivity).extras[LAMPA_CARD_KEY] as? String)
+            val card = (playerStateManager.getState(activity).extras[LAMPA_CARD_KEY] as? String)
                 ?.let { getJson(it, LampaCard::class.java) }
-                ?: getCardFromActivity(lampaActivity) ?: return@withContext
+                ?: getCardFromActivity(activity) ?: return@withContext
             // Get current playback state
             // val state = playerStateManager.getState(lampaActivity)
             // Get state by matching card (must be added with saveState!)
@@ -4520,12 +4667,12 @@ class MainActivity : BaseActivity(),
                 ended -> { // Case 1: Playback ended - remove from Continue Watching
                     logDebug("PlayNext: remove ${card.id} and clearState [ended]")
                     WatchNext.removeContinueWatch(card) // FIXME: don't remove if added to PlayNext by user
-                    playerStateManager.clearState(lampaActivity)
+                    if (clear) playerStateManager.clearState(activity)
                 }
                 // Case 2: Valid ongoing playback - update Continue Watching
                 state.currentItem != null && !state.isEnded -> {
                     logDebug("PlayNext: Updating ${card.id}")
-                    WatchNext.addLastPlayed(card, lampaActivity)
+                    WatchNext.addLastPlayed(card, activity)
                 }
 
                 else -> { // Case 3: No valid state - just log
