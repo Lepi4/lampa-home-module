@@ -283,6 +283,13 @@ public static class KpUnified
         string a = DateOf(c), b = (string)c["kp_added"] ?? "";
         string key = string.CompareOrdinal(a, b) >= 0 ? a : b;
         string media = (string)c["media_type"] ?? ((c["name"] != null || c["original_name"] != null) ? "tv" : "movie");
+        long? published = (long?)c["home_torrent_published_at"];
+        if (published != null)
+        {
+            string releaseDate = DateTimeOffset.FromUnixTimeMilliseconds(published.Value).UtcDateTime.ToString("yyyy-MM-dd");
+            if (string.CompareOrdinal(releaseDate, key) > 0) key = releaseDate;
+            return key;
+        }
         long? bump = ReleasePolicy.BumpAt(media, (long?)c["id"] ?? 0);
         if (bump != null)
         {
@@ -298,6 +305,27 @@ public static class KpUnified
     // Индийское и турецкое по языку оригинала не показываем.
     // Аниме: мультипликация (жанр 16) японского производства. anime: null — всё, "no" — без аниме
     public static bool IsAnime(JObject c) => CardKind.IsAnime(c);
+
+    static async Task MergeRecentTorrents(string media, Dictionary<long, JObject> cards, Func<JObject, bool> accepts)
+    {
+        var recent = ReleasePolicy.RecentTorrents(media);
+        var lookup = recent.Where(item => !cards.ContainsKey(item.id))
+            .ToDictionary(item => item.id, item => KpMap.TmdbCard(media, item.id));
+        if (lookup.Count > 0)
+            await Task.WhenAny(Task.WhenAll(lookup.Values), Task.Delay(TimeSpan.FromSeconds(2)));
+        foreach (var (id, at) in recent)
+        {
+            if (!cards.TryGetValue(id, out var card))
+            {
+                if (!lookup.TryGetValue(id, out var pending) || !pending.IsCompletedSuccessfully) continue;
+                card = pending.Result;
+            }
+            if (card == null || (bool?)card["adult"] == true || BadLang.Contains((string)card["original_language"] ?? "")
+                || !accepts(card)) continue;
+            card["home_torrent_published_at"] = at;
+            cards[id] = card;
+        }
+    }
 
     public static async Task<(JArray results, int total)> NewReleases(string media, int page, string tok, string anime = null, bool requireSource = false)
     {
@@ -409,8 +437,9 @@ public static class KpUnified
             }
         }
 
-        // и среди «свежего» kino.pub тоже убираем индийское/турецкое
-        var items = merged.Values.Where(c => !BadLang.Contains((string)c["original_language"] ?? "")&&string.CompareOrdinal(SortKey(c),from)>=0).ToList();
+        if (page == 1) await MergeRecentTorrents(media, merged, c => anime != "no" || CardKind.Kind(c) == "series");
+        var items = merged.Values.Where(c => !BadLang.Contains((string)c["original_language"] ?? "")
+            && string.CompareOrdinal(SortKey(c), from) >= 0).ToList();
         if (anime == "no") items = items.Where(c => CardKind.Kind(c)=="series"&&
             !(c["genres_ru"] as JArray??new JArray()).Any(g=>System.Text.RegularExpressions.Regex.IsMatch((string)g??"","мульт|анимац|anime|animation",System.Text.RegularExpressions.RegexOptions.IgnoreCase))).ToList();
         items = items.OrderByDescending(SortKey, StringComparer.Ordinal).ToList();
@@ -427,24 +456,25 @@ public static class KpUnified
         public readonly SemaphoreSlim Gate = new(1, 1);
         public readonly List<JObject> Items = new();
         public readonly HashSet<string> Seen = new();
-        public int Next = 1, SourceTotal = 1, Span, Widened;
+        public int Next = 1, SourceTotal = 1, Span;
         public bool End;
-        public DateTime Used = DateTime.UtcNow;
+        public readonly DateTime Created = DateTime.UtcNow;
     }
     static readonly ConcurrentDictionary<string, TopPool> TopPools = new();
 
-    public static async Task<(JArray results, int total)> TopNew(int page, int months, double minRate, string tok, bool sourcePage=false)
+    public static async Task<(JArray results, int total)> TopNew(int page, int months, double minRate, string tok, bool sourcePage=false, bool fresh=false)
     {
         months=BestNoveltyMonths;
         page = Math.Max(1, page);
         // Public virtual pagination already packs and deduplicates the raw batches.
         // A second partial-page pager here skipped items and stalled at its 40-page cap.
         if(sourcePage){var raw=await TopSlice(page,months,minRate,tok);return(new JArray(raw.items),Math.Min(500,raw.totalPages));}
-        foreach (var stale in TopPools.Where(x => DateTime.UtcNow - x.Value.Used > TimeSpan.FromMinutes(10)).Select(x => x.Key).ToList()) TopPools.TryRemove(stale, out _);
+        foreach (var stale in TopPools.Where(x => DateTime.UtcNow - x.Value.Created > TimeSpan.FromMinutes(10)).ToList())
+            TopPools.TryRemove(stale);
         string key = Profiles.CurrentId + "|" + months + "|" + minRate.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+        if (fresh && page == 1) TopPools.TryRemove(key, out _);
         var pool = TopPools.GetOrAdd(key, _ => new TopPool { Span = months });
         await pool.Gate.WaitAsync();
-        pool.Used = DateTime.UtcNow;
         try
         {
             // Одна порция источников на запрос. Следующую страницу «Смотреть все» догружает само, без ожидания полной двадцатки.
@@ -542,8 +572,21 @@ public static class KpUnified
         }
 
         // русское название и озвучка — как в остальных лентах (фильмы и сериалы проверяются вместе, не друг за другом)
-        var movies = new JArray(merged.Where(kv => kv.Key.StartsWith("movie:")).Select(kv => kv.Value));
-        var tvs = new JArray(merged.Where(kv => kv.Key.StartsWith("tv:")).Select(kv => kv.Value));
+        var moviesById = merged.Where(kv => kv.Key.StartsWith("movie:")).Select(kv => kv.Value).ToDictionary(c => (long)c["id"]);
+        var tvsById = merged.Where(kv => kv.Key.StartsWith("tv:")).Select(kv => kv.Value).ToDictionary(c => (long)c["id"]);
+        if (page == 1)
+        {
+            bool Rated(JObject card)
+            {
+                double rating = (double?)card["vote_average"] ?? 0;
+                int votes = (int?)card["vote_count"] ?? 0;
+                return (votes >= 100 && rating >= minRate) ||
+                    ((string)card["original_language"] == "ru" && votes >= 25 && rating >= Math.Max(6.5, minRate - 0.9));
+            }
+            await Task.WhenAll(MergeRecentTorrents("movie", moviesById, Rated), MergeRecentTorrents("tv", tvsById, Rated));
+        }
+        var movies = new JArray(moviesById.Values);
+        var tvs = new JArray(tvsById.Values);
         await Task.WhenAll(
             Availability.Filter(movies, "movie", tok, KpStore.DefaultProfile, 400),
             Availability.Filter(tvs, "tv", tok, KpStore.DefaultProfile, 400));
@@ -577,10 +620,15 @@ public static class KpUnified
     }
 
     // «Аниме»: японские аниме-сериалы, новые (по дате выхода) впереди и дальше без конца
-    public static Task<(JArray results, int total)> AnimeList(int page)
+    public static async Task<(JArray results, int total)> AnimeList(int page)
     {
         string to = DateTime.UtcNow.Date.ToString("yyyy-MM-dd");
-        return DiscoverPaged($"discover/tv?language=ru&sort_by=first_air_date.desc&with_genres=16&with_original_language=ja&first_air_date.lte={to}&vote_count.gte=2", "tv", page);
+        var result = await DiscoverPaged($"discover/tv?language=ru&sort_by=first_air_date.desc&with_genres=16&with_original_language=ja&first_air_date.lte={to}&vote_count.gte=2", "tv", page);
+        if (page > 1) return result;
+        var merged = result.results.Children<JObject>().ToDictionary(c => (long)c["id"]);
+        await MergeRecentTorrents("tv", merged, IsAnime);
+        return (new JArray(merged.Values.OrderByDescending(c => c["home_torrent_published_at"] != null ? SortKey(c) : DateOf(c),
+            StringComparer.Ordinal)), result.total);
     }
 
     // «Мультфильмы»: все полнометражные мультфильмы (отечественные и зарубежные вместе), сначала новинки, дальше по убыванию даты выхода.

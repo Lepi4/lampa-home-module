@@ -31,7 +31,6 @@ public static class Availability
 
     static readonly Regex reCyr = new("[А-Яа-яЁё]", RegexOptions.Compiled);
     static readonly Regex reCjk = new("[぀-ヿ㐀-鿿가-힯]", RegexOptions.Compiled);
-    static readonly Regex reVoice = new(@"Дубл|дубл|MVO|DVO|AVO|\bПМ\b|\bЛД\b|\bЛМ\b|\bАП\b|озвуч|Озвуч|Многоголос|Закадров|SHIZA|AniLibria|Anilibria|AniDub|\bDUB\b|\bRUS\b", RegexOptions.Compiled);
 
     static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     static bool Fresh(AEntry e) => Now - e.at < (e.ok ? 12 * 3600 : 3 * 3600);
@@ -112,20 +111,27 @@ public static class Availability
     }
 
     // живая раздача с русской озвучкой: сиды > 0 и (язык rus, озвучка в данных или в названии)
-    static async Task<bool> TorrentRu(JObject c, string profileId)
+    static async Task<bool?> TorrentRu(JObject c, string profileId)
     {
         string ru = (string)c["title"] ?? (string)c["name"] ?? "";
         string orig = (string)c["original_title"] ?? (string)c["original_name"] ?? "";
         var queries = new[] { ru, orig }.Where(q => !string.IsNullOrWhiteSpace(q) && !reCjk.IsMatch(q)).Distinct().ToList();
         bool ruOrig = (string)c["original_language"] == "ru";
         JObject best = null;
+        DateTimeOffset? latest = null;
+        bool complete = queries.Count > 0;
         int bestRank = int.MinValue, bestTier = int.MinValue, bestSd = int.MinValue;
 
         foreach (var q in queries)
         {
             JArray results;
-            try { results = await JacredSearch.Aggregate("Query=" + Uri.EscapeDataString(q), applyHideFilter: true, profileId: profileId); }
-            catch { continue; }
+            try
+            {
+                var search = await JacredSearch.Search("Query=" + Uri.EscapeDataString(q), applyHideFilter: true, profileId: profileId);
+                results = search.Results;
+                complete &= search.Complete;
+            }
+            catch { complete = false; continue; }
             foreach (var r in results.Children<JObject>())
             {
                 if (!int.TryParse((string)r["Seeders"] ?? "0", out int seeders) || seeders <= 0) continue;
@@ -136,9 +142,11 @@ public static class Availability
                 if (movie && int.TryParse(date, out int cardYear) && !ReleasePolicy.MovieYearFits(title, cardYear, ru + " " + orig)) continue;
                 if (ReleasePolicy.Hide(r, profileId)) continue;
                 if (ReleasePolicy.BlockedQuality(r, profileId)) continue;
-                bool rus = ruOrig || (r["languages"] is JArray l && l.Any(x => (string)x == "rus"));
-                bool voices = r["info"]?["voices"] is JArray v && v.Count > 0;
-                if (!(rus || voices || reVoice.IsMatch(title))) continue;
+                if (!ruOrig && !ReleasePolicy.HasRuAudio(r)) continue;
+                if (DateTimeOffset.TryParse((string)r["PublishDate"], System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AssumeUniversal, out var published)
+                    && published <= DateTimeOffset.UtcNow && (latest == null || published > latest))
+                    latest = published;
                 int typeRank = ReleasePolicy.TypeRankScore(CardQuality.TypeLabel(title));
                 int tier = CardQuality.Tier(title);
                 if (best == null || ReleasePolicy.BetterRelease(typeRank, tier, seeders, bestRank, bestTier, bestSd))
@@ -150,9 +158,9 @@ public static class Availability
                 }
             }
         }
-        if (best == null) return false;
+        if (best == null) return complete ? false : null;
         string media = (string)c["media_type"] ?? ((c["name"] != null || c["original_name"] != null) ? "tv" : "movie");
-        ReleasePolicy.Track(media, (long?)c["id"] ?? 0, (string)best["Title"] ?? "", profileId);
+        ReleasePolicy.Track(media, (long?)c["id"] ?? 0, (string)best["Title"] ?? "", profileId, latest);
         return true;
     }
 
@@ -179,14 +187,20 @@ public static class Availability
 
             // 1) уже сопоставлен с kino.pub — показываем сразу, без запросов
             long kp = (long?)c["kp_id"] ?? KpMap.CachedKp(media, id);
-            if (kp > 0) ok = true;
+            if (kp > 0 && tok != null) ok = true;
 
             // 2) раздачи JacRed (все трекеры сразу: rutracker, rutor, kinozal, nnmclub, megapeer, bitru, lostfilm, baibako,
             //    torrentby, hdrezka, selezen, animelayer, anilibria, anifilm) — локальный запрос, дешёвый
-            if (!ok)
+            if (!await JacredAlive()) unknown = !ok;
+            else
             {
-                if (!await JacredAlive()) unknown = true;
-                else { try { ok = await TorrentRu(c, profileId); } catch { unknown = true; } }
+                try
+                {
+                    var torrent = await TorrentRu(c, profileId);
+                    ok |= torrent == true;
+                    unknown = !ok && torrent == null;
+                }
+                catch { unknown = !ok; }
             }
 
             // 3) нигде не нашли — спрашиваем kino.pub (дорого, поэтому в пределах лимита; результат запоминается в карте)

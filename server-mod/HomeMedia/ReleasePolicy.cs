@@ -15,8 +15,8 @@ namespace HomeMedia;
 public static class ReleasePolicy
 {
     static readonly Regex reSubs = new(@"\bСТ\b|\[СТ\]|\bSub\b|\bSUB\b|субтитр", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    static readonly Regex reRu = new(@"Дубл|дубл|\bMVO\b|\bDVO\b|\bAVO\b|\bПМ\b|\bЛД\b|\bЛМ\b|\bАП\b|озвуч|Озвуч|Многоголос|Закадров|\bDUB\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    public const int RuClassifierVersion = 2;
+    static readonly Regex reRu = new(@"Дубл|\bMVO\b|\bDVO\b|\bAVO\b|\bПМ\b|\bЛД\b|\bЛМ\b|\bАП\b|озвуч|Многоголос|Закадров|\bDUB\b|\bRUS\b|\bLostFilm\b|\bHDRezka\b|\bRed\s+Head\s+Sound\b|\bAniLibria\b|\bAniDub\b|\bSHIZA\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    public const int RuClassifierVersion = 3;
     static readonly string[] TypeRank = { "TS", "DVD", "HDRIP", "WEBRIP", "WEBDL", "BDRIP" };
     static readonly HashSet<string> Cam = new(StringComparer.OrdinalIgnoreCase)
         { "TS", "CAMRIP", "CAM", "HDCAM", "TC", "TELESYNC", "TELECINE", "SCREENER", "DVDSCR", "TSRIP" };
@@ -74,8 +74,7 @@ public static class ReleasePolicy
         string t = (string)r["Title"] ?? "";
         var voices = r["info"]?["voices"] as JArray;
         var langs = r["languages"] as JArray;
-        bool rus = langs != null && langs.Any(x => (string)x == "rus");
-        if (IsSubtitlesOnly(t)) return (voices != null && voices.Count > 0);
+        bool rus = langs != null && langs.Any(x => string.Equals((string)x, "rus", StringComparison.OrdinalIgnoreCase));
         return (voices != null && voices.Count > 0) || reRu.IsMatch(t) || rus;
     }
 
@@ -132,7 +131,7 @@ public static class ReleasePolicy
         }
     }
 
-    public static void Track(string media, long tmdb, string title, string profileId)
+    public static void Track(string media, long tmdb, string title, string profileId, DateTimeOffset? published = null)
     {
         if (tmdb <= 0) return;
         string type = NormType(CardQuality.TypeLabel(title));
@@ -141,6 +140,11 @@ public static class ReleasePolicy
         int rank = Rank(type);
         HomeDb.With(c =>
         {
+            if (published != null)
+                HomeDb.Exec(c, @"INSERT INTO release_torrent_fresh(profile_id,media,tmdb,published_at)
+                    VALUES(@p,@m,@t,@at) ON CONFLICT(profile_id,media,tmdb) DO UPDATE SET
+                    published_at=MAX(release_torrent_fresh.published_at,excluded.published_at)",
+                    ("@p", profileId), ("@m", media), ("@t", tmdb), ("@at", published.Value.ToUnixTimeMilliseconds()));
             var row = HomeDb.Query(c,
                 "SELECT type,tier FROM release_events WHERE profile_id=@p AND media=@m AND tmdb=@t",
                 ("@p", profileId), ("@m", media), ("@t", tmdb)).FirstOrDefault();
@@ -164,18 +168,15 @@ public static class ReleasePolicy
         return row?[0] is long l ? l : null;
     }
 
-    static readonly HttpClient episodeHttp = new() { Timeout = TimeSpan.FromSeconds(7) };
-    static readonly Regex reSE = new(@"(?:S(?<s>\d{1,2})\s*\.?\s*E(?<e>\d{1,3}))|(?:(?<s2>\d{1,2})\s*x\s*(?<e2>\d{1,3}))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    public static (int s, int e) ParseEpisode(string title)
+    public static List<(long id, long at)> RecentTorrents(string media)
     {
-        var m = reSE.Match(title ?? "");
-        if (!m.Success) return (0, 0);
-        int s = int.TryParse(m.Groups["s"].Value, out var a) ? a : int.TryParse(m.Groups["s2"].Value, out a) ? a : 0;
-        int e = int.TryParse(m.Groups["e"].Value, out var b) ? b : int.TryParse(m.Groups["e2"].Value, out b) ? b : 0;
-        return s > 0 && e > 0 ? (s, e) : (0, 0);
+        return HomeDb.With(c => HomeDb.Query(c, @"SELECT tmdb,published_at FROM release_torrent_fresh
+            WHERE profile_id=@p AND media=@m AND published_at>=@since ORDER BY published_at DESC,tmdb LIMIT 12",
+            ("@p", Profiles.CurrentId), ("@m", media), ("@since", HomeDb.Now() - 7L * 86400_000))
+            .Select(r => (Convert.ToInt64(r[0]), Convert.ToInt64(r[1]))).ToList());
     }
 
+    static readonly HttpClient episodeHttp = new() { Timeout = TimeSpan.FromSeconds(7) };
     // null — источник не ответил / эпизод неизвестен (не скрываем); false — есть только СТ/Sub без русской озвучки.
     public static async Task<bool?> EpisodeHasRuAsync(string media, long tmdb, string title, int season, int episode)
     {
@@ -191,32 +192,34 @@ public static class ReleasePolicy
             if (HomeDb.Now() - at < (ru ? 30L * 86400_000 : 6L * 3600_000)) return ru;
         }
 
-        bool? result = null;
-        foreach (var q in new[] { $"{title} S{season:D2}E{episode:D2}", $"{title} {season}x{episode:D2}" })
+        bool confirmedRu = false, foundSubtitlesOnly = false, complete = true;
+        foreach (var q in new[] { $"{title} S{season:D2}E{episode:D2}", $"{title} {season}x{episode:D2}", title })
         {
             try
             {
-                var arr = await JacredSearch.Aggregate("Query=" + Uri.EscapeDataString(q), applyHideFilter: true, profileId: profileId);
-                result = false;
+                var (arr, answered) = await JacredSearch.Search("Query=" + Uri.EscapeDataString(q));
+                complete &= answered;
                 foreach (var r in arr.Children<JObject>())
                 {
                     if (!int.TryParse((string)r["Seeders"] ?? "0", out int sd) || sd <= 0) continue;
-                    if (ParseEpisode((string)r["Title"] ?? "") != (season, episode)) continue;
-                    if (Hide(r, profileId)) continue;
-                    if (HasRuAudio(r)) { result = true; break; }
+                    string release = (string)r["Title"] ?? "";
+                    if (!ParseEpisodes(release).Contains((season, episode))) continue;
+                    if (BlockedQuality(r, profileId)) continue;
+                    if (HasRuAudio(r)) { confirmedRu = true; break; }
+                    foundSubtitlesOnly |= IsSubtitlesOnly(release);
                 }
-                if (result == true) break;
+                if (confirmedRu) break;
             }
-            catch { }
+            catch { complete = false; }
         }
-        if (result == null) return null;
+        if (!confirmedRu && !(complete && foundSubtitlesOnly)) return null;
 
         HomeDb.With(c => HomeDb.Exec(c, @"INSERT INTO release_episodes(profile_id,media,tmdb,season,episode,has_ru,checked_at)
             VALUES(@p,@m,@t,@s,@e,@ru,@at)
             ON CONFLICT(profile_id,media,tmdb,season,episode) DO UPDATE SET has_ru=@ru,checked_at=@at",
             ("@p", profileId), ("@m", media), ("@t", tmdb), ("@s", season), ("@e", episode),
-            ("@ru", result == true ? 1 : 0), ("@at", HomeDb.Now())));
-        return result;
+            ("@ru", confirmedRu ? 1 : 0), ("@at", HomeDb.Now())));
+        return confirmedRu;
     }
 
     // S01E07, S01E07-E08, 01x07, 01x01-07, «1 сезон: 1-7 серии».
@@ -230,24 +233,27 @@ public static class ReleasePolicy
             int b = m.Groups["e2"].Success ? int.Parse(m.Groups["e2"].Value) : a;
             for (int e = a; e <= b; e++) list.Add((s, e));
         }
-        foreach (Match m in Regex.Matches(t, @"(?<!\d)(?<s>\d{1,2})\s*x\s*(?<e>\d{1,3})(?:\s*[-–]\s*(?<e2>\d{1,3}))?", RegexOptions.IgnoreCase))
+        foreach (Match m in Regex.Matches(t, @"(?<!\d)(?<s>\d{1,2})\s*[xх]\s*(?<e>\d{1,3})(?:\s*[-–]\s*(?<e2>\d{1,3}))?", RegexOptions.IgnoreCase))
         {
             int s = int.Parse(m.Groups["s"].Value), a = int.Parse(m.Groups["e"].Value);
             int b = m.Groups["e2"].Success ? int.Parse(m.Groups["e2"].Value) : a;
             for (int e = a; e <= b; e++) list.Add((s, e));
         }
-        var range = Regex.Match(t, @"(?<s>\d{1,2})\s*сезон[^0-9]*(?<a>\d{1,3})\s*[-–]\s*(?<b>\d{1,3})\s*сери", RegexOptions.IgnoreCase);
-        if (range.Success)
+        const string seasonBeforeNumber = @"(?<!\p{L})сезон\s*:?\s*(?<s>\d{1,2})\s*[/,:;]?\s*(?:серии|серия|эпизоды)\s*:?\s*(?<a>\d{1,3})(?:\s*[-–]\s*(?<b>\d{1,3}))?(?!\d)";
+        const string seasonAfterNumber = @"(?<!\d)(?<s>\d{1,2})\s*сезон\s*[:(]?\s*(?<a>\d{1,3})(?:\s*[-–]\s*(?<b>\d{1,3}))?\s*(?:сери|из\s+\d)";
+        foreach (Match range in Regex.Matches(t, $"{seasonBeforeNumber}|{seasonAfterNumber}", RegexOptions.IgnoreCase))
         {
-            int s = int.Parse(range.Groups["s"].Value), a = int.Parse(range.Groups["a"].Value), b = int.Parse(range.Groups["b"].Value);
+            int s = int.Parse(range.Groups["s"].Value), a = int.Parse(range.Groups["a"].Value);
+            int b = range.Groups["b"].Success ? int.Parse(range.Groups["b"].Value) : a;
             for (int e = a; e <= b; e++) list.Add((s, e));
         }
-        return list.Distinct().ToList();
+        return list.Where(ep => ep.s > 0 && ep.e > 0).Distinct().ToList();
     }
 
     // Горячий путь: только чтение индекса. null — ещё не индексировано (fail-open).
     public static bool? EpisodeRu(string media, long tmdb, int season, int episode)
     {
+        ReleaseIndexer.EnsureClassifierVersion();
         var row = HomeDb.With(c => HomeDb.Query(c,
             "SELECT has_ru,checked_at FROM release_episodes WHERE profile_id=@p AND media=@m AND tmdb=@t AND season=@s AND episode=@e",
             ("@p", Profiles.CurrentId), ("@m", media), ("@t", tmdb), ("@s", season), ("@e", episode))).FirstOrDefault();
@@ -263,12 +269,12 @@ public static class ReleaseIndexer
     static readonly SemaphoreSlim gate = new(2, 2);
     static readonly ConcurrentDictionary<string, Task> pending = new();
 
-    static void EnsureClassifierVersion()
+    internal static void EnsureClassifierVersion()
     {
         int v = int.TryParse(HomeDb.Get("release_classifier_ver"), out var x) ? x : 0;
         if (v >= ReleasePolicy.RuClassifierVersion) return;
         // checked_at=0 снимает кэш EpisodeHasRu (ложный has_ru=0 ещё 6 часов).
-        HomeDb.With(c => HomeDb.Exec(c, "UPDATE release_episodes SET has_ru=0, checked_at=0"));
+        HomeDb.With(c => HomeDb.Exec(c, "UPDATE release_episodes SET checked_at=0 WHERE has_ru=0"));
         HomeDb.Set("release_classifier_ver", ReleasePolicy.RuClassifierVersion.ToString());
     }
 
@@ -290,7 +296,7 @@ public static class ReleaseIndexer
     {
         EnsureClassifierVersion();
         // has_ru считается по аудио, поэтому субтитровые раздачи остаются в выборке.
-        var results = await JacredSearch.Aggregate("Query=" + Uri.EscapeDataString(title), applyHideFilter: false, profileId: profileId);
+        var (results, complete) = await JacredSearch.Search("Query=" + Uri.EscapeDataString(title));
         if (results.Count == 0) return;
 
         var episodes = new Dictionary<(int s, int e), (bool ru, int tier, string type, int sd, int typeRank)>();
@@ -298,7 +304,9 @@ public static class ReleaseIndexer
         {
             if (!int.TryParse((string)r["Seeders"] ?? "0", out int sd) || sd <= 0) continue;
             string t = (string)r["Title"] ?? "";
+            if (ReleasePolicy.BlockedQuality(r, profileId)) continue;
             bool ru = ReleasePolicy.HasRuAudio(r);
+            if (!ru && (!complete || !ReleasePolicy.IsSubtitlesOnly(t))) continue;
             int tier = CardQuality.Tier(t);
             string type = ReleasePolicy.NormType(CardQuality.TypeLabel(t));
             int typeRank = ReleasePolicy.TypeRankScore(type);

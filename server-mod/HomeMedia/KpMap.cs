@@ -611,7 +611,7 @@ public class KinoPubCardsController : BaseController
                             if (int.TryParse(Request.Query["months"].FirstOrDefault(), out int mq) && mq >= 0 && mq <= 120) months = mq;
                         }
                         catch { }
-                        source = await KpUnified.TopNew(page, KpUnified.BestNoveltyMonths, minRate, tok0,catalogScan);     // фильтр доступности внутри
+                        source = await KpUnified.TopNew(page, KpUnified.BestNoveltyMonths, minRate, tok0, catalogScan, Request.Query["fresh"].FirstOrDefault() == "1");     // фильтр доступности внутри
                     }
                     else if (mode == "new_movie") source = await KpUnified.NewReleases("movie", page, tok0, requireSource:catalogScan);
                     else if (mode == "new_cartoon") source = await KpUnified.CartoonList(page);

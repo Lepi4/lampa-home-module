@@ -99,6 +99,9 @@ public static class JacredSearch
     }
 
     public static async Task<JArray> Aggregate(string qs, bool applyHideFilter = false, string profileId = null)
+        => (await Search(qs, applyHideFilter, profileId)).Results;
+
+    internal static async Task<(JArray Results, bool Complete)> Search(string qs, bool applyHideFilter = false, string profileId = null)
     {
         qs = KpSearchController.CleanQuery(qs);
         var hosts = Enabled(Hosts()).ToList();
@@ -108,16 +111,16 @@ public static class JacredSearch
         {
             try
             {
-                return (await Fetch(http, h, qs, cts.Token) ?? new JArray()).Children<JObject>().ToList();
+                return await Fetch(http, h, qs, cts.Token);
             }
-            catch { return new List<JObject>(); }
+            catch { return null; }
         }).ToList();
         var lists = await Task.WhenAll(tasks);
         var merged = new Dictionary<string, JObject>();
         var order = new List<string>();
-        foreach (var list in lists)
+        foreach (var list in lists.OfType<JArray>())
         {
-            foreach (var r in list)
+            foreach (var r in list.Children<JObject>())
             {
                 string k = KeyOf(r);
                 if (!merged.TryGetValue(k, out var cur))
@@ -138,7 +141,7 @@ public static class JacredSearch
         IEnumerable<string> keys = order;
         if (applyHideFilter && !string.IsNullOrEmpty(profileId))
             keys = keys.Where(k => !ReleasePolicy.Hide(merged[k], profileId));
-        return new JArray(keys.Select(k => merged[k]));
+        return (new JArray(keys.Select(k => merged[k])), lists.Length > 0 && lists.All(list => list != null));
     }
 }
 
