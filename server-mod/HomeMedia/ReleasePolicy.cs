@@ -15,8 +15,8 @@ namespace HomeMedia;
 public static class ReleasePolicy
 {
     static readonly Regex reSubs = new(@"\bСТ\b|\[СТ\]|\bSub\b|\bSUB\b|субтитр", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    static readonly Regex reRu = new(@"Дубл|\bMVO\b|\bDVO\b|\bAVO\b|\bПМ\b|\bЛД\b|\bЛМ\b|\bАП\b|озвуч|Многоголос|Закадров|\bDUB\b|\bRUS\b|\bLostFilm\b|\bHDRezka\b|\bRed\s+Head\s+Sound\b|\bAniLibria\b|\bAniDub\b|\bSHIZA\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    public const int RuClassifierVersion = 3;
+    static readonly Regex reRu = new(@"Дубл|\bMVO\b|\bDVO\b|\bAVO\b|\bПМ\b|\bЛД\b|\bЛМ\b|\bАП\b|озвуч|Многоголос|Закадров|\bDUB\b|\bRUS\b|\bLostFilm\b|\bHDRezka\b|\bRed\s+Head\s+Sound\b|\bAniLibria\b|\bAniDub\b|\bSHIZA\b|\bUltradox\b|\bTVShows\b|\bNewStudio\b|\bAlexFilm\b|\bColdFilm\b|\bBaibaKo\b|\bJaskier\b|\bRuDub\b|\bOctopus\b|\bViruseProject\b|\bFlarrow\s+Films\b|\bIdeaFilm\b|\bKerob\b|\bКубик\s+в\s+кубе\b|\bСыендук\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    public const int RuClassifierVersion = 4;
     static readonly string[] TypeRank = { "TS", "DVD", "HDRIP", "WEBRIP", "WEBDL", "BDRIP" };
     static readonly HashSet<string> Cam = new(StringComparer.OrdinalIgnoreCase)
         { "TS", "CAMRIP", "CAM", "HDCAM", "TC", "TELESYNC", "TELECINE", "SCREENER", "DVDSCR", "TSRIP" };
@@ -100,6 +100,84 @@ public static class ReleasePolicy
             found.Add(titleYear);
         }
         return found.Count == 0 || found.Contains(year);
+    }
+
+    static readonly Regex TitleTailCut = new(@"\(|\[|\bS\d{1,2}(?:E\d|\b)|\b\d{1,2}\s*сезон\b|(?<!\p{L})сезон\b|(?<=\S)[\s._]+(?:19|20)\d{2}\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex NonWord = new(@"[^\p{L}\d\s]+", RegexOptions.Compiled);
+    static readonly Regex MultiSpace = new(@"\s+", RegexOptions.Compiled);
+
+    static string NormalizeTitleForMatch(string s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return "";
+        s = NonWord.Replace(s.ToLowerInvariant().Replace('ё', 'е'), " ");
+        return MultiSpace.Replace(s, " ").Trim();
+    }
+
+    public static bool SeriesTitleFits(string torrentTitle, string ruName, string origName, string fallbackTitle = null)
+    {
+        var targets = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var candidate in new[] { ruName, origName, fallbackTitle })
+        {
+            string norm = NormalizeTitleForMatch(candidate);
+            if (norm.Length > 0) targets.Add(norm);
+        }
+        if (targets.Count == 0) return true;
+        foreach (var rawSeg in (torrentTitle ?? "").Split(new[] { '/', '|' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string seg = rawSeg.Trim();
+            var cut = TitleTailCut.Match(seg);
+            if (cut.Success) seg = seg.Substring(0, cut.Index);
+            string normSeg = NormalizeTitleForMatch(seg);
+            if (normSeg.Length > 0 && targets.Contains(normSeg)) return true;
+        }
+        return false;
+    }
+
+    public static bool SeriesYearFits(string torrentTitle, int firstYear, string nameContext = null)
+    {
+        if (firstYear < 1900 || firstYear > 2100) return true;
+        int maxYear = DateTime.UtcNow.Year + 1;
+        var named = new HashSet<int>();
+        if (!string.IsNullOrEmpty(nameContext))
+            foreach (Match m in ReleaseYear.Matches(nameContext))
+                if (int.TryParse(m.Value, out int ny) && ny != 1920) named.Add(ny);
+        var found = new HashSet<int>();
+        foreach (Match m in ReleaseYear.Matches(torrentTitle ?? ""))
+        {
+            if (!int.TryParse(m.Value, out int ty) || ty == 1920 || named.Contains(ty)) continue;
+            found.Add(ty);
+        }
+        return found.Count == 0 || found.Any(y => y >= firstYear && y <= maxYear);
+    }
+
+    public static bool EpisodeWithinBounds(int s, int e, Dictionary<int, int> seasonCounts)
+    {
+        if (s <= 0 || e <= 0) return false;
+        if (seasonCounts == null || seasonCounts.Count == 0) return true;
+        int maxSeason = seasonCounts.Keys.Max();
+        if (s > maxSeason + 1) return false;
+        if (seasonCounts.TryGetValue(s, out int cnt)) return e <= cnt + 2;
+        return e <= 30;
+    }
+
+    internal static (string ruName, string origName, bool ruOrig, int firstYear, Dictionary<int, int> seasonCounts) ExtractSeriesMeta(JObject card)
+    {
+        string ruName = ((string)card?["name"] ?? (string)card?["title"] ?? "").Trim();
+        string origName = ((string)card?["original_name"] ?? (string)card?["original_title"] ?? "").Trim();
+        bool ruOrig = string.Equals((string)card?["original_language"], "ru", StringComparison.OrdinalIgnoreCase);
+        string fd = (string)card?["first_air_date"] ?? (string)card?["release_date"] ?? "";
+        int firstYear = fd.Length >= 4 && int.TryParse(fd.Substring(0, 4), out int fy) ? fy : 0;
+        var counts = new Dictionary<int, int>();
+        if (card?["seasons"] is JArray seasons)
+        {
+            foreach (var s in seasons.OfType<JObject>())
+            {
+                int sn = (int?)s["season_number"] ?? 0;
+                int ec = (int?)s["episode_count"] ?? 0;
+                if (sn > 0 && ec > 0) counts[sn] = ec;
+            }
+        }
+        return (ruName, origName, ruOrig, firstYear, counts);
     }
 
     public static bool BlockedQuality(JObject r, string profileId)
@@ -192,6 +270,11 @@ public static class ReleasePolicy
             if (HomeDb.Now() - at < (ru ? 30L * 86400_000 : 6L * 3600_000)) return ru;
         }
 
+        JObject card = null;
+        try { card = await KpMap.TmdbCard(media, tmdb); } catch { }
+        var meta = ExtractSeriesMeta(card);
+        string nameCtx = $"{meta.ruName} {meta.origName} {title}";
+
         bool confirmedRu = false, foundSubtitlesOnly = false, complete = true;
         foreach (var q in new[] { $"{title} S{season:D2}E{episode:D2}", $"{title} {season}x{episode:D2}", title })
         {
@@ -203,9 +286,12 @@ public static class ReleasePolicy
                 {
                     if (!int.TryParse((string)r["Seeders"] ?? "0", out int sd) || sd <= 0) continue;
                     string release = (string)r["Title"] ?? "";
+                    if (!SeriesTitleFits(release, meta.ruName, meta.origName, title)) continue;
+                    if (!SeriesYearFits(release, meta.firstYear, nameCtx)) continue;
+                    if (!EpisodeWithinBounds(season, episode, meta.seasonCounts)) continue;
                     if (!ParseEpisodes(release).Contains((season, episode))) continue;
                     if (BlockedQuality(r, profileId)) continue;
-                    if (HasRuAudio(r)) { confirmedRu = true; break; }
+                    if ((meta.ruOrig && !IsSubtitlesOnly(release)) || HasRuAudio(r)) { confirmedRu = true; break; }
                     foundSubtitlesOnly |= IsSubtitlesOnly(release);
                 }
                 if (confirmedRu) break;
@@ -239,13 +325,20 @@ public static class ReleasePolicy
             int b = m.Groups["e2"].Success ? int.Parse(m.Groups["e2"].Value) : a;
             for (int e = a; e <= b; e++) list.Add((s, e));
         }
-        const string seasonBeforeNumber = @"(?<!\p{L})сезон\s*:?\s*(?<s>\d{1,2})\s*[/,:;]?\s*(?:серии|серия|эпизоды)\s*:?\s*(?<a>\d{1,3})(?:\s*[-–]\s*(?<b>\d{1,3}))?(?!\d)";
-        const string seasonAfterNumber = @"(?<!\d)(?<s>\d{1,2})\s*сезон\s*[:(]?\s*(?<a>\d{1,3})(?:\s*[-–]\s*(?<b>\d{1,3}))?\s*(?:сери|из\s+\d)";
-        foreach (Match range in Regex.Matches(t, $"{seasonBeforeNumber}|{seasonAfterNumber}", RegexOptions.IgnoreCase))
+        const string seasonBeforeNumber = @"(?<!\p{L})сезон\s*:?\s*(?<s>\d{1,2})[\s\)\]\[\(\:,/+]{1,20}(?:серии|серия|эпизоды)\s*:?\s*\+?(?<a>\d{1,3})(?:\s*[-–]\s*(?<b>\d{1,3}))?(?!\d)";
+        const string seasonBeforePlus = @"(?<!\p{L})сезон\s*:?\s*(?<s>\d{1,2})[\s\)\]\[\(\:,/]{1,12}\+(?<a>\d{1,3})\s*(?:сери|эпизод)";
+        const string seasonBeforeRange = @"(?<!\p{L})сезон\s*:?\s*(?<s>\d{1,2})[\s\)\]\[\(\:,/]{1,12}(?<a>\d{1,3})(?:\s*[-–]\s*(?<b>\d{1,3}))?(?:\s*,\s*\+?(?<c>\d{1,3}))?\s*(?:сери|эпизод|из\s+\d)";
+        const string seasonAfterPlus = @"(?<!\d)(?<s>\d{1,2})\s*сезон[\s\)\]\[\(\:,/]{1,12}\+(?<a>\d{1,3})\s*(?:сери|эпизод)";
+        const string seasonAfterWord = @"(?<!\d)(?<s>\d{1,2})\s*сезон[\s\)\]\[\(\:,/]{1,12}(?:серии|серия|эпизоды)\s*:?\s*\+?(?<a>\d{1,3})(?:\s*[-–]\s*(?<b>\d{1,3}))?(?!\d)";
+        const string seasonAfterNumber = @"(?<!\d)(?<s>\d{1,2})\s*сезон[\s\)\]\[\(\:,/]{0,12}(?<a>\d{1,3})(?:\s*[-–]\s*(?<b>\d{1,3}))?(?:\s*(?:,|\+)\s*\+?(?<c>\d{1,3}))?\s*(?:сери|эпизод|из\s+\d)";
+        foreach (Match range in Regex.Matches(t, $"{seasonBeforeNumber}|{seasonBeforePlus}|{seasonBeforeRange}|{seasonAfterPlus}|{seasonAfterWord}|{seasonAfterNumber}", RegexOptions.IgnoreCase))
         {
             int s = int.Parse(range.Groups["s"].Value), a = int.Parse(range.Groups["a"].Value);
             int b = range.Groups["b"].Success ? int.Parse(range.Groups["b"].Value) : a;
-            for (int e = a; e <= b; e++) list.Add((s, e));
+            if (a > 0 && b >= a && b - a <= 100 && b <= 200)
+                for (int e = a; e <= b; e++) list.Add((s, e));
+            if (range.Groups["c"].Success && int.TryParse(range.Groups["c"].Value, out int cVal) && cVal > 0 && cVal <= 200)
+                list.Add((s, cVal));
         }
         return list.Where(ep => ep.s > 0 && ep.e > 0).Distinct().ToList();
     }
@@ -322,13 +415,26 @@ public static class ReleaseIndexer
         _ = Ensure(media, tmdb, title);
     }
 
+    static volatile bool classifierOk;
+    static readonly object classifierLock = new();
+
     internal static void EnsureClassifierVersion()
     {
-        int v = int.TryParse(HomeDb.Get("release_classifier_ver"), out var x) ? x : 0;
-        if (v >= ReleasePolicy.RuClassifierVersion) return;
-        // checked_at=0 снимает кэш EpisodeHasRu (ложный has_ru=0 ещё 6 часов).
-        HomeDb.With(c => HomeDb.Exec(c, "UPDATE release_episodes SET checked_at=0 WHERE has_ru=0"));
-        HomeDb.Set("release_classifier_ver", ReleasePolicy.RuClassifierVersion.ToString());
+        if (classifierOk) return;
+        lock (classifierLock)
+        {
+            if (classifierOk) return;
+            HomeDb.With(c =>
+            {
+                int v = int.TryParse(HomeDb.Get("release_classifier_ver"), out var x) ? x : 0;
+                if (v < ReleasePolicy.RuClassifierVersion)
+                {
+                    HomeDb.Exec(c, "DELETE FROM release_episodes");
+                    HomeDb.Set("release_classifier_ver", ReleasePolicy.RuClassifierVersion.ToString());
+                }
+            });
+            classifierOk = true;
+        }
     }
 
     public static Task Ensure(string media, long tmdb, string title)
@@ -345,26 +451,55 @@ public static class ReleaseIndexer
         }));
     }
 
+    static bool HasCjk(string s) => !string.IsNullOrEmpty(s) && s.Any(ch => (ch >= '\u3040' && ch <= '\u30FF') || (ch >= '\u4E00' && ch <= '\u9FFF') || (ch >= '\uAC00' && ch <= '\uD7AF'));
+
     static async Task Refresh(string media, long tmdb, string title, string profileId)
     {
         EnsureClassifierVersion();
-        // has_ru считается по аудио, поэтому субтитровые раздачи остаются в выборке.
-        var (results, complete) = await JacredSearch.Search("Query=" + Uri.EscapeDataString(title));
-        if (results.Count == 0) return;
+        JObject card = null;
+        try { card = await KpMap.TmdbCard(media, tmdb); } catch { }
+        var meta = ReleasePolicy.ExtractSeriesMeta(card);
+        string nameCtx = $"{meta.ruName} {meta.origName} {title}";
+
+        var queries = new List<string>();
+        foreach (var q in new[] { meta.ruName, meta.origName })
+        {
+            if (!string.IsNullOrWhiteSpace(q) && !HasCjk(q) && !queries.Any(x => string.Equals(x, q, StringComparison.OrdinalIgnoreCase)))
+                queries.Add(q);
+        }
+        if (queries.Count == 0 && !string.IsNullOrWhiteSpace(title)) queries.Add(title.Trim());
+        if (queries.Count == 0) return;
+
+        var combined = new JArray();
+        bool complete = true;
+        foreach (var q in queries)
+        {
+            try
+            {
+                var (res, answered) = await JacredSearch.Search("Query=" + Uri.EscapeDataString(q));
+                complete &= answered;
+                foreach (var item in res.Children<JObject>()) combined.Add(item);
+            }
+            catch { complete = false; }
+        }
+        if (combined.Count == 0) return;
 
         var episodes = new Dictionary<(int s, int e), (bool ru, int tier, string type, int sd, int typeRank)>();
-        foreach (var r in results.Children<JObject>())
+        foreach (var r in combined.Children<JObject>())
         {
             if (!int.TryParse((string)r["Seeders"] ?? "0", out int sd) || sd <= 0) continue;
             string t = (string)r["Title"] ?? "";
+            if (!ReleasePolicy.SeriesTitleFits(t, meta.ruName, meta.origName, title)) continue;
+            if (!ReleasePolicy.SeriesYearFits(t, meta.firstYear, nameCtx)) continue;
             if (ReleasePolicy.BlockedQuality(r, profileId)) continue;
-            bool ru = ReleasePolicy.HasRuAudio(r);
+            bool ru = (meta.ruOrig && !ReleasePolicy.IsSubtitlesOnly(t)) || ReleasePolicy.HasRuAudio(r);
             if (!ru && (!complete || !ReleasePolicy.IsSubtitlesOnly(t))) continue;
             int tier = CardQuality.Tier(t);
             string type = ReleasePolicy.NormType(CardQuality.TypeLabel(t));
             int typeRank = ReleasePolicy.TypeRankScore(type);
             foreach (var (s, e) in ReleasePolicy.ParseEpisodes(t))
             {
+                if (!ReleasePolicy.EpisodeWithinBounds(s, e, meta.seasonCounts)) continue;
                 var key = (s, e);
                 if (!episodes.TryGetValue(key, out var cur))
                     episodes[key] = (ru, tier, type, sd, typeRank);
