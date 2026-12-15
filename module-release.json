@@ -1,5 +1,5 @@
 {
-  "homemedia": "2026.12.15.2",
+  "homemedia": "2026.12.15.3",
   "apk": {
     "file": "release/2026.12.15.2/LMPC-1.16.60-1178.apk",
     "sha256": "2d0f3f9dee3f8852df4777e8c3c0c50c805122396b45538a918370731701abc7",
@@ -9,16 +9,16 @@
     "package": "app.lampac.home.mc"
   },
   "install": "deploy/deploy-module.py",
-  "package": "release/2026.12.15.2/homemedia.tar.gz",
+  "package": "release/2026.12.15.3/homemedia.tar.gz",
   "schema": 1,
-  "artifact_ref": "802d2461a61beecacd6faa496823fb99f8e3a52c",
-  "published_utc": "2026-12-15T20:54:35.098600+00:00",
+  "artifact_ref": "b7ba4493a0c459ec42e2a41e263d73f7a07a85c6",
+  "published_utc": "2026-12-15T21:12:37.421262+00:00",
   "components": {
     "homemedia": {
-      "file": "release/2026.12.15.2/homemedia.tar.gz",
-      "sha256": "1d21f3e44b9cf370570e3592d3af282330ecc2b9f5d659a6cfbf5f3efa91f41f",
-      "bytes": 823864,
-      "version": "2026.12.15.2"
+      "file": "release/2026.12.15.3/homemedia.tar.gz",
+      "sha256": "9ef41c0908258b4335ad9f8f2e5d969997f206b51012d7526c1ec49a3a806900",
+      "bytes": 825498,
+      "version": "2026.12.15.3"
     }
   }
 }
