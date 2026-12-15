@@ -333,14 +333,18 @@ public static class LiftVp9Policy
 
 public static class LiftStreamPolicy
 {
-    public static async Task<JObject> DescribeAsync(LiftApiClient client, JObject entry, IReadOnlySet<string> videoDomains,
+    public static Task<JObject> DescribeAsync(LiftApiClient client, JObject entry, IReadOnlySet<string> videoDomains,
         int maxHeight, string originalLanguage, CancellationToken ct)
+        => DescribeAsync(client, entry, videoDomains, maxHeight, originalLanguage, true, ct);
+
+    public static async Task<JObject> DescribeAsync(LiftApiClient client, JObject entry, IReadOnlySet<string> videoDomains,
+        int maxHeight, string originalLanguage, bool vp9Hw, CancellationToken ct)
     {
         int cap = LiftVp9Policy.NormalizeMaxHeight(maxHeight);
         string dashUrl = entry?["streams"]?["dash_vp9"]?.Type == JTokenType.String ? (string)entry["streams"]["dash_vp9"] : null;
         string hlsUrl = entry?["streams"]?["hls"]?.Type == JTokenType.String ? (string)entry["streams"]["hls"] : null;
 
-        if (cap > 720 && !string.IsNullOrEmpty(dashUrl))
+        if (vp9Hw && cap > 720 && !string.IsNullOrEmpty(dashUrl))
         {
             client.CheckMedia(dashUrl, videoDomains);
             try

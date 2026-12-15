@@ -88,7 +88,8 @@
 
   function launch(c, target, preferredVoice) {
     var lid = liftDirectId(c.card);
-    var body = { media: c.media, tmdb: lid > 0 ? 0 : c.card.id, item: lid > 0 ? lid : 0, season: target.season, episode: target.episode, max_height: maxHeightPref() };
+    var vp9Hw = (window.AndroidJS && typeof AndroidJS.supportsHardwareVp9 === 'function') ? !!AndroidJS.supportsHardwareVp9() : true;
+    var body = { media: c.media, tmdb: lid > 0 ? 0 : c.card.id, item: lid > 0 ? lid : 0, season: target.season, episode: target.episode, max_height: maxHeightPref(), vp9_hw: vp9Hw };
     if (preferredVoice) body.voice_name = preferredVoice;
     request(c, '/home/lift/resolve', body, function (r) {
       if (!c.attempt.valid()) return;

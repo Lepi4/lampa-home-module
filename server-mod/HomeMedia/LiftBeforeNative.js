@@ -9,12 +9,13 @@ window.__home_lift_before_native = function (data, next, fail) {
   if (!maxH && data.max_height && data.max_height !== 1080) maxH = Number(data.max_height) || 0;
   var rawId = String(parts[0] || '');
   var isDirect = rawId.indexOf('lf') === 0;
+  var vp9Hw = (window.AndroidJS && typeof AndroidJS.supportsHardwareVp9 === 'function') ? !!AndroidJS.supportsHardwareVp9() : true;
   var target = {
     media: parts[1],
     tmdb: isDirect ? 0 : (Number(rawId) || 0),
     item: isDirect ? (Number(rawId.slice(2)) || Number(r.item) || 0) : 0,
     season: r.season || 0, episode: r.ep || 0,
-    binding_revision: r.binding_revision, max_height: maxH
+    binding_revision: r.binding_revision, max_height: maxH, vp9_hw: vp9Hw
   };
   var sent = false;
   function post(path, body, success) {

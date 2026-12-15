@@ -225,7 +225,8 @@ public class LiftController : BaseController
     {
         var b = await Body();
         int maxH = checked((int)N(b, "max_height", 0));
-        return await LiftRuntime.Service.Resolve(Target(b), (string)b["voice_name"], null, maxH, HttpContext.RequestAborted);
+        bool vp9Hw = b["vp9_hw"]?.Type == JTokenType.Boolean ? (bool)b["vp9_hw"] : true;
+        return await LiftRuntime.Service.Resolve(Target(b), (string)b["voice_name"], null, maxH, vp9Hw, HttpContext.RequestAborted);
     });
 
     [HttpPost, AllowAnonymous, Route("home/lift/resolve")]
@@ -235,8 +236,9 @@ public class LiftController : BaseController
         string voice = (string)b["voice_name"];
         string revision = (string)b["binding_revision"];
         int maxH = checked((int)N(b, "max_height", 0));
+        bool vp9Hw = b["vp9_hw"]?.Type == JTokenType.Boolean ? (bool)b["vp9_hw"] : true;
         return await LiftRuntime.Service.Resolve(Target(b), string.IsNullOrWhiteSpace(voice) ? null : voice,
-            string.IsNullOrWhiteSpace(revision) ? null : revision, maxH, HttpContext.RequestAborted);
+            string.IsNullOrWhiteSpace(revision) ? null : revision, maxH, vp9Hw, HttpContext.RequestAborted);
     });
 
     [HttpPost, AllowAnonymous, Route("home/lift/position-context")]

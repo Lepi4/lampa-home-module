@@ -36,7 +36,10 @@ public sealed class LiftService
     public Task<JObject> Resolve(LiftTarget target, string voiceName, string expectedRevision, CancellationToken ct)
         => Resolve(target, voiceName, expectedRevision, 0, ct);
 
-    public async Task<JObject> Resolve(LiftTarget target, string voiceName, string expectedRevision, int maxHeight, CancellationToken ct)
+    public Task<JObject> Resolve(LiftTarget target, string voiceName, string expectedRevision, int maxHeight, CancellationToken ct)
+        => Resolve(target, voiceName, expectedRevision, maxHeight, true, ct);
+
+    public async Task<JObject> Resolve(LiftTarget target, string voiceName, string expectedRevision, int maxHeight, bool vp9Hw, CancellationToken ct)
     {
         await Require(target);
         ct.ThrowIfCancellationRequested();
@@ -59,7 +62,7 @@ public sealed class LiftService
         var card = target.IsDirect ? null : await KpMap.TmdbCard(target.Media, target.Tmdb);
         string origLang = (string)card?["original_language"];
 
-        var d = await LiftStreamPolicy.DescribeAsync(client, entry, videoDomains, maxHeight, origLang, ct);
+        var d = await LiftStreamPolicy.DescribeAsync(client, entry, videoDomains, maxHeight, origLang, vp9Hw, ct);
         if (LiftPlaylistCache.RecordQualityHeight(itemId, (int?)d["raw_max_height"] ?? (int?)d["quality_height"] ?? 0) && !target.IsDirect)
             AltsController.InvalidateLift(target.Media, target.Tmdb);
         var voices = d["voices"] as JArray;

@@ -233,6 +233,22 @@ class AndroidJS(private val mainActivity: MainActivity, private val browser: Bro
     @org.xwalk.core.JavascriptInterface
     fun liftVersion(): Int = 2
 
+    private val hwVp9Supported: Boolean by lazy {
+        try {
+            @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+            fun probe(): Boolean = androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+                .getDecoderInfos(androidx.media3.common.MimeTypes.VIDEO_VP9, false, false)
+                .any { it.hardwareAccelerated }
+            probe()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    @org.xwalk.core.JavascriptInterface
+    fun supportsHardwareVp9(): Boolean = hwVp9Supported
+
     @JavascriptInterface
     @org.xwalk.core.JavascriptInterface
     fun appVersion(): String {
