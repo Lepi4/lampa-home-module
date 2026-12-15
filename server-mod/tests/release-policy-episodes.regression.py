@@ -99,6 +99,9 @@ class Program
         Check("TitleFits 1923 (2 сезон)", ReleasePolicy.SeriesTitleFits("1923 (2 сезон) [1-4 серии]", "1923", "1923"));
         Check("TitleFits Институт - 2 сезон (1-6 из 8)", ReleasePolicy.SeriesTitleFits("Институт - 2 сезон (1-6 из 8)", "Институт", "The Institute"));
         Check("TitleFits Институт, 2 сезон [1-6 серии]", ReleasePolicy.SeriesTitleFits("Институт, 2 сезон [1-6 серии]", "Институт", "The Institute"));
+        Check("TitleFits Бегущий по лезвию 2099 (1 сезон) [+8 серия]", ReleasePolicy.SeriesTitleFits("Бегущий по лезвию 2099 (1 сезон) [+8 серия] [Ultradox] [1080p]", "Бегущий по лезвию 2099", "Blade Runner 2099"));
+        Check("TitleFits Blade Runner 2099 2026 [1080p]", ReleasePolicy.SeriesTitleFits("Бегуший по лезвию 2099 / Blade Runner 2099 2026 [1080p]", "Бегущий по лезвию 2099", "Blade Runner 2099"));
+        Check("TitleFits Blade Runner 2099 (сезон 1, серии 1-8 из 8)", ReleasePolicy.SeriesTitleFits("Бегуший по лезвию 2099 / Blade Runner 2099 (2026) WEB-DL [H.265/2160p] (сезон 1, серии 1-8 из 8) LostFilm", "Бегущий по лезвию 2099", "Blade Runner 2099"));
         Check("TitleFits rejects Институт благородных девиц", !ReleasePolicy.SeriesTitleFits("Институт благородных девиц (4 сезон)", "Институт", "The Institute"));
         Check("TitleFits rejects Новый Институт", !ReleasePolicy.SeriesTitleFits("Новый Институт (1 сезон)", "Институт", "The Institute"));
 

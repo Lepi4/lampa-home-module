@@ -102,7 +102,8 @@ public static class ReleasePolicy
         return found.Count == 0 || found.Contains(year);
     }
 
-    static readonly Regex TitleTailCut = new(@"\(|\[|\bS\d{1,2}(?:E\d|\b)|\b\d{1,2}\s*сезон\b|(?<!\p{L})сезон\b|(?<=\S)[\s._]+(?:19|20)\d{2}\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex TitleTailCut = new(@"\(|\[|\bS\d{1,2}(?:E\d|\b)|\b\d{1,2}\s*сезон\b|(?<!\p{L})сезон\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex TrailingReleaseYear = new(@"[\s._]+(?:19|20)\d{2}[\s._]*$", RegexOptions.Compiled);
     static readonly Regex NonWord = new(@"[^\p{L}\d\s]+", RegexOptions.Compiled);
     static readonly Regex MultiSpace = new(@"\s+", RegexOptions.Compiled);
 
@@ -129,6 +130,12 @@ public static class ReleasePolicy
             if (cut.Success) seg = seg.Substring(0, cut.Index);
             string normSeg = NormalizeTitleForMatch(seg);
             if (normSeg.Length > 0 && targets.Contains(normSeg)) return true;
+            var yearCut = TrailingReleaseYear.Match(seg);
+            if (yearCut.Success && yearCut.Index > 0)
+            {
+                string normNoYear = NormalizeTitleForMatch(seg.Substring(0, yearCut.Index));
+                if (normNoYear.Length > 0 && targets.Contains(normNoYear)) return true;
+            }
         }
         return false;
     }
