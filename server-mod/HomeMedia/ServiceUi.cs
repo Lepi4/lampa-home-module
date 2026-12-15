@@ -1,5 +1,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.Http;
 using Shared;
 using System;
@@ -14,6 +16,21 @@ using System.Threading;
 using System.Threading.Tasks;
 
 namespace HomeMedia;
+
+[AttributeUsage(AttributeTargets.Method)]
+internal sealed class PreserveServiceRequestBodyAttribute : Attribute, IResourceFilter
+{
+    public void OnResourceExecuting(ResourceExecutingContext context)
+    {
+        // The proxy forwards the raw body. MVC's form value providers would consume it before the action runs.
+        var factories = context.ValueProviderFactories;
+        factories.RemoveType<FormValueProviderFactory>();
+        factories.RemoveType<FormFileValueProviderFactory>();
+        factories.RemoveType<JQueryFormValueProviderFactory>();
+    }
+
+    public void OnResourceExecuted(ResourceExecutedContext context) { }
+}
 
 // Fixed loopback targets only: never an arbitrary URL supplied by the browser.
 public class ServiceUiController : BaseController
@@ -141,6 +158,7 @@ new MutationObserver(function(events){events.forEach(function(e){if(e.type==='at
     }
     [AllowAnonymous, Route("home/services/{service}/{**path}")]
     [AcceptVerbs("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")]
+    [PreserveServiceRequestBody]
     public async Task<IActionResult> Open(string service, string path = null)
     {
         if (!Guard.Ok(Request) || Profiles.FromRequest(HttpContext)?.Admin != true) return StatusCode(403);

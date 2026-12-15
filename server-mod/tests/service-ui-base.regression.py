@@ -56,12 +56,15 @@ static class Program
 
         var noBase = "<html><head></head><body><a href=\"/api/serverinfo\">api</a></body></html>";
         var n = ServiceUiController.Rewrite(noBase, "text/html", prefix, "/gui/");
-        Check("fallback base is added when absent", BaseOf(n) == "/home/services/tvheadend/", BaseOf(n));
+        Check("fallback base retains nested document path", BaseOf(n) == "/home/services/tvheadend/gui/", BaseOf(n));
         Check("root API href is mounted", n.Contains("href=\"/home/services/tvheadend/api/serverinfo\""), n);
 
         var target = "<html><head><base target=\"_blank\"></head><body></body></html>";
         var t = ServiceUiController.Rewrite(target, "text/html", prefix, "/gui/");
-        Check("target-only base keeps target", BaseOf(t) == "/home/services/tvheadend/" && t.Contains("target=\"_blank\""), t);
+        Check("target-only base keeps target", BaseOf(t) == "/home/services/tvheadend/gui/" && t.Contains("target=\"_blank\""), t);
+        var nested = ServiceUiController.Rewrite("<html><head><script>fetch('/api/start')</script><script src=\"./app.js\"></script></head></html>", "text/html", prefix, "/ui/index.html");
+        Check("nested script resolves in its document directory", Resolve(BaseOf(nested), "./app.js") == prefix + "ui/app.js", BaseOf(nested));
+        Check("proxy hooks run before application scripts", nested.IndexOf("var fetch0=") < nested.IndexOf("fetch('/api/start')"), nested);
 
         var css = "a{background:url(/gui/static/a.png)}b{background:url(/home/services/tvheadend/gui/static/b.png)}c{background:url(//cdn.example/c.png)}";
         var c = ServiceUiController.Rewrite(css, "text/css", prefix);

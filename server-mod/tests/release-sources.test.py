@@ -2,7 +2,7 @@ import copy, hashlib, io, json, pathlib, sys, tempfile, unittest, urllib.error
 from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'deploy'))
+sys.path.insert(0, str(ROOT / 'scripts'))
 import release_sources as sources
 import apk_sync
 import service_catalog

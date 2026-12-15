@@ -72,43 +72,80 @@ object ProfileRuntime {
         return next
     }
     // Called on the JavaScript bridge/IO thread, not on the Android main thread.
-    fun bootstrap(context: Context, server: String, pin: String = ""): String = synchronized(lock) {
-        if (state.optString("server_base") == base(server) && state.optBoolean("ready", false) && (state.optBoolean("legacy",false)||state.optLong("expires_at")>System.currentTimeMillis()+30000)) return state.toString()
-        try {
-            val request = JSONObject().put("device", device(context)).put("boot", bootId)
-            if (pin.isNotEmpty()) request.put("pin", pin)
-            val sameProcess = state.optString("server_base") == base(server) && state.optJSONObject("profile") != null
-            if (sameProcess && pin.isEmpty() && state.optString("token").isNotBlank()) {
-                refresh(server)
-                if (state.optBoolean("ready",false)) return state.toString()
+    fun bootstrap(context: Context, server: String, pin: String = ""): String {
+        var result = ""
+        var activatedBase: String? = null
+        synchronized(lock) {
+            if (state.optString("server_base") == base(server) && state.optBoolean("ready", false) && (state.optBoolean("legacy",false)||state.optLong("expires_at")>System.currentTimeMillis()+30000)) return state.toString()
+            try {
+                val request = JSONObject().put("device", device(context)).put("boot", bootId)
+                if (pin.isNotEmpty()) request.put("pin", pin)
+                val sameProcess = state.optString("server_base") == base(server) && state.optJSONObject("profile") != null
+                if (sameProcess && pin.isEmpty() && state.optString("token").isNotBlank()) {
+                    refreshLocked(server)
+                    if (state.optBoolean("ready",false)) {
+                        activatedBase = base(server)
+                        result = state.toString()
+                        // flush outside lock below
+                        return@synchronized
+                    }
+                }
+                if(sameProcess) request.put("profile_id",state.getJSONObject("profile").getString("id"))
+                state = prepared(server, call(server, if(sameProcess) "/home/session/login" else "/home/session/bootstrap", request))
+                clearPublicRows(context)
+                if (state.optBoolean("ready", false)) activatedBase = base(server)
+            } catch (_: Exception) {
+                state = JSONObject(state.toString()).put("ready", false).put("profiles_enabled", true).put("server_base", base(server)).put("error", "profile_server_unavailable")
             }
-            if(sameProcess) request.put("profile_id",state.getJSONObject("profile").getString("id"))
-            state = prepared(server, call(server, if(sameProcess) "/home/session/login" else "/home/session/bootstrap", request))
-            clearPublicRows(context)
-        } catch (_: Exception) {
-            state = JSONObject(state.toString()).put("ready", false).put("profiles_enabled", true).put("server_base", base(server)).put("error", "profile_server_unavailable")
+            result = state.toString()
         }
-        state.toString()
+        activatedBase?.let {
+            top.rootu.lampa.player.ProgressOutbox.init(context)
+            top.rootu.lampa.player.ProgressOutbox.flush(it)
+        }
+        return result
     }
-    fun switch(context: Context, server: String, id: String, pin: String = ""): String = synchronized(lock) {
-        val old = JSONObject(state.toString())
-        if (!old.optBoolean("ready", false)) return JSONObject().put("error", "session_required").toString()
-        try {
-            val request = JSONObject().put("profile_id", id)
-            if (pin.isNotEmpty()) request.put("pin", pin)
-            val result = call(server, "/home/session/switch", request, old)
-            if (result.optString("token").isNotBlank()) state = prepared(server, result)
-            result.toString()
-        } catch (_: Exception) { JSONObject().put("error", "profile_server_unavailable").toString() }
+    fun switch(context: Context, server: String, id: String, pin: String = ""): String {
+        val result: String
+        var activatedBase: String? = null
+        synchronized(lock) {
+            val old = JSONObject(state.toString())
+            if (!old.optBoolean("ready", false)) return JSONObject().put("error", "session_required").toString()
+            result = try {
+                val request = JSONObject().put("profile_id", id)
+                if (pin.isNotEmpty()) request.put("pin", pin)
+                val res = call(server, "/home/session/switch", request, old)
+                if (res.optString("token").isNotBlank()) {
+                    state = prepared(server, res)
+                    if (state.optBoolean("ready", false)) activatedBase = base(server)
+                }
+                res.toString()
+            } catch (_: Exception) { JSONObject().put("error", "profile_server_unavailable").toString() }
+        }
+        activatedBase?.let {
+            top.rootu.lampa.player.ProgressOutbox.init(context)
+            top.rootu.lampa.player.ProgressOutbox.flush(it)
+        }
+        return result
     }
-    fun refresh(server: String): String = synchronized(lock) {
+    private fun refreshLocked(server: String): String {
         if(state.optString("token").isBlank())return state.toString()
         try {
             val response=call(server,"/home/session/renew",JSONObject().put("boot",bootId),state)
             if(response.optString("token").isNotBlank()) state=prepared(server,response)
             else if(response.optString("error")=="session_required") state=JSONObject(state.toString()).put("ready",false).put("error","session_required")
         } catch (_: Exception) { }
-        state.toString()
+        return state.toString()
+    }
+    fun refresh(server: String): String {
+        val result: String
+        var activatedBase: String? = null
+        synchronized(lock) {
+            result = refreshLocked(server)
+            if (state.optBoolean("ready", false)) activatedBase = state.optString("server_base").takeIf { it.isNotBlank() }
+        }
+        activatedBase?.let { top.rootu.lampa.player.ProgressOutbox.flush(it) }
+        return result
     }
     fun resetServer() = synchronized(lock) { state = JSONObject().put("ready", false).put("profiles_enabled", true) }
     fun ownerFor(server: String): JSONObject? {

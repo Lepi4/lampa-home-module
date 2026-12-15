@@ -76,6 +76,7 @@
           data.timeline={hash:hash,time:(progress&&progress.position)||0,duration:d.duration||0,percent:(progress&&progress.percent)||0};
         }
         try { Lampa.Select.close(); } catch (e) {}
+        if (window.__kp_release) window.__kp_release();
         try { Lampa.Player.play(data); } catch (e) { noty('YouTube: не удалось запустить плеер'); }
         setTimeout(function () { if(navigation!==window.__mc_nav_id)return;try { Lampa.Select.close(); } catch (e) {} try { Lampa.Controller.toggle(back); } catch (e) {} }, 700);
       }

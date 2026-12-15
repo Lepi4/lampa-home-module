@@ -4,6 +4,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Shared;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -59,7 +60,40 @@ public class WatchListController : BaseController
             long kp = KpMap.CachedKp("movie", tmdb);
             if (kp > 0) c["kp_id"] = kp;
             c["watch_manual"] = true;
+            c["_at"] = (long?)w["at"] ?? 0;
             res.Add(c);
+        }
+        if (ProfileLibrary.LiftOnlyAllowed() && HomeDb.Get("module_lift") == "1" && ProfilePolicy.SourceEnabled("lift") && LiftRuntime.IsConfigured)
+        {
+            var tmdbSet = new HashSet<long>(res.Children<JObject>().Select(x => long.TryParse(x["id"]?.ToString(), out long tid) ? tid : 0).Where(tid => tid > 0));
+            var lfDone = new HashSet<long>();
+            HomeDb.With(c =>
+            {
+                foreach (var r in HomeDb.Query(c, "SELECT id,t,d,p,op FROM timeline WHERE profile_id=@profile AND id LIKE 'movie-lf%'", new (string, object)[0]))
+                {
+                    string sid = (string)r[0] ?? "";
+                    if (!sid.StartsWith("movie-lf", StringComparison.Ordinal) || !long.TryParse(sid.Substring(8), out long lid) || lid <= 0) continue;
+                    string op = r[4] as string ?? "";
+                    if (op == "reset") continue;
+                    double t = r[1] == DBNull.Value ? 0 : Convert.ToDouble(r[1]);
+                    double d = r[2] == DBNull.Value ? 0 : Convert.ToDouble(r[2]);
+                    double p = r[3] == DBNull.Value ? 0 : Convert.ToDouble(r[3]);
+                    if (op == "completed" || p >= 85 || (d > 0 && t / d >= 0.85)) lfDone.Add(lid);
+                }
+                return 0;
+            });
+            foreach (var (lfMedia, lid, at, lfCard) in ProfileLibrary.MyLift("movie"))
+            {
+                if (lfDone.Contains(lid)) continue;
+                if (LiftBindings.TryGetTmdbForItem(lid, out string bm, out long bTmdb) && bm == "movie" && tmdbSet.Contains(bTmdb)) continue;
+                var clone = (JObject)lfCard.DeepClone();
+                clone["watch_manual"] = true;
+                clone["_at"] = at;
+                res.Add(clone);
+            }
+            var sorted = new JArray(res.Children<JObject>().OrderByDescending(x => (long?)x["_at"] ?? 0));
+            foreach (var x in sorted.Children<JObject>()) x.Remove("_at");
+            return sorted;
         }
         return res;
     }
@@ -119,9 +153,16 @@ public class WatchListController : BaseController
     // скрыть тайтл из «Продолжить просмотр» (вернётся, если его начнут смотреть снова)
     [HttpGet, HttpPost, AllowAnonymous]
     [Route("kp/continue/hide")]
-    public ActionResult HideContinue(string type, long tmdb)
+    public ActionResult HideContinue(string type, long tmdb = 0, long item = 0)
     {
-        if ((type != "movie" && type != "tv") || tmdb <= 0) return Json(new { error = "bad_args" }, 400);
+        if (type != "movie" && type != "tv") return Json(new { error = "bad_args" }, 400);
+        if ((tmdb > 0) == (item > 0)) return Json(new { error = "bad_args" }, 400);
+        if (item > 0)
+        {
+            if (item > 999_999_999_999L) return Json(new { error = "bad_args" }, 400);
+            KpUnified.Hide("lf" + item + "_" + type);
+            return Json(new { ok = true });
+        }
         KpUnified.Hide(tmdb + "_" + type);
         return Json(new { ok = true });
     }
@@ -129,9 +170,18 @@ public class WatchListController : BaseController
     // убрать из «Я смотрю» совсем: свой список, подписка kino.pub и автоматическое попадание по просмотру
     [HttpGet, HttpPost, AllowAnonymous]
     [Route("kp/watching/remove")]
-    public async Task<ActionResult> RemoveWatching(string type, long tmdb)
+    public async Task<ActionResult> RemoveWatching(string type, long tmdb = 0, long item = 0)
     {
-        if ((type != "movie" && type != "tv") || tmdb <= 0) return Json(new { error = "bad_args" }, 400);
+        if (type != "movie" && type != "tv") return Json(new { error = "bad_args" }, 400);
+        if ((tmdb > 0) == (item > 0)) return Json(new { error = "bad_args" }, 400);
+        if (item > 0)
+        {
+            if (item > 999_999_999_999L) return Json(new { error = "bad_args" }, 400);
+            if (!ProfileLibrary.LiftOnlyAllowed()) return Json(new { error = "profile_forbidden" }, 403);
+            ProfileLibrary.SetLift(type, item, false);
+            KpUnified.Hide("w_lf" + item + "_" + type);
+            return Json(new { ok = true });
+        }
         var s = await StateOf(type, tmdb);
         if (s.kp > 0 && s.subscribed == true)
         {
@@ -145,9 +195,16 @@ public class WatchListController : BaseController
 
     [HttpGet, AllowAnonymous]
     [Route("kp/watchlist/state")]
-    public async Task<ActionResult> State(string type, long tmdb)
+    public async Task<ActionResult> State(string type, long tmdb = 0, long item = 0)
     {
         if (type != "movie" && type != "tv") return Json(new { error = "bad_type" }, 400);
+        if ((tmdb > 0) == (item > 0)) return Json(new { error = "bad_args" }, 400);
+        if (item > 0)
+        {
+            if (item > 999_999_999_999L) return Json(new { error = "bad_args" }, 400);
+            if (!ProfileLibrary.LiftOnlyAllowed()) return Json(new { error = "profile_forbidden" }, 403);
+            return Json(new { on = ProfileLibrary.HasLift(type, item), kind = type == "tv" ? "series" : "movie", kino = false, kp = (long?)null });
+        }
         var s = await StateOf(type, tmdb);
         bool on = s.on || (type == "tv" && KpUnified.TrackedVisible(tmdb));      // карточка в ряду из-за отслеживания тоже считается «добавленной»
         var card=await KpMap.TmdbCard(type,tmdb);
@@ -156,9 +213,51 @@ public class WatchListController : BaseController
 
     [HttpGet, HttpPost, AllowAnonymous]
     [Route("kp/watchlist/toggle")]
-    public async Task<ActionResult> Toggle(string type, long tmdb, string on = null)
+    public async Task<ActionResult> Toggle(string type, long tmdb = 0, long item = 0, string on = null)
     {
         if (type != "movie" && type != "tv") return Json(new { error = "bad_type" }, 400);
+        if ((tmdb > 0) == (item > 0)) return Json(new { error = "bad_args" }, 400);
+        if (item > 0)
+        {
+            if (item > 999_999_999_999L) return Json(new { error = "bad_args" }, 400);
+            if (!ProfileLibrary.LiftOnlyAllowed()) return Json(new { error = "profile_forbidden" }, 403);
+            var lfGate = titleLocks.GetOrAdd("lf:" + type + ":" + item, _ => new System.Threading.SemaphoreSlim(1, 1));
+            await lfGate.WaitAsync();
+            try
+            {
+                bool curOn = ProfileLibrary.HasLift(type, item);
+                bool want = on == "1" || on == "true" ? true : (on == "0" || on == "false" ? false : !curOn);
+                if (want)
+                {
+                    KpUnified.Unhide("w_lf" + item + "_" + type);
+                    var card = LiftOnlyStore.Get(item);
+                    if (card == null)
+                    {
+                        var meta = LiftPlaylistCache.Get(item, allowStale: true);
+                        string title = ((string)meta?["title"] ?? "").Trim();
+                        card = new JObject
+                        {
+                            ["id"] = "lf_" + item,
+                            ["lift_only"] = true,
+                            ["lift_id"] = item,
+                            ["lf_has"] = true,
+                            ["source"] = "lift",
+                            ["media_type"] = type,
+                            [type == "tv" ? "name" : "title"] = string.IsNullOrEmpty(title) ? $"Lift #{item}" : title,
+                            ["img"] = ""
+                        };
+                    }
+                    ProfileLibrary.SetLift(type, item, true, card);
+                }
+                else
+                {
+                    ProfileLibrary.SetLift(type, item, false);
+                    KpUnified.Hide("w_lf" + item + "_" + type);
+                }
+                return Json(new { on = want, kino = false });
+            }
+            finally { lfGate.Release(); }
+        }
         // запросы одного тайтла идут по очереди (замок не БД, а только этого тайтла: во время сети SQLite не удерживается)
         var gate = titleLocks.GetOrAdd(type + tmdb, _ => new System.Threading.SemaphoreSlim(1, 1));
         await gate.WaitAsync();

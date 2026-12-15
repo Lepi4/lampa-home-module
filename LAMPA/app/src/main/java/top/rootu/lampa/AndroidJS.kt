@@ -218,7 +218,20 @@ class AndroidJS(private val mainActivity: MainActivity, private val browser: Bro
 
     @JavascriptInterface
     @org.xwalk.core.JavascriptInterface
-    fun liftVersion(): Int = 1
+    fun deviceFacts(): String {
+        val id = android.provider.Settings.Secure.getString(mainActivity.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: ""
+        val model = (android.os.Build.MODEL ?: "").replace("\n", "").replace("\r", "").replace("\u00a0", "")
+        return org.json.JSONObject()
+            .put("model", model)
+            .put("release", android.os.Build.VERSION.RELEASE ?: "")
+            .put("build", android.os.Build.ID ?: "")
+            .put("android_id", id.uppercase())
+            .toString()
+    }
+
+    @JavascriptInterface
+    @org.xwalk.core.JavascriptInterface
+    fun liftVersion(): Int = 2
 
     @JavascriptInterface
     @org.xwalk.core.JavascriptInterface

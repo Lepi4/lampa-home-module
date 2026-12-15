@@ -54,6 +54,8 @@ body={'revision':saved['revision'],'connections':saved['connections'],'routes':d
 body['service']='youtube'
 code,probe=req('/home/admin/proxy/test',admin,body)
 check('failed probe is reported',code==200 and probe['ok'] is False)
+code,probe=req('/home/admin/proxy/test',admin,dict(body,service='kinopub'))
+check('KinoPub probe delegates to assigned Chrome',code==200 and probe['ok'] is False and 'Chrome' in probe['message'])
 check('probe never saves',req('/home/admin/proxy',admin)[1]['revision']==saved['revision'])
 for bad in ['file:///tmp/proxy','http://127.0.0.1:9000/path','http://host:9000?token=secret','http://host:9000/#x','ftp://host:9000']:
     malformed=json.loads(json.dumps(body));malformed['connections'][0]['url']=bad
@@ -118,7 +120,11 @@ try:
     check('service POST body preserved',json.loads(ui(prefix+'api/config',headers={'Content-Type':'application/json'},data=b'{"value":7}')[2])['value']==7)
     check('unknown service rejected',ui('/home/services/evil/')[0]==404)
     check('Tvheadend keeps authentication challenge',ui('/home/services/tvheadend/gui/')[0]==401)
-    check('Tvheadend accepts its own authorization',ui('/home/services/tvheadend/gui/',headers={'Authorization':'Basic '+base64.b64encode(b'fixture:password').decode()})[0]==200)
+    tvh_auth='Basic '+base64.b64encode(b'fixture:password').decode()
+    check('Tvheadend accepts its own authorization',ui('/home/services/tvheadend/gui/',headers={'Authorization':tvh_auth})[0]==200)
+    form=b'uuid=root&field=one+two&field=%2B'
+    status,headers,text=ui('/home/services/tvheadend/api/hardware/tree',headers={'Authorization':tvh_auth,'Content-Type':'application/x-www-form-urlencoded'},data=form)
+    check('Tvheadend form POST body is forwarded byte for byte',status==200 and text.encode()==form)
     child=req('/home/session/login',body={'profile_id':'u_proxy_child','device':'proxy_ui_child','boot':'isolated'})[1]['token']
     check('child cannot open service administration UI',ui(prefix,token=child)[0]==403)
 finally:

@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -49,6 +50,7 @@ import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * Встроенный плеер «Lampa Home». Говорит на протоколе MX Player: принимает title / position /
@@ -86,13 +88,62 @@ class HomePlayerActivity : Activity() {
     private lateinit var speedBtn: TextView
     private lateinit var qualityBtn: TextView
     private lateinit var audioBtn: TextView
+    private var selectionDialog: AlertDialog? = null
     private lateinit var subsBtn: TextView
     private lateinit var statusView: TextView
     private lateinit var playBtn: TextView
     private lateinit var descView: TextView
     private val seekButtons = ArrayList<TextView>()
     private var live = false
+    private val kinoPubSource get() = intent.getStringExtra("home_source") == "kinopub"
+    @Volatile private var captureTicket = ""
+    private val capturePilot get() = captureTicket.isNotEmpty()
+    private val captureCommands by lazy { Executors.newSingleThreadExecutor() }
+    private var captureSequence = 0
+    private var captureEpoch = 0
+    private var captureReopening = false
+    private var captureReopenAttempt = 0
+    private var captureSeeking = false
+    private var captureItem: MediaItem? = null
+    private var captureTarget = 0L
+    private var captureHasSourceOffset = false
+    private var captureQueued = -1L
+    private var captureResume = false
+    private var captureFrame: Uri? = null
+    private var capturePosition = 0L
+    private var captureInitialStartOffset = 0L
+    private var captureInitialFrame = false
+    private var captureRestorePosition = 0L
+    private var captureVoice = 0
+    private var capturePendingVoice = 0
+    private var capturePlaylist: List<MediaItem> = emptyList()
+    private var captureIndex = 0
+    private var capturePendingIndex = 0
+    private var captureCommandPlaying = true
+    private var captureVoices: List<JSONObject> = emptyList()
+    private var capturePendingVoices: List<JSONObject>? = null
+    private fun captureAudioList(list: JSONArray): List<JSONObject> =
+        (0 until minOf(list.length(), 20)).mapNotNull { list.optJSONObject(it) }
+            .filter { it.optInt("id", -1) in 0..1000 && it.optString("name").isNotBlank() }
+            .distinctBy { it.optInt("id") }
+    private var captureRecoveryAttempt = 0
+    private var captureRecoveryExhausted = false
+    private data class CaptureChange(val position: Long, val voice: Int?, val episodeIndex: Int?)
+    private var captureChange: CaptureChange? = null
+    private val captureRecovery = Runnable {
+        val change = captureChange
+        if (!finished && change != null) {
+            captureSeeking = false
+            seekCapture(change.position, change.voice, change.episodeIndex)
+        }
+    }
+    private var captureWindowStart = 0L
+    private var captureClockRunning = false
+    private var capturePlay = true
+    private var captureDuration = 0L
+    private var capturePendingDuration = 0L
     private var liftSource = false
+    private var liftDash = false
     private var liftVoiceRep = ""
     private var liftGate: LiftStartGate? = null
     private lateinit var frameRate: PlaybackFrameRateController
@@ -229,19 +280,34 @@ class HomePlayerActivity : Activity() {
     private val tlAutoDone = ArrayList<String>()   // серии, реально досмотренные до конца с автопереходом: приложение отмечает только их
     private val RESUME_MAX = 30_000
     private var progressClock = ProgressClock(System.currentTimeMillis())
+    private var captureReportAt = 0L
     private val tlTick = object : Runnable {
         override fun run() {
             if (finished || !::player.isInitialized) return
             // На паузе нет повторных событий; её позиция отправляется один раз
             // в onPlayWhenReadyChanged, затем повторно только при изменении.
-            if (player.isPlaying) { tlRemember(); tlSend(listOf(tlCur), false) }
-            ui.postDelayed(this, 10_000)
+            if (player.isPlaying) {
+                tlRemember()
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (!capturePilot || now >= captureReportAt) {
+                    if (capturePilot) captureReportAt = now + 10_000
+                    tlSend(listOf(tlCur), false)
+                }
+            }
+            ui.postDelayed(this, if (capturePilot) 1_000 else 10_000)
         }
     }
 
     private fun tlRemember() {
         if (!::player.isInitialized || tlMeta == null || live || errored) return
-        val i = player.currentMediaItemIndex
+        val i = if (capturePilot) captureIndex else player.currentMediaItemIndex
+        if (capturePilot) {
+            if (captureInitialFrame || captureSeeking || !firstFrameSeen) return
+            val position = captureDisplayPosition()
+            tlPos[i] = maxOf(tlPos[i] ?: position, position).coerceAtMost(captureDuration)
+            tlDur[i] = captureDuration
+            return
+        }
         val position = player.currentPosition.coerceAtLeast(0)
         if (i !in tlPos) {
             val tracks = player.currentTracks
@@ -271,6 +337,7 @@ class HomePlayerActivity : Activity() {
     private fun buildResume(r0: JSONObject?): JSONObject? {
         r0 ?: return null
         val r=JSONObject(r0.toString())
+        if (capturePilot && r.optString("src") == "kinopub") r.put("voice", captureVoice)
         val pi=if(r.has("pi"))r.optInt("pi",-1)else -1
         r.remove("pi")
         if(r.optString("src")!="url" || pi !in chUris.indices)return r
@@ -302,6 +369,7 @@ class HomePlayerActivity : Activity() {
 
     // idxs — элементы для отправки; ended — серия закончилась целиком (автопереход или конец списка)
     private fun tlSend(idxs: List<Int>, ended: Boolean, force: Boolean = false) {
+        if (capturePilot && (captureInitialFrame || (captureSeeking && !force))) return
         val meta = tlMeta ?: return
         val base = homeBase.ifBlank { return }
         val rows = JSONArray()
@@ -328,7 +396,13 @@ class HomePlayerActivity : Activity() {
             commit.add { if (done) tlDoneSent.add(i) else tlDoneSent.remove(i); tlSentPos[i] = pos; tlLastU[hh] = nowU }
             rows.put(JSONObject().apply {
                 put("id", m.optString("id")); put("h", m.optString("h")); put("c", m.optString("c"))
-                put("t", pos / 1000); put("d", dur / 1000)          // «досмотрено» хранится как отдельное действие (op), а позиция остаётся настоящей
+                if (capturePilot) {
+                    put("t", pos / 1000.0)
+                    put("d", dur / 1000.0)
+                } else {
+                    put("t", pos / 1000)
+                    put("d", dur / 1000)
+                }
                 put("p", if (done) 100.0 else if (dur > 0) Math.round(pos * 1000.0 / dur) / 10.0 else 0.0)
                 put("u", nowU); put("op", if (done) "completed" else "progress")
                 put("session", tlSession.toString()); put("ended", ended || done); put("event", "$tlSession:${++tlSeq}")
@@ -359,7 +433,7 @@ class HomePlayerActivity : Activity() {
     private val hideOverlay = Runnable { setOverlay(false) }
     private val commitSeek = Runnable {
         if (pendingSeek >= 0) {
-            player.seekTo(pendingSeek)
+            if (capturePilot) seekCapture(pendingSeek) else player.seekTo(pendingSeek)
             pendingSeek = -1
             seekStreak = 0
         }
@@ -478,6 +552,35 @@ class HomePlayerActivity : Activity() {
         progressClock=ProgressClock(intent.getLongExtra("home_clock_ms",System.currentTimeMillis())+clockDelay)
         homeBase = (intent.getStringExtra("home_base") ?: "").trimEnd('/')
         homeOwner = try { intent.getStringExtra("home_user_context")?.let { JSONObject(it) } } catch (_: Exception) { null }
+        val source = intent.data?.toString().orEmpty()
+        if (kinoPubSource && intent.getBooleanExtra("home_capture_pilot", false) && homeBase.isNotBlank()
+            && source.startsWith("$homeBase/kp/stream/")) {
+            captureTicket = Regex("^/kp/stream/([0-9a-f]{64})/").find(source.removePrefix(homeBase))?.groupValues?.get(1).orEmpty()
+            if (capturePilot) {
+                captureVoice = intent.getIntExtra("home_capture_voice", 0)
+                captureVoices = captureAudioList(runCatching {
+                    JSONArray(intent.getStringExtra("home_capture_voices") ?: "[]")
+                }.getOrDefault(JSONArray()))
+                capturePendingVoice = captureVoice
+                captureDuration = intent.getLongExtra("home_capture_duration_ms", 0)
+                if (captureDuration !in 1_000L..86_400_000L) {
+                    Toast.makeText(this, "Не удалось получить длительность видео", Toast.LENGTH_LONG).show()
+                    setResult(RESULT_FIRST_USER)
+                    finish()
+                    return
+                }
+                capturePosition = intent.getLongExtra("home_capture_position_ms", 0).coerceAtLeast(0)
+                captureInitialStartOffset = intent.getLongExtra("home_capture_start_offset_ms", 0L).coerceAtLeast(0L)
+                val startMode = intent.getStringExtra("home_start_mode") ?: ""
+                val initialStartMs = capturePosition + captureInitialStartOffset
+                val requestedPos = intent.getIntExtra("position", 0).toLong().coerceAtLeast(0L)
+                val positionMatched = (startMode == "restart" && initialStartMs <= 1_500L) ||
+                    kotlin.math.abs(initialStartMs - requestedPos) <= 3_500L
+                captureInitialFrame = true
+                captureRestorePosition = if (positionMatched) 0L
+                    else requestedPos.takeIf { it > 1 }?.coerceAtMost(captureDuration - 1000) ?: 0L
+            }
+        }
         top.rootu.lampa.RemindWatcher.videoPlayer = java.lang.ref.WeakReference(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
@@ -819,6 +922,7 @@ class HomePlayerActivity : Activity() {
         srcBtn = ctl("⇄", 20f) { pickSource() }.apply { contentDescription = "Источник канала" }
         srcBtn.visibility = View.GONE
         extBtn = ctl("↗", 20f) { openExternal() }.apply { contentDescription = "Внешний плеер" }
+        if (kinoPubSource) extBtn.visibility = View.GONE
         rightG.addView(srcBtn); rightG.addView(qualityBtn); rightG.addView(audioBtn); rightG.addView(subsBtn); rightG.addView(extBtn)
         rightG.addView(ctl("⚙", 20f) { showPlaybackSettings() }.apply { contentDescription = "Настройки плеера" })
 
@@ -1004,15 +1108,16 @@ class HomePlayerActivity : Activity() {
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(30_000)
-        headers["User-Agent"]?.let { http.setUserAgent(it) }
-        headers.remove("User-Agent")
+        headers.remove("User-Agent")?.let { http.setUserAgent(it) }
         if (headers.isNotEmpty()) http.setDefaultRequestProperties(headers)
+        val source = http
 
         live = intent.getBooleanExtra("live", false)
         liftSource = intent.getStringExtra("home_source") == "lift"
+        liftDash = liftSource && intent.getStringExtra("home_mime") != MimeTypes.APPLICATION_M3U8
         liftVoiceRep = intent.getStringExtra("lift_voice_rep") ?: ""
-        if(liftSource && liftVoiceRep.isBlank()) {
-            Toast.makeText(this,"Lift: не выбрана озвучка",Toast.LENGTH_LONG).show();finish();return
+        if (liftDash && liftVoiceRep.isBlank()) {
+            Toast.makeText(this, "Lift: не выбрана озвучка", Toast.LENGTH_LONG).show(); finish(); return
         }
         val playerPrefs = getSharedPreferences("home_player", MODE_PRIVATE)
         val afr = playerPrefs.getBoolean("afr", intent.getIntExtra("tv_afr", 1) != 0)
@@ -1088,7 +1193,7 @@ class HomePlayerActivity : Activity() {
         }
         audioRenderers = NoReuseRenderersFactory(this, drc).apply {
             allowPassthrough = audioOutput.passthrough
-            if (liftSource) videoSelectorOverride = LiftVp9Support.hardwareVp9Selector()
+            if (liftDash) videoSelectorOverride = LiftVp9Support.hardwareVp9Selector()
         }
         player = ExoPlayer.Builder(
             this,
@@ -1101,7 +1206,7 @@ class HomePlayerActivity : Activity() {
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(http))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(this).setDataSourceFactory(source))
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
             .build()
@@ -1124,10 +1229,58 @@ class HomePlayerActivity : Activity() {
             override fun onRenderedFirstFrame(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, surface: Any, renderTimeMs: Long) {
                 val key = itemKey()
                 val output = surfaceKey(surface)
+                val renderedUri = if (captureFrame == null || eventTime.windowIndex !in 0 until eventTime.timeline.windowCount) null else
+                    eventTime.timeline.getWindow(eventTime.windowIndex, androidx.media3.common.Timeline.Window()).mediaItem.localConfiguration?.uri
                 ui.post {
                     if (finished) return@post
+                    if (captureInitialFrame && !captureSeeking) {
+                        captureInitialFrame = false
+                        if (captureRestorePosition > 0) {
+                            val restore = captureRestorePosition
+                            captureRestorePosition = 0
+                            seekCapture(restore)
+                            return@post
+                        }
+                        captureWindowStart = captureTransportPosition()
+                        capturePosition += captureWindowStart
+                        captureClockRunning = capturePlay
+                        android.util.Log.i("HomeCapture", "initial_frame position_ms=$capturePosition")
+                    }
+                    if (renderedUri != null && renderedUri == captureFrame && renderedUri == player.currentMediaItem?.localConfiguration?.uri) {
+                        captureFrame = null
+                        captureChange = null
+                        captureRecoveryAttempt = 0
+                        captureReopenAttempt = 0
+                        val voiceChanged = captureVoice != capturePendingVoice
+                        captureVoice = capturePendingVoice
+                        capturePendingVoices?.let { captureVoices = it }
+                        capturePendingVoices = null
+                        captureIndex = capturePendingIndex
+                        captureDuration = capturePendingDuration
+                        tlCur = captureIndex
+                        updateTitle()
+                        if (voiceChanged) tlSentPos.remove(tlCur)
+                        captureWindowStart = captureTransportPosition()
+                        capturePosition = if (captureHasSourceOffset) captureTarget + captureWindowStart else captureTarget
+                        captureSeeking = false
+                        statusView.text = ""
+                        android.util.Log.i("HomeCapture", "frame position_ms=$capturePosition voice=$captureVoice")
+                        if (captureQueued >= 0) {
+                            val target = captureQueued.coerceAtMost(captureDuration - 1_000L)
+                            captureQueued = -1
+                            seekCapture(target)
+                        } else {
+                            // A new HLS generation has now rendered. Explicit backward seeks
+                            // can replace the last position from the previous generation.
+                            tlPos[captureIndex] = capturePosition.coerceIn(0, captureDuration)
+                            tlDur[captureIndex] = captureDuration
+                            setCapturePlaying(captureResume, refreshed = true, notifyBrowser = captureResume != captureCommandPlaying)
+                            tlSend(listOf(captureIndex), false, force = true)
+                        }
+                    }
                     if (frameGate.onFrame(key, output)) {
                         if (eventTime.windowIndex == player.currentMediaItemIndex) tlRemember()
+                        if (capturePilot && !captureSeeking) tlSend(listOf(tlCur), false, force = true)
                         liveRetry.reset()
                         frameWatchdogHits = 0
                         ui.removeCallbacks(delayedSpinner)
@@ -1149,7 +1302,11 @@ class HomePlayerActivity : Activity() {
         }
         player.setSeekParameters(androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC)
         // скорость запоминается между запусками
-        if (!live) {
+        if (capturePilot) {
+            speedIdx = speeds.indexOfFirst { it == 1f }.coerceAtLeast(0)
+            player.setPlaybackSpeed(1f)
+            speedBtn.visibility = View.GONE
+        } else if (!live) {
             val saved = getSharedPreferences("home_player", MODE_PRIVATE).getFloat(top.rootu.lampa.ProfileRuntime.scopeKey("speed"), 1f)
             val si = speeds.indexOfFirst { it == saved }
             if (si >= 0) { speedIdx = si; player.setPlaybackSpeed(saved) }
@@ -1170,7 +1327,8 @@ class HomePlayerActivity : Activity() {
         val items = uris.mapIndexed { i, u ->
             val b = MediaItem.Builder().setUri(u)
                 .setMediaMetadata(MediaMetadata.Builder().setTitle(names.getOrNull(i) ?: title).build())
-            if (liftSource) b.setMimeType(MimeTypes.APPLICATION_MPD)
+            if (liftDash) b.setMimeType(MimeTypes.APPLICATION_MPD)
+            else if (liftSource) b.setMimeType(MimeTypes.APPLICATION_M3U8)
             if (i == startIndex && subs.isNotEmpty()) {
                 b.setSubtitleConfigurations(subs.mapIndexed { si, su ->
                     MediaItem.SubtitleConfiguration.Builder(su)
@@ -1182,6 +1340,11 @@ class HomePlayerActivity : Activity() {
             }
             b.build()
         }
+        if (capturePilot) {
+            capturePlaylist = items
+            captureIndex = startIndex
+            capturePendingIndex = startIndex
+        }
         val ytAudio = intent.getStringExtra("yt_audio")
         ytAudioUrl = ytAudio ?: ""
         ytVideoUrl = uris.firstOrNull()?.toString() ?: ""
@@ -1189,20 +1352,26 @@ class HomePlayerActivity : Activity() {
             val qa = org.json.JSONArray(intent.getStringExtra("yt_quals") ?: "[]")
             ytQuals = (0 until qa.length()).map { qa.getJSONObject(it).let { o -> Triple(o.getInt("h"), o.optString("v"), o.getString("url")) } }
         } catch (_: Exception) {}
+        val savedStart = intent.getIntExtra("position", 0).toLong().coerceAtLeast(0)
+        val savedDuration = intent.getLongExtra("home_resume_duration_ms", 0L)
+        var checkingResumeDuration = !live && !capturePilot && !liftSource && ytAudio.isNullOrBlank() &&
+            savedStart > 0 && savedDuration > 0
         liveItems = if (live) items else emptyList()
         if (live) {
             // Live: Exo holds exactly the selected channel. EOF/error never auto-advances
             // to a neighbouring channel; the retry below re-opens this same URL.
             player.setMediaItem(items[startIndex], 0L)
+        } else if (capturePilot) {
+            player.setMediaItem(items[startIndex], if (captureInitialStartOffset > 0L) captureInitialStartOffset else 0L)
         } else if (!ytAudio.isNullOrBlank() && items.size == 1) {
             // YouTube отдаёт видео и звук разными файлами: склеиваем на лету
             val pf = ProgressiveMediaSource.Factory(http)
             player.setMediaSource(
                 MergingMediaSource(pf.createMediaSource(items[0]), pf.createMediaSource(MediaItem.fromUri(ytAudio))),
-                intent.getIntExtra("position", 0).toLong().coerceAtLeast(0)
+                savedStart
             )
         } else
-        player.setMediaItems(items, startIndex, intent.getIntExtra("position", 0).toLong().coerceAtLeast(0))
+            player.setMediaItems(items, startIndex, if (checkingResumeDuration) 0L else savedStart)
         frameGate.onItem(itemKey(), null, renderedCount())
         ui.removeCallbacks(frameWatchdog)
         ui.postDelayed(frameWatchdog, 1000)
@@ -1217,32 +1386,77 @@ class HomePlayerActivity : Activity() {
         resumeList = try { intent.getStringExtra("resume_playlist")?.let { JSONArray(it) } } catch (_: Exception) { null }
         if(homeOwner!=null && tlMeta!=null) Thread {
             try {
-                val ids=JSONArray();val seen=HashSet<String>();val meta=tlMeta!!
-                for(i in 0 until meta.length()) { val id=meta.getJSONObject(i).optString("id");if(id.isNotBlank()&&seen.add(id))ids.put(id) }
+                val ids=JSONArray();val seen=HashSet<String>();val idSet=HashSet<String>();val meta=tlMeta!!
+                for(i in 0 until meta.length()) { val id=meta.getJSONObject(i).optString("id");if(id.isNotBlank()&&seen.add(id)){ids.put(id);idSet.add(id)} }
+                val card=meta.optJSONObject(0)?.optString("c").orEmpty()
+                val profileId=homeOwner?.optJSONObject("profile")?.optString("id").orEmpty()
                 val c=homeConnection("$homeBase/home/play/grant");c.requestMethod="POST";c.doOutput=true;c.connectTimeout=3000;c.readTimeout=6000;c.setRequestProperty("Content-Type","application/json")
-                c.outputStream.use { it.write(JSONObject().put("card",meta.optJSONObject(0)?.optString("c")).put("identities",ids).toString().toByteArray()) }
-                if(c.responseCode==200){val r=JSONObject(c.inputStream.bufferedReader().use { it.readText() });val grant=r.optString("grant");if(grant.isNotBlank())homeOwner=JSONObject(homeOwner.toString()).put("progress_grant",grant)}
+                c.outputStream.use { it.write(JSONObject().put("card",card).put("identities",ids).toString().toByteArray()) }
+                if(c.responseCode==200){
+                    val r=JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+                    val grant=r.optString("grant")
+                    if(grant.isNotBlank()){
+                        homeOwner=JSONObject(homeOwner.toString())
+                            .put("progress_grant",grant)
+                            .put("grant_card",card)
+                            .put("grant_ids",ids)
+                        ProgressOutbox.attachGrant(homeBase, profileId, card, idSet, grant)
+                    }
+                }
                 c.disconnect()
             } catch (_: Exception) { }
         }.start()
 
         DLog.init(this); DLog.setBase(homeBase)
         DLog.log("i", "player_start", (if (live) "live" else if (tlMeta != null) "vod" else "vod_nometa") + " " + srcTag(data), "items=" + (tlMeta?.length() ?: 0) + " list=" + (resumeList?.length() ?: 0) + " title=" + title.take(40))
-        if (!live && tlMeta != null && homeBase.isNotBlank()) { tlCur = startIndex; ui.postDelayed(tlTick, 10_000) }
+        if (!live && tlMeta != null && homeBase.isNotBlank()) {
+            tlCur = startIndex
+            captureReportAt = android.os.SystemClock.elapsedRealtime() + 10_000
+            ui.postDelayed(tlTick, if (capturePilot) 1_000 else 10_000)
+        }
         if (!live && audioKey.isNotBlank() && homeBase.isNotBlank()) { loadAudioMemory(); loadViewMemory() }
         player.addListener(object : Player.Listener {
             override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
-                if (!liftSource) applyAudioMemory()
-                applyTextMemory(); if (!liftSource) applyDefaultQuality()
+                if (!liftDash) applyAudioMemory()
+                applyTextMemory(); if (!liftDash) applyDefaultQuality()
             }
 
             override fun onPlaybackStateChanged(state: Int) {
-                statusView.text = if (state == Player.STATE_BUFFERING && !live) "Загрузка…" else ""
+                if (!captureRecoveryExhausted) {
+                    statusView.text = when {
+                        captureSeeking && captureChange?.episodeIndex != null -> "Переключаем серию…"
+                        state == Player.STATE_BUFFERING && !live -> "Загрузка…"
+                        else -> ""
+                    }
+                }
                 updateBufferIndicator(state)
                 if (state == Player.STATE_ENDED) {
-                    if (live) scheduleLiveRetry("eof") else { completed = true; closePlayer() }
+                    if (capturePilot) {
+                        if (captureSeeking || captureInitialFrame || !firstFrameSeen || finished) return
+                        tlRemember()
+                        tlSend(listOf(captureIndex), true, force = true)
+                        if (captureIndex + 1 in capturePlaylist.indices) step(1, ended = true)
+                        else { completed = true; closePlayer() }
+                    } else if (live) scheduleLiveRetry("eof") else { completed = true; closePlayer() }
                 }
-                if (state == Player.STATE_READY) updateTitle()
+                if (state == Player.STATE_READY) {
+                    if (checkingResumeDuration) {
+                        checkingResumeDuration = false
+                        if (player.currentMediaItemIndex == startIndex) {
+                            val actual = player.duration
+                            val different = actual > 0 && kotlin.math.abs(actual - savedDuration) >
+                                maxOf(15_000L, minOf(actual, savedDuration) / 50)
+                            if (different) {
+                                Toast.makeText(this@HomePlayerActivity,
+                                    "Позиция не перенесена: длительность версии отличается", Toast.LENGTH_LONG).show()
+                            } else {
+                                player.seekTo(startIndex, savedStart)
+                            }
+                        }
+                        player.playWhenReady = true
+                    }
+                    updateTitle()
+                }
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -1251,7 +1465,7 @@ class HomePlayerActivity : Activity() {
                     try { player.getMediaItemAt(tlCur).localConfiguration?.uri?.toString()?.let { tlAutoDone.add(it) } } catch (_: Exception) {}
                     if (tlMeta != null) tlSend(listOf(tlCur), true)
                 }
-                if (!live) tlCur = player.currentMediaItemIndex
+                if (!live) tlCur = if (capturePilot) captureIndex else player.currentMediaItemIndex
                 qualityApplied = false; lastQualityClass = 0      // у каждой серии свой набор дорожек: качество по умолчанию выбираем заново
                 beginFrameRateItem()
                 frameGate.onItem(itemKey(), null, renderedCount())
@@ -1278,7 +1492,7 @@ class HomePlayerActivity : Activity() {
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                if (liftSource && playWhenReady && liftGate?.canPlay() != true) { player.pause(); return }
+                if (liftDash && playWhenReady && liftGate?.canPlay() != true) { player.pause(); return }
                 updateBufferIndicator(player.playbackState)
                 if (!playWhenReady && !live && !finished && firstFrameSeen && tlMeta != null) {
                     tlRemember()
@@ -1291,6 +1505,30 @@ class HomePlayerActivity : Activity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (capturePilot && (error.errorCode in 2000..2999 || error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW)) {
+                    var is410 = false
+                    var cause: Throwable? = error.cause
+                    var depth = 0
+                    while (cause != null && depth < 10) {
+                        if (cause is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException && cause.responseCode == 410) {
+                            is410 = true
+                            break
+                        }
+                        cause = cause.cause
+                        depth++
+                    }
+                    if (captureChange == null) {
+                        val checkpoint = tlPos[captureIndex] ?: capturePosition.coerceIn(0, captureDuration)
+                        captureChange = CaptureChange(checkpoint, null, null)
+                        android.util.Log.i("HomeCapture", "recovery checkpoint_ms=$checkpoint error_code=${error.errorCode} is410=$is410")
+                    }
+                    captureSeeking = true
+                    captureFrame = null
+                    player.pause()
+                    player.stop()
+                    scheduleCaptureRecovery(sessionClosed = is410)
+                    return
+                }
                 // Misreported HDMI support must not leave either live or VOD in
                 // a retry loop. Retry this session with decoded PCM, preserving
                 // the selected item/position and the device's saved preference.
@@ -1329,14 +1567,14 @@ class HomePlayerActivity : Activity() {
             }
         })
         beginFrameRateItem()
-        if (liftSource && liftVoiceRep.isNotBlank()) {
+        if (liftDash && liftVoiceRep.isNotBlank()) {
             liftGate?.close()
             liftGate = LiftStartGate(player, trackSelector, liftVoiceRep, intent.getStringExtra("lift_video_formats")?:"[]", intent.getIntExtra("max_height",0),
                 ready = { if (!finished) player.playWhenReady = true },
                 failed = { message -> if (!finished) { errored = true; Toast.makeText(this, message, Toast.LENGTH_LONG).show(); closePlayer() } })
         }
         player.prepare()
-        player.playWhenReady = !liftSource || liftGate?.canPlay() == true
+        if (!checkingResumeDuration) player.playWhenReady = !liftDash || liftGate?.canPlay() == true
         startStatsLog()
         updateTitle()
         if (live) ui.postDelayed(saveLast, 5000)
@@ -1415,23 +1653,26 @@ class HomePlayerActivity : Activity() {
         titleView.text = t
         // кнопки «предыдущая / следующая серия» — только когда в списке больше одной серии; подпись показывает, что именно произойдёт
         if (!live && ::prevEpBtn.isInitialized) {
-            val many = player.mediaItemCount > 1
+            val many = if (capturePilot) capturePlaylist.size > 1 else player.mediaItemCount > 1
             prevEpBtn.visibility = if (many) View.VISIBLE else View.GONE
             nextEpBtn.visibility = if (many) View.VISIBLE else View.GONE
             prevEpBtn.text = "⏮"; nextEpBtn.text = "⏭"
-            prevEpBtn.alpha = if (player.hasPreviousMediaItem()) 1f else 0.35f
-            nextEpBtn.alpha = if (player.hasNextMediaItem()) 1f else 0.35f
+            prevEpBtn.alpha = if (if (capturePilot) captureIndex > 0 else player.hasPreviousMediaItem()) 1f else 0.35f
+            nextEpBtn.alpha = if (if (capturePilot) captureIndex < capturePlaylist.lastIndex else player.hasNextMediaItem()) 1f else 0.35f
         }
         kickerView.text = when {
             live -> "ПРЯМОЙ ЭФИР"
-            player.mediaItemCount > 1 -> "ВИДЕО  ·  ${player.currentMediaItemIndex + 1} ИЗ ${player.mediaItemCount}"
+            capturePilot && capturePlaylist.size > 1 && captureIndex in capturePlaylist.indices ->
+                "ВИДЕО  ·  ${captureIndex + 1} ИЗ ${capturePlaylist.size}"
+            !capturePilot && player.mediaItemCount > 1 ->
+                "ВИДЕО  ·  ${player.currentMediaItemIndex + 1} ИЗ ${player.mediaItemCount}"
             else -> "ВИДЕО"
         }
         updateEpgText()
     }
 
     private fun logicalIndex(): Int =
-        if (live) liveIndex else if (::player.isInitialized) player.currentMediaItemIndex else 0
+        if (live) liveIndex else if (capturePilot) captureIndex else if (::player.isInitialized) player.currentMediaItemIndex else 0
 
     private fun renderedCount(): Long {
         if (!::player.isInitialized) return 0L
@@ -1979,8 +2220,8 @@ class HomePlayerActivity : Activity() {
             endsTopView.text = ""
             return
         }
-        val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
-        val pos = if (pendingSeek >= 0) pendingSeek else player.currentPosition
+        val dur = if (capturePilot) captureDuration else player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
+        val pos = if (pendingSeek >= 0) pendingSeek else if (capturePilot) captureDisplayPosition() else player.currentPosition
         timeView.text = fmt(pos)
         bar.set(if (dur > 0) ((pos * 1000) / dur).toInt() else 0)
         if (dur > 0) {
@@ -2024,7 +2265,9 @@ class HomePlayerActivity : Activity() {
                 audioName = (f.label?.takeIf { it.isNotBlank() } ?: langName(f.language)).ifBlank { codecName(f.sampleMimeType) }
             }
         }
+        if (capturePilot) audioName = captureVoices.firstOrNull { it.optInt("id") == captureVoice }?.optString("name").orEmpty()
         audioBtn.text = "♪ " + audioName.ifBlank { "Звук" }
+        if (capturePilot) audioBtn.visibility = if (captureVoices.size > 1) View.VISIBLE else View.GONE
         val textOn = !player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT) &&
             player.currentTracks.groups.any { it.type == C.TRACK_TYPE_TEXT && it.isSelected }
         subsBtn.text = if (textOn) "SUB •" else "SUB"
@@ -2034,8 +2277,373 @@ class HomePlayerActivity : Activity() {
     // ---------- управление ----------
 
     private fun togglePause() {
-        if (player.isPlaying) player.pause() else player.play()
+        if (capturePilot) setCapturePlaying(!capturePlay)
+        else if (player.isPlaying) player.pause() else player.play()
         setOverlay(true, menuMode)
+    }
+
+    private fun captureTransportPosition(): Long =
+        (player.currentTimeline.getWindowPositionIfPresent() + player.currentPosition).coerceAtLeast(0)
+
+    private fun androidx.media3.common.Timeline.getWindowPositionIfPresent(): Long {
+        val index = player.currentMediaItemIndex
+        if (index !in 0 until windowCount) return 0
+        return getWindow(index, androidx.media3.common.Timeline.Window()).positionInFirstPeriodUs / 1000
+    }
+
+    private fun captureDisplayPosition(): Long {
+        if (captureSeeking) return captureQueued.takeIf { it >= 0 } ?: captureTarget
+        return (capturePosition + if (captureClockRunning) (captureTransportPosition() - captureWindowStart).coerceAtLeast(0) else 0)
+            .coerceIn(0, captureDuration)
+    }
+
+    private class CaptureClosedException : java.io.IOException()
+
+    private fun captureCommand(sequence: Int, action: String, position: Long = 0, playing: Boolean = false, voice: Int? = null,
+        episode: JSONObject? = null, ticketOverride: String = captureTicket): JSONObject {
+        val url = "$homeBase/kp/playback/control?ticket=$ticketOverride&sequence=$sequence&action=$action&position=${position / 1000.0}&playing=$playing" +
+            (voice?.let { "&voice=$it" } ?: "") +
+            (episode?.let { "&season=${it.optInt("season")}&episode=${it.optInt("ep")}" } ?: "")
+        val connection = homeConnection(url)
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 4000
+            connection.readTimeout = when (action) {
+                "openEpisode" -> 52_000
+                "seek", "selectAudio" -> 40_000
+                else -> 26_000
+            }
+            val status = connection.responseCode
+            if (status == 410) throw CaptureClosedException()
+            if (status != 200) throw java.io.IOException("capture command: $status")
+            return JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+        } finally { connection.disconnect() }
+    }
+
+    private fun setCapturePlaying(playing: Boolean, refreshed: Boolean = false, notifyBrowser: Boolean = true) {
+        val changed = capturePlay != playing
+        capturePlay = playing
+        if (captureSeeking) { captureResume = playing; return }
+        if (changed && playing && !refreshed && (captureInitialFrame || player.playbackState == Player.STATE_IDLE)) {
+            seekCapture(captureDisplayPosition())
+            return
+        }
+        if (!refreshed && !changed && captureClockRunning == playing) return
+        capturePosition = captureDisplayPosition()
+        captureWindowStart = captureTransportPosition()
+        captureClockRunning = playing
+        player.playWhenReady = playing
+        if (!notifyBrowser) return
+        val sequence = ++captureSequence
+        val epoch = captureEpoch
+        val ticket = captureTicket
+        captureCommands.execute {
+            try { captureCommand(sequence, if (playing) "resume" else "pause", ticketOverride = ticket) }
+            catch (_: CaptureClosedException) {
+                ui.post { if (!finished && !isDestroyed && epoch == captureEpoch) scheduleCaptureRecovery(sessionClosed = true) }
+            }
+            catch (_: Exception) {
+                ui.post { if (!finished && !isDestroyed && epoch == captureEpoch && sequence == captureSequence) captureError() }
+            }
+        }
+    }
+
+    private fun captureError() {
+        Toast.makeText(this, "Не удалось выполнить команду просмотра", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun scheduleCaptureRecovery(sessionClosed: Boolean = false) {
+        if (finished || isDestroyed) return
+        ui.removeCallbacks(captureRecovery)
+        if (sessionClosed) {
+            if (!captureReopening && captureReopenAttempt < 1) {
+                reopenCaptureSession()
+                return
+            }
+            captureRecoveryExhausted = true
+            captureQueued = -1L
+            captureTarget = tlPos[captureIndex] ?: capturePosition
+            showSpinner(false)
+            statusView.text = "Сеанс закрыт. Нажмите «Назад» и запустите видео снова."
+            setOverlay(true)
+            return
+        }
+        if (captureRecoveryAttempt >= 5) {
+            captureRecoveryExhausted = true
+            captureQueued = -1L
+            captureTarget = tlPos[captureIndex] ?: capturePosition
+            showSpinner(false)
+            statusView.text = "Не удалось восстановить видео. Нажмите «Назад»."
+            setOverlay(true)
+            return
+        }
+        val delay = minOf(8000L, 1000L shl captureRecoveryAttempt++)
+        statusView.text = "Восстанавливаем соединение…"
+        showSpinner(true)
+        ui.postDelayed(captureRecovery, delay)
+    }
+
+    private fun postStopTicket(base: String, ticket: String) {
+        if (base.isBlank() || ticket.isBlank()) return
+        val stopUrl = "$base/kp/playback/stop?ticket=$ticket"
+        Thread({
+            for (attempt in 0 until 2) {
+                try {
+                    val conn = homeConnection(stopUrl)
+                    try {
+                        conn.requestMethod = "POST"
+                        conn.connectTimeout = 3000
+                        conn.readTimeout = 4000
+                        conn.responseCode
+                        return@Thread
+                    } finally {
+                        conn.disconnect()
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }, "capture-stop").start()
+    }
+
+    private fun applyCaptureAnswer(original: MediaItem, nextUri: Uri, answer: JSONObject, targetIndex: Int, resume: Boolean) {
+        captureItem = original
+        captureTarget = Math.round(answer.getDouble("position") * 1000)
+        captureHasSourceOffset = answer.has("start_offset")
+        val startInWindow = if (captureHasSourceOffset) Math.round(answer.getDouble("start_offset") * 1000) else 0L
+        capturePendingDuration = (answer.getDouble("duration") * 1000).toLong()
+        captureCommandPlaying = !answer.optBoolean("paused", !resume)
+        capturePendingVoice = answer.optInt("voice", captureVoice)
+        capturePendingVoices = answer.optJSONArray("voices")?.let(::captureAudioList)
+        capturePendingIndex = targetIndex
+        captureResume = resume
+        captureSeeking = true
+        captureFrame = nextUri
+        player.setMediaItem(original.buildUpon().setUri(nextUri).build(), startInWindow)
+        player.prepare()
+    }
+
+    private fun reopenCaptureSession() {
+        val targetIndex = captureChange?.episodeIndex ?: captureIndex
+        val targetVoice = captureChange?.voice ?: captureVoice
+        val checkpoint = (captureChange?.position ?: tlPos[captureIndex] ?: capturePosition.coerceIn(0, captureDuration)).coerceAtLeast(0L)
+        val meta = tlMeta?.optJSONObject(targetIndex)
+        val r = meta?.optJSONObject("r")
+        val c = meta?.optString("c").orEmpty()
+        val item = r?.optInt("item", 0) ?: 0
+        val base = homeBase
+        val oldTicket = captureTicket
+        val tmdb = c.removeSuffix("_tv").removeSuffix("_movie").toLongOrNull() ?: 0L
+        captureReopening = true
+        captureReopenAttempt++
+        if (c.isBlank() || item < 1 || tmdb <= 0L || base.isBlank()) {
+            captureReopening = false
+            scheduleCaptureRecovery(sessionClosed = true)
+            return
+        }
+        captureSeeking = true
+        captureFrame = null
+        captureResume = capturePlay
+        player.pause()
+        player.stop()
+        statusView.text = "Переподключаем сеанс…"
+        showSpinner(true)
+        val epoch = captureEpoch
+        val serial = c.endsWith("_tv")
+        val season = r?.optInt("season", 0) ?: 0
+        val episode = if (serial) r?.optInt("ep", 0) ?: 0 else r?.optInt("ep", 1) ?: 1
+        val expectedDuration = captureDuration
+        val rawTitle = intent.getStringExtra("title").orEmpty()
+        val titleTrimmed = buildString {
+            var cp = 0
+            var idx = 0
+            while (idx < rawTitle.length && cp < 160) {
+                val code = rawTitle.codePointAt(idx)
+                appendCodePoint(code)
+                idx += Character.charCount(code)
+                cp++
+            }
+        }
+        Thread({
+            val params = StringBuilder()
+                .append("id=").append(item)
+                .append("&season=").append(season)
+                .append("&episode=").append(episode)
+                .append("&voice=").append(targetVoice)
+                .append("&serial=").append(serial)
+                .append("&position_ms=").append(checkpoint)
+                .append("&restart=false")
+                .append("&tmdb=").append(tmdb)
+            if (expectedDuration > 0L) params.append("&expected_duration_ms=").append(expectedDuration)
+            if (oldTicket.isNotBlank()) params.append("&replace_ticket=").append(java.net.URLEncoder.encode(oldTicket, "UTF-8"))
+            if (titleTrimmed.isNotBlank()) params.append("&title=").append(java.net.URLEncoder.encode(titleTrimmed, "UTF-8"))
+            var answer: JSONObject? = null
+            try {
+                val conn = homeConnection("$base/kp/playback/start?$params")
+                try {
+                    conn.requestMethod = "POST"
+                    conn.connectTimeout = 4000
+                    conn.readTimeout = 115_000
+                    if (conn.responseCode == 200) {
+                        answer = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {
+            }
+            val parsed = answer
+            val newTicket = parsed?.optString("ticket").orEmpty()
+            val validTicket = Regex("^[0-9a-f]{64}$").matches(newTicket)
+            ui.post {
+                if (finished || isDestroyed) {
+                    captureReopening = false
+                    if (validTicket) postStopTicket(base, newTicket)
+                    return@post
+                }
+                if (epoch != captureEpoch) {
+                    captureReopening = false
+                    if (validTicket) postStopTicket(base, newTicket)
+                    return@post
+                }
+                if (!validTicket || parsed == null) {
+                    captureReopening = false
+                    scheduleCaptureRecovery(sessionClosed = true)
+                    return@post
+                }
+                val ticketRegex = Regex("/kp/stream/[0-9a-f]{64}/")
+                val gen = parsed.optInt("generation", 0)
+                capturePlaylist = capturePlaylist.map { mediaItem ->
+                    val oldUri = mediaItem.localConfiguration?.uri ?: return@map mediaItem
+                    val replaced = ticketRegex.replace(oldUri.toString(), "/kp/stream/$newTicket/")
+                    val parsedUri = Uri.parse(replaced)
+                    val q = parsedUri.buildUpon().clearQuery()
+                    for (name in parsedUri.queryParameterNames) if (name != "generation") {
+                        for (value in parsedUri.getQueryParameters(name)) q.appendQueryParameter(name, value)
+                    }
+                    val builtUri = q.appendQueryParameter("generation", gen.toString()).build()
+                    mediaItem.buildUpon().setUri(builtUri).build()
+                }
+                val original = capturePlaylist.getOrNull(targetIndex)
+                    ?: captureItem?.let { itemOld ->
+                        val oldUri = itemOld.localConfiguration?.uri?.toString() ?: ""
+                        val replaced = ticketRegex.replace(oldUri, "/kp/stream/$newTicket/")
+                        val parsedUri = Uri.parse(replaced)
+                        val q = parsedUri.buildUpon().clearQuery()
+                        for (name in parsedUri.queryParameterNames) if (name != "generation") {
+                            for (value in parsedUri.getQueryParameters(name)) q.appendQueryParameter(name, value)
+                        }
+                        itemOld.buildUpon().setUri(q.appendQueryParameter("generation", gen.toString()).build()).build()
+                    }
+                val nextUri = original?.localConfiguration?.uri
+                if (original == null || nextUri == null) {
+                    captureReopening = false
+                    postStopTicket(base, newTicket)
+                    scheduleCaptureRecovery(sessionClosed = true)
+                    return@post
+                }
+                captureTicket = newTicket
+                captureSequence = 0
+                captureEpoch++
+                captureReopening = false
+                applyCaptureAnswer(original, nextUri, parsed, targetIndex, captureResume)
+            }
+        }, "capture-reopen").start()
+    }
+
+    private fun resolveCaptureEpisodePosition(meta: JSONObject, fallback: Long): Long {
+        val profile = homeOwner?.optJSONObject("profile")?.optString("id").orEmpty()
+        val id = meta.optString("id")
+        if (profile.isEmpty() || homeBase.isBlank() || !id.startsWith("tv-")) return fallback
+        return runCatching {
+            val connection = homeConnection("$homeBase/home/tl/resolve")
+            try {
+                connection.requestMethod = "POST"
+                connection.connectTimeout = 2000
+                connection.readTimeout = 3000
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json")
+                val body = JSONObject().put("id", id).put("h", meta.optString("h")).put("c", meta.optString("c"))
+                connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                if (connection.responseCode != 200) return fallback
+                val result = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+                val row = result.optJSONObject("row") ?: return fallback
+                if (result.optString("profile_id") != profile || row.optString("id") != id) return fallback
+                val seconds = row.optLong("t", -1)
+                val duration = row.optLong("d")
+                if (row.optString("op") in setOf("completed", "reset") || row.optDouble("p", 0.0) >= 90) 0L
+                else if (seconds in 0..86400 && (duration <= 0 || seconds < duration)) seconds * 1000 else fallback
+            } finally { connection.disconnect() }
+        }.getOrDefault(fallback)
+    }
+
+    private fun seekCapture(target: Long, voice: Int? = null, episodeIndex: Int? = null) {
+        if (captureSeeking) { captureQueued = target; return }
+        val original = if (episodeIndex != null) capturePlaylist.getOrNull(episodeIndex) ?: return
+            else player.currentMediaItem ?: captureItem ?: return
+        val episodeMeta = episodeIndex?.let { tlMeta?.optJSONObject(it) }
+        val episode = episodeMeta?.optJSONObject("r")
+        val needsEpisodeProgress = episodeIndex != null && episodeIndex !in tlPos && episodeIndex !in tlDoneSent
+        if (episodeIndex != null && episode == null) return
+        val uri = original.localConfiguration?.uri ?: return
+        captureChange = CaptureChange(target, voice, episodeIndex)
+        captureItem = original
+        captureInitialFrame = false
+        captureTarget = target
+        captureSeeking = true
+        captureResume = capturePlay
+        captureFrame = null
+        player.pause()
+        player.stop()
+        if (episodeIndex != null) statusView.text = "Переключаем серию…"
+        showSpinner(true)
+        val seekSequence = ++captureSequence
+        val epoch = captureEpoch
+        val ticket = captureTicket
+        val resume = captureResume
+        captureCommandPlaying = resume
+        captureCommands.execute {
+            val result = runCatching {
+                val position = if (needsEpisodeProgress && episodeMeta != null)
+                    resolveCaptureEpisodePosition(episodeMeta, target) else target
+                captureCommand(seekSequence, if (episode != null) "openEpisode" else if (voice == null) "seek" else "selectAudio",
+                    position, playing = resume, voice = if (episode != null) captureVoice else voice, episode = episode, ticketOverride = ticket)
+                    .also { if (it.optInt("generation") != seekSequence) throw java.io.IOException("capture generation") }
+                    .also {
+                        val duration = it.optDouble("duration")
+                        val position = it.optDouble("position")
+                        if (duration !in 1.0..86_400.0 || position !in 0.0..duration)
+                            throw java.io.IOException("capture timeline")
+                        if (it.has("start_offset") && it.optDouble("start_offset") !in 0.0..(duration - position))
+                            throw java.io.IOException("capture start offset")
+                    }
+                    .also { if (voice != null && it.optInt("voice", -1) != voice) throw java.io.IOException("capture voice") }
+                    .also {
+                        if (episode != null && (it.optString("episode") != "s${episode.optInt("season")}e${episode.optInt("ep")}"
+                                || it.optInt("voice", -1) !in 0..1000))
+                            throw java.io.IOException("capture episode")
+                    }
+            }
+            ui.post {
+                if (finished || isDestroyed || epoch != captureEpoch) return@post
+                val answer = result.getOrNull()
+                if (answer == null) {
+                    scheduleCaptureRecovery(result.exceptionOrNull() is CaptureClosedException)
+                    return@post
+                }
+                if (captureQueued >= 0 && episodeIndex == null && voice == null) {
+                    val next = captureQueued
+                    captureQueued = -1
+                    captureSeeking = false
+                    seekCapture(next)
+                    return@post
+                }
+                val query = uri.buildUpon().clearQuery()
+                for (name in uri.queryParameterNames) if (name != "generation")
+                    for (value in uri.getQueryParameters(name)) query.appendQueryParameter(name, value)
+                val nextUri = query.appendQueryParameter("generation", seekSequence.toString()).build()
+                applyCaptureAnswer(original, nextUri, answer, episodeIndex ?: captureIndex, resume)
+            }
+        }
     }
 
     private lateinit var seekHint: TextView
@@ -2044,8 +2652,9 @@ class HomePlayerActivity : Activity() {
     private val hideSeekHint = Runnable { if (::seekHint.isInitialized) seekHint.visibility = View.GONE }
 
     private fun seekBy(delta: Long) {
-        val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: Long.MAX_VALUE
-        val base = if (pendingSeek >= 0) pendingSeek else player.currentPosition
+        if (captureRecoveryExhausted) return
+        val dur = if (capturePilot) captureDuration else player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: Long.MAX_VALUE
+        val base = if (pendingSeek >= 0) pendingSeek else if (capturePilot) captureDisplayPosition() else player.currentPosition
         pendingSeek = (base + delta).coerceIn(0, if (dur == Long.MAX_VALUE) Long.MAX_VALUE else dur - 1000)
         ui.removeCallbacks(commitSeek)
         ui.postDelayed(commitSeek, SEEK_COMMIT_DELAY)
@@ -2061,7 +2670,23 @@ class HomePlayerActivity : Activity() {
         }
     }
 
-    private fun step(dir: Int) {
+    private fun step(dir: Int, ended: Boolean = false) {
+        if (capturePilot) {
+            if (captureSeeking) return
+            val next = captureIndex + dir
+            if (next !in capturePlaylist.indices) {
+                Toast.makeText(this, if (dir > 0) "Это последняя серия" else "Это первая серия", Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (!ended) {
+                tlRemember()
+                tlSend(listOf(captureIndex), false, force = true)
+            }
+            val saved = tlPos[next] ?: tlMeta?.optJSONObject(next)?.optLong("capture_resume_ms") ?: 0L
+            val position = saved.takeIf { next !in tlDoneSent && it in 1..86_400_000L } ?: 0L
+            seekCapture(position, episodeIndex = next)
+            return
+        }
         if (!live && tlMeta != null && player.mediaItemCount > 1 &&
             ((dir > 0 && player.hasNextMediaItem()) || (dir < 0 && player.hasPreviousMediaItem()))) {
             tlRemember()
@@ -2099,8 +2724,8 @@ class HomePlayerActivity : Activity() {
                 closePlayer(); return true
             }
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE -> { togglePause(); return true }
-            KeyEvent.KEYCODE_MEDIA_PLAY -> { player.play(); setOverlay(true, menuMode); return true }
-            KeyEvent.KEYCODE_MEDIA_PAUSE -> { player.pause(); setOverlay(true, menuMode); return true }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> { if (capturePilot) setCapturePlaying(true) else player.play(); setOverlay(true, menuMode); return true }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> { if (capturePilot) setCapturePlaying(false) else player.pause(); setOverlay(true, menuMode); return true }
             KeyEvent.KEYCODE_MEDIA_STOP -> { closePlayer(); return true }
             KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_CHANNEL_UP -> { if (live) stepChannel(1) else step(1); return true }
             KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.KEYCODE_CHANNEL_DOWN -> { if (live) stepChannel(-1) else step(-1); return true }
@@ -2203,12 +2828,17 @@ class HomePlayerActivity : Activity() {
     }
 
     private fun show(title: String, labels: List<String>, checked: Int, onPick: (Int) -> Unit) {
+        if (finished || isFinishing) return
         ui.removeCallbacks(hideOverlay)
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+        selectionDialog?.dismiss()
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle(title)
             .setSingleChoiceItems(labels.toTypedArray(), checked) { d, which -> d.dismiss(); onPick(which); setOverlay(true, true) }
             .setOnCancelListener { setOverlay(true, true) }
-            .show()
+            .create()
+        selectionDialog = dialog
+        dialog.setOnDismissListener { if (selectionDialog === dialog) selectionDialog = null }
+        dialog.show()
     }
 
     // источники канала из Channel Manager: «авто» (его логика) или конкретная дорожка
@@ -2281,11 +2911,17 @@ class HomePlayerActivity : Activity() {
 
     // дорожки без дублей: один и тот же звук нередко приходит в нескольких группах — в списке остаётся одна запись (выбранная в приоритете)
     private fun audioOptions(): List<Triple<String, Tracks.Group, Int>> {
-        if(liftSource) {
-            val voices=try{JSONArray(intent.getStringExtra("lift_audio_map")?:"[]")}catch(_:Exception){JSONArray()}
-            val rows=(0 until voices.length()).mapNotNull{voices.optJSONObject(it)}
-            return trackOptions(C.TRACK_TYPE_AUDIO){f->rows.singleOrNull{it.optString("representation_id")==f.id}?.optString("name").orEmpty()}
-                .filter { it.first.isNotBlank() }
+        if (liftSource) {
+            val voices = try { JSONArray(intent.getStringExtra("lift_audio_map") ?: "[]") } catch (_: Exception) { JSONArray() }
+            val rows = (0 until voices.length()).mapNotNull { voices.optJSONObject(it) }
+            return trackOptions(C.TRACK_TYPE_AUDIO) { f ->
+                val hit = if (liftDash) rows.singleOrNull { it.optString("representation_id") == f.id }
+                else rows.singleOrNull {
+                    val hn = it.optString("hls_name")
+                    hn.isNotBlank() && (hn == f.label || hn == f.id)
+                }
+                hit?.optString("name").orEmpty()
+            }.filter { it.first.isNotBlank() }
         }
         val byLabel = LinkedHashMap<String, Triple<String, Tracks.Group, Int>>()
         for (o in trackOptions(C.TRACK_TYPE_AUDIO) { audioDescribe(it) }) {
@@ -2353,7 +2989,7 @@ class HomePlayerActivity : Activity() {
     // Авто-подбор ExoPlayer стартует с 720p и до 1080p/4K не дорастает. Поэтому по умолчанию берём лучшее качество в пределах профиля
     // устройства (extra max_height; без него — максимум), а «Авто» остаётся пунктом меню качества.
     private fun applyDefaultQuality() {
-        if (liftSource || userPickedQuality || live || !::player.isInitialized) return
+        if (liftDash || userPickedQuality || live || !::player.isInitialized) return
         val opts = trackOptions(C.TRACK_TYPE_VIDEO) { "" }
         if (opts.isEmpty()) return
         val bestClass = opts.maxOf { qClass(it.second.getTrackFormat(it.third).width, it.second.getTrackFormat(it.third).height) }
@@ -2377,7 +3013,7 @@ class HomePlayerActivity : Activity() {
     }
 
     private fun applyAudioMemory() {
-        if(liftSource)return
+        if (liftDash) return
         if (audioApplied || userPickedAudio || !memAudioLoaded || memAudioLabel.isBlank() || !::player.isInitialized) return
         val opts = audioOptions()
         if (opts.isEmpty()) return
@@ -2405,6 +3041,15 @@ class HomePlayerActivity : Activity() {
     }
 
     private fun pickAudio() {
+        if (capturePilot) {
+            if (captureSeeking || captureVoices.size < 2) return
+            val selected = captureVoices.indexOfFirst { it.optInt("id") == captureVoice }.coerceAtLeast(0)
+            show("Звук", captureVoices.map { it.optString("name") }, selected) { index ->
+                val voice = captureVoices[index].optInt("id")
+                if (voice != captureVoice) seekCapture(captureDisplayPosition(), voice)
+            }
+            return
+        }
         val opts = audioOptions()
         val cur = opts.indexOfFirst { it.second.isTrackSelected(it.third) }
         show("Звук", opts.map { it.first }, cur.coerceAtLeast(0)) { i ->
@@ -2412,11 +3057,8 @@ class HomePlayerActivity : Activity() {
             userPickedAudio = true
             trackSelector.parameters = trackSelector.buildUponParameters()
                 .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, listOf(ti))).build()
-            if(liftSource) {
-                val id=g.getTrackFormat(ti).id
-                val voices=try { JSONArray(intent.getStringExtra("lift_audio_map")?:"[]") } catch(_:Exception){JSONArray()}
-                val names=(0 until voices.length()).mapNotNull { voices.optJSONObject(it) }.filter { it.optString("representation_id")==id }
-                if(names.size==1)tlMeta?.optJSONObject(tlCur)?.optJSONObject("r")?.put("voice_name",names[0].optString("name"))
+            if (liftSource) {
+                tlMeta?.optJSONObject(tlCur)?.optJSONObject("r")?.put("voice_name", label)
             } else saveAudioMemory(label, g.getTrackFormat(ti).language ?: "")
         }
     }
@@ -2452,7 +3094,7 @@ class HomePlayerActivity : Activity() {
             val res = if (f.height > 0) "${qClass(f.width, f.height)}p" else "Видео"
             val br = if (f.bitrate > 0) String.format(Locale.US, " · %.1f Мбит/с", f.bitrate / 1_000_000.0) else ""
             res + " · " + codecName(f.sampleMimeType) + br
-        }.filter { !liftSource || LiftVp9Support.allowed(it.second.getTrackFormat(it.third),intent.getStringExtra("lift_video_formats")?:"[]",intent.getIntExtra("max_height",0)) }.sortedByDescending { it.second.getTrackFormat(it.third).let { f -> qClass(f.width, f.height) * 10000 + f.height } }
+        }.filter { !liftDash || LiftVp9Support.allowed(it.second.getTrackFormat(it.third),intent.getStringExtra("lift_video_formats")?:"[]",intent.getIntExtra("max_height",0)) }.sortedByDescending { it.second.getTrackFormat(it.third).let { f -> qClass(f.width, f.height) * 10000 + f.height } }
         if (opts.size < 2) { Toast.makeText(this, "Качество одно: ${opts.firstOrNull()?.first ?: "—"}", Toast.LENGTH_SHORT).show(); return }
         val auto = player.trackSelectionParameters.overrides.none { it.key.type == C.TRACK_TYPE_VIDEO }
         val cur = if (auto) 0 else opts.indexOfFirst { it.second.isTrackSelected(it.third) } + 1
@@ -2463,7 +3105,7 @@ class HomePlayerActivity : Activity() {
             val b = trackSelector.buildUponParameters()
             if (i == 0) {
                 b.clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-                if(liftSource) LiftVp9Support.videoOverride(player.currentTracks,intent.getStringExtra("lift_video_formats")?:"[]",intent.getIntExtra("max_height",0))?.let { b.setOverrideForType(it) }
+                if (liftDash) LiftVp9Support.videoOverride(player.currentTracks, intent.getStringExtra("lift_video_formats") ?: "[]", intent.getIntExtra("max_height", 0))?.let { b.setOverrideForType(it) }
             }
             else {
                 val (_, g, ti) = opts[i - 1]
@@ -2474,6 +3116,7 @@ class HomePlayerActivity : Activity() {
     }
 
     private fun pickSpeed() {
+        if (capturePilot) return
         show("Скорость", speeds.map { "${it}×" }, speedIdx) { i ->
             speedIdx = i
             player.setPlaybackSpeed(speeds[i])
@@ -2491,7 +3134,7 @@ class HomePlayerActivity : Activity() {
     // ---------- завершение ----------
 
     private fun openExternal() {
-        if (live || !::player.isInitialized || finished) return
+        if (live || kinoPubSource || !::player.isInitialized || finished) return
         val installed = listOf("net.gtvbox.videoplayer", "net.gtvbox.vimuhd").any {
             try { packageManager.getPackageInfo(it, 0); true } catch (_: Exception) { false }
         }
@@ -2521,7 +3164,9 @@ class HomePlayerActivity : Activity() {
         ui.removeCallbacksAndMessages(null)
         val res = Intent(RESULT_ACTION)
         if (::player.isInitialized && !live && tlMeta != null) {
-            tlRemember(); tlSend(listOf(tlCur), completed, force = true); tlSyncKino()
+            tlRemember()
+            tlSend(listOf(tlCur), completed, force = true)
+            if (!kinoPubSource) tlSyncKino()
         }
         res.putStringArrayListExtra("completed_urls", tlAutoDone)
         res.putExtra("home_auto_attempt", intent.getStringExtra("home_auto_attempt"))
@@ -2529,16 +3174,18 @@ class HomePlayerActivity : Activity() {
         res.putExtra("home_auto_startup_failed", errored && !firstFrameSeen && android.os.SystemClock.elapsedRealtime()-startupAt < 20_000)
         try { res.putExtra("tl_updates", JSONObject().apply { tlLastU.forEach { (h, u) -> put(h, u) } }.toString()) } catch (_: Exception) {}
         if (::player.isInitialized) {
-            val uri = player.currentMediaItem?.localConfiguration?.uri ?: intent.data
+            val confirmedCaptureUri = if (capturePilot && captureSeeking)
+                capturePlaylist.getOrNull(captureIndex)?.localConfiguration?.uri else null
+            val uri = confirmedCaptureUri ?: player.currentMediaItem?.localConfiguration?.uri ?: intent.data
             res.data = uri
-            val pos = (if (pendingSeek >= 0) pendingSeek else player.currentPosition).coerceAtLeast(0)
-            val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
+            val pos = (if (capturePilot) tlPos[tlCur] ?: 0L else if (pendingSeek >= 0) pendingSeek else player.currentPosition).coerceAtLeast(0)
+            val dur = if (capturePilot) captureDuration else player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
             when {
                 errored -> res.putExtra("end_by", "error")
                 completed -> res.putExtra("end_by", "playback_completion")
                 else -> {
                     res.putExtra("end_by", "user")
-                    if (tlMeta == null || tlCur in tlPos || extHandoff) {
+                    if ((tlMeta == null && !capturePilot) || tlCur in tlPos || extHandoff) {
                         res.putExtra("position", pos.toInt())
                         res.putExtra("duration", dur.toInt())
                     }
@@ -2553,6 +3200,23 @@ class HomePlayerActivity : Activity() {
             player.release()
         }
         if (::frameRate.isInitialized) frameRate.release()
+        if (capturePilot && captureTicket.isNotBlank() && homeBase.isNotBlank()) {
+            val stopUrl = "$homeBase/kp/playback/stop?ticket=$captureTicket"
+            Thread {
+                try {
+                    val conn = homeConnection(stopUrl)
+                    try {
+                        conn.requestMethod = "POST"
+                        conn.connectTimeout = 3000
+                        conn.readTimeout = 4000
+                        conn.responseCode
+                    } finally {
+                        conn.disconnect()
+                    }
+                } catch (_: Exception) {
+                }
+            }.start()
+        }
         setResult(if (errored) RESULT_FIRST_USER else if (live) RESULT_CANCELED else RESULT_OK, res)
         finish()
     }
@@ -2588,9 +3252,14 @@ class HomePlayerActivity : Activity() {
         updateBufferIndicator(Player.STATE_IDLE)
         // уход из приложения (Home) — не оставляем играть в фоне
         if (::player.isInitialized && !finished) {
-            player.pause()
-            // уход в фон (Home, чужое окно): фиксируем остановку один раз, дальше тики на паузе молчат
-            if (!live && tlMeta != null) { tlRemember(); tlSend(listOf(tlCur), false, force = true) }
+            if (capturePilot) {
+                // уход в фон (Home, чужое окно): фиксируем остановку один раз, дальше тики на паузе молчат
+                if (!live && tlMeta != null) { tlRemember(); tlSend(listOf(tlCur), false, force = true) }
+                setCapturePlaying(false)
+            } else {
+                player.pause()
+                if (!live && tlMeta != null) { tlRemember(); tlSend(listOf(tlCur), false, force = true) }
+            }
         }
         stoppedAt = android.os.SystemClock.elapsedRealtime()
         if (::frameRate.isInitialized) frameRate.suspend()
@@ -2615,6 +3284,9 @@ class HomePlayerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (capturePilot) captureCommands.shutdownNow()
+        selectionDialog?.dismiss()
+        selectionDialog = null
         ytRefreshEpoch++
         ytRefreshConnection?.disconnect()
         frameClock?.stop()

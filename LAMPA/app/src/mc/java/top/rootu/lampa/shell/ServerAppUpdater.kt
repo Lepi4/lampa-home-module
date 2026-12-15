@@ -50,7 +50,7 @@ class ServerAppUpdater(private val a: MainActivity, private val mayShow: () -> B
         try {
             val j = JSONObject(saved.getString("pending", "") ?: "")
             val file = File(a.cacheDir,"server-updates/lmpc-${j.getInt("version_code")}.apk")
-            if (j.getInt("version_code") > BuildConfig.VERSION_CODE && file.exists() && saved.getString("phase","")=="permission" &&
+            if (j.getInt("version_code") > installedVersionCode(a) && file.exists() && saved.getString("phase","")=="permission" &&
                 saved.getString("server","")==a.appUrl.trimEnd('/') && (Build.VERSION.SDK_INT < 26 || a.packageManager.canRequestPackageInstalls()) &&
                 System.currentTimeMillis() - saved.getLong("at",0) in 0..600_000L) {
                 pending = file; offered = j; restorePending = true
@@ -93,7 +93,7 @@ class ServerAppUpdater(private val a: MainActivity, private val mayShow: () -> B
                 val j = latest ?: return@post
                 if (destroyed || !foreground || !mayShow() || server != a.appUrl.trimEnd('/')) return@post
                 if (!j.optBoolean("available") || j.optString("package") != a.packageName ||
-                    !policy.shouldOffer(BuildConfig.VERSION_CODE, j.optInt("version_code"), SystemClock.elapsedRealtime())) return@post
+                    !policy.shouldOffer(installedVersionCode(a), j.optInt("version_code"), SystemClock.elapsedRealtime())) return@post
                 offered = j
                 dialog = AlertDialog.Builder(a).setTitle("Найдена новая версия")
                     .setMessage(j.optString("version_name"))
@@ -115,7 +115,7 @@ class ServerAppUpdater(private val a: MainActivity, private val mayShow: () -> B
         val flags = android.content.pm.PackageManager.GET_SIGNATURES
         val apk = a.packageManager.getPackageArchiveInfo(file.absolutePath, flags) ?: error("Invalid APK")
         val current = a.packageManager.getPackageInfo(a.packageName, flags)
-        check(apk.packageName == a.packageName && apk.versionCode == j.getInt("version_code") && apk.versionCode > BuildConfig.VERSION_CODE)
+        check(apk.packageName == a.packageName && apk.versionCode == j.getInt("version_code") && apk.versionCode > current.versionCode)
         val signed = apk.signatures?.map { it.toCharsString() }?.toSet()
         check(!signed.isNullOrEmpty() && signed == current.signatures?.map { it.toCharsString() }?.toSet())
     }
@@ -180,10 +180,16 @@ class ServerAppUpdater(private val a: MainActivity, private val mayShow: () -> B
         } else if (request == 7702) { clearPending(); offered?.let { decline(it) } }
     }
     companion object {
+        @Suppress("DEPRECATION")
+        fun installedVersionCode(context: Context): Int = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionCode
+        } catch (_: Exception) { BuildConfig.VERSION_CODE }
+
         fun cleanup(context: Context) {
+            val installed = installedVersionCode(context)
             File(context.cacheDir,"server-updates").listFiles()?.forEach { file ->
                 val version = Regex("lmpc-(\\d+)\\.apk").matchEntire(file.name)?.groupValues?.get(1)?.toIntOrNull()
-                if (version != null && (version <= BuildConfig.VERSION_CODE || System.currentTimeMillis() - file.lastModified() > 14L*24*60*60*1000) && file.delete())
+                if (version != null && (version <= installed || System.currentTimeMillis() - file.lastModified() > 14L*24*60*60*1000) && file.delete())
                     android.util.Log.i("MediaCenterUpdate", "removed cached APK $version")
             }
         }

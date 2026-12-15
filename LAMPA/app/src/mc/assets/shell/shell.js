@@ -7,12 +7,37 @@
 
   var state = { server: '', profile: 'main', cfg: null, nav: [], r: 0, c: 0, mem: {}, setupOpen: false, setupItems: [], setupIdx: 0, firstRun: false, lastLoad: 0 };
   var userContext = null, userGeneration = 0;
-  function clearMetadataQueues(){clearTimeout(kpT);clearTimeout(qT);kpT=null;qT=null;kpQ={};qQ={};}
+  function clearMetadataQueues(){clearTimeout(kpT);clearTimeout(alT);clearTimeout(qT);kpT=null;alT=null;qT=null;kpQ={};alQ={};alRetries={};qQ={};}
   function userKey(k) { return userContext && userContext.profiles_enabled && !/^(mc_server|mc_setup|mc_profile|mc_seeded|mc_smode)$/.test(k) ? 'home_user:' + userContext.server_id + ':' + userContext.profile.id + ':' + (/^(mc_row_|mc_cfg)/.test(k)?'policy:'+(userContext.profile.policy_rev||1)+':':'') + k : k; }
   function ownerHeader(x, url) { if (userContext && userContext.token && url.indexOf(state.server + '/') === 0) x.setRequestHeader('X-Home-Session', userContext.token); }
-  function writeApi(path, value, done) {
+  function writeApi(path, value, done, failed) {
     var x = new XMLHttpRequest(), g=userGeneration; x.open('POST',state.server+path,true); ownerHeader(x,state.server+path); x.setRequestHeader('Content-Type','application/json');
-    x.onload=function(){if(g!==userGeneration)return;var d;try{d=JSON.parse(x.responseText);}catch(e){d={error:'response_invalid'};}if(done)done(d);}; x.onerror=function(){toast('Нет связи с сервером');};x.send(JSON.stringify(value));
+    x.onload=function(){if(g!==userGeneration)return;var d;try{d=JSON.parse(x.responseText);}catch(e){d={error:'response_invalid'};}if(done)done(d);};
+    if (failed) x.timeout = value.applyNow ? 55000 : 45000;
+    x.onerror=x.ontimeout=function(){if(g!==userGeneration)return;if(failed)failed();else toast('Нет связи с сервером');};x.send(JSON.stringify(value));
+  }
+  function kinoQualityLabel(height) {
+    return height === 2160 ? 'До 4K' : height === 1080 ? 'До 1080p' : 'По настройке Chrome';
+  }
+  function chooseKinoQuality(revision, current, onDone, afterSignIn) {
+    var pending = false;
+    var options = (afterSignIn ? [1080, 2160] : [0, 1080, 2160]).map(function (height) {
+      return [kinoQualityLabel(height), current === height ? 'Текущее значение' : null, function () {
+        if (pending) return;
+        if (!afterSignIn && height === current && height !== 2160) return onDone();
+        pending = true;
+        if (height === 2160) toast('Включаем 4K в Chrome…');
+        writeApi('/kp/chrome/session', {action:'quality', revision:revision, maxHeight:height, applyNow:height === 2160}, function (answer) {
+          pending = false;
+          if (answer.max_height === height && (height !== 2160 || answer.quality_4k === 'confirmed')) {
+            toast('Качество сохранено'); onDone(); return;
+          }
+          toast(height === 2160 ? '4K пока не подтверждён. Повторите или выберите 1080p' : 'Не удалось сохранить качество');
+        }, function () { pending = false; toast('Нет связи с сервером'); });
+      }];
+    });
+    if (!afterSignIn) options.push(['Продолжить', null, onDone]);
+    menuShow(afterSignIn ? 'Выберите качество Кинопаба' : 'Качество Кинопаба · ' + kinoQualityLabel(current), options);
   }
   function pinPad(title, accept, cancel) {
     var digits='';
@@ -241,7 +266,7 @@
     api('/home/weather', function (d) { weatherNow = d; paintWeather(); }, function () {});
   }
   try { applyClock(); } catch (e) {}
-  // остаток подписки Кинопаба: нет аккаунта — не показываем; 0 дней — «истекла»
+  // Остаток подписки берём из последнего подтверждения закреплённого Chrome.
   function dayWord(n) { var m = n % 10, h = n % 100; return (h > 10 && h < 20) ? 'дней' : m === 1 ? 'день' : (m >= 2 && m <= 4) ? 'дня' : 'дней'; }
   // Цвет остатка: привычный светлый выше 100 дней. Дальше каждый день сдвигает оттенок на 1:
   // зелёный 50–100, синий 15–49, красный ниже 15.
@@ -254,21 +279,29 @@
     else { step = days; r = 168 + step; g = 32 + step; b = 32 + step; }
     return 'rgb(' + r + ',' + g + ',' + b + ')';
   }
-  function loadSub() {
+  var subExpiry;
+  function paintSub(d) {
     var b = $('sub');
     if (!b) return;
-    if (!state.server || !state.profile) { setTimeout(loadSub, 4000); return; }
-    api('/home/kp/sub?profile=' + encodeURIComponent(state.profile), function (d) {
-      if (!b) return;
-      if (!d || !d.has) { b.style.display = 'none'; return; }
-      var days = d.days | 0, expired = !!(d.expired || days <= 0);
-      b.style.display = 'inline-flex';
-      b.innerHTML = 'Кинопаб <b>' + (expired ? 'истекла' : days + ' ' + dayWord(days)) + '</b>';
-      b.style.background = subColor(expired ? 0 : days) || 'rgba(255,255,255,.12)';
-      b.style.color = '#fff';
-    }, function () { if (b) b.style.display = 'none'; });
+    clearTimeout(subExpiry);
+    if (!d || !d.has && !d.state) { b.style.display = 'none'; return; }
+    var days = d.state === 'active' && d.has && d.fresh_for_ms > 0 && Number.isInteger(d.days) ? d.days : null;
+    b.style.display = 'inline-flex';
+    b.textContent = days !== null ? 'Кинопаб · ' + (days === 0 ? 'подписка истекла' : days + ' ' + dayWord(days)) :
+      d.state === 'login_required' || d.state === 'unassigned' ? 'Кинопаб не активирован' :
+      d.state === 'unavailable' ? 'Кинопаб недоступен' : 'Кинопаб';
+    b.style.background = (days === null ? '' : subColor(days)) || 'rgba(255,255,255,.12)';
+    b.style.color = '#fff';
+    if (days !== null && d.fresh_for_ms > 0) subExpiry = setTimeout(function () { paintSub({state:'unknown'}); }, d.fresh_for_ms);
   }
-  setTimeout(loadSub, 3000); setInterval(loadSub, 30 * 60 * 1000);
+  function loadSub() {
+    if (!state.server || !state.profile) return;
+    api('/home/kp/sub', paintSub, function (error) {
+      var badge = $('sub');
+      paintSub(badge && badge.style.display !== 'none' && error !== 401 && error !== 403 ? {state:'unavailable'} : null);
+    }, 5000);
+  }
+  setInterval(function () { if (!document.hidden) loadSub(); }, 60000);
 
   // ---------- описание под выбранным постером ----------
   var GENRES = { 28: 'Боевик', 12: 'Приключения', 16: 'Мультфильм', 35: 'Комедия', 80: 'Криминал', 99: 'Документальный', 18: 'Драма', 10751: 'Семейный', 14: 'Фэнтези', 36: 'История', 27: 'Ужасы', 10402: 'Музыка', 9648: 'Детектив', 10749: 'Мелодрама', 878: 'Фантастика', 10770: 'ТВ-фильм', 53: 'Триллер', 10752: 'Военный', 37: 'Вестерн', 10759: 'Боевик и приключения', 10762: 'Детский', 10763: 'Новости', 10764: 'Реалити-шоу', 10765: 'НФ и фэнтези', 10766: 'Мыльная опера', 10767: 'Ток-шоу', 10768: 'Война и политика' };
@@ -391,6 +424,10 @@
     if (!lp.fired && !state.setupOpen && !state.move && Date.now() - lp.at > 550 && longPress()) { lp.fired = true; ev.preventDefault(); return; }
     if (state.move) { ev.preventDefault(); return; }
     if (!lp.fired && !state.setupOpen) enter();
+    else if (!lp.fired && state.searchOpen) {
+      var se = state.setupItems[state.setupIdx];
+      if (se && se.classList && se.classList.contains('gc') && se._act) se._act();
+    }
     ev.preventDefault();
   });
   function cancelHeldOk() { clearTimeout(lp.t); lp.down = false; lp.fired = true; }
@@ -422,7 +459,29 @@
     entries.forEach(function (en) { var t = tile(en[0], en[1] || null, en[2]); list.appendChild(t); items.push(t); });
     setupShow(true); setupItems(items);
   }
-  function menuClose() { setupShow(false); rebuildNav(); }
+  function saveSearchForMenu() {
+    var box = $('setup');
+    var frag = document.createDocumentFragment();
+    while (box.firstChild) frag.appendChild(box.firstChild);
+    state._searchMenuSaved = { frag: frag, cls: box.className, items: state.setupItems, idx: state.setupIdx, kbBack: state._kbBack, searchKey: state._searchKey };
+    state.setupOpen = false; state.searchOpen = false;
+  }
+  function menuClose() {
+    if (state._searchMenuSaved) {
+      var sv = state._searchMenuSaved; state._searchMenuSaved = null;
+      var box = $('setup');
+      box.innerHTML = '';
+      if (sv.frag) box.appendChild(sv.frag);
+      box.className = sv.cls || 'searchbox';
+      state.searchOpen = true; state.setupOpen = true;
+      box.classList.remove('hidden');
+      state.setupItems = sv.items; state.setupIdx = sv.idx;
+      state._kbBack = sv.kbBack; state._searchKey = sv.searchKey;
+      setupFocus();
+      return;
+    }
+    setupShow(false); rebuildNav();
+  }
 
   function dropCard(e, rowId) {
     // убрать карточку из ряда сразу, не дожидаясь обновления
@@ -476,12 +535,13 @@
       return;
     }
     var type = mediaOf(it), prof = encodeURIComponent(state.profile), name = listName(it);
-    api('/kp/watchlist/state?type=' + type + '&tmdb=' + it.id + '&profile=' + prof, function (d) {
+    var idParam = (it.lift_only && it.lift_id) ? ('&item=' + it.lift_id) : ('&tmdb=' + it.id);
+    api('/kp/watchlist/state?type=' + type + idParam + '&profile=' + prof, function (d) {
       if(d.kind)it.home_kind=d.kind;name=listName(it);
       var on = !!d.on, ent = [];
       ent.push([on ? 'Убрать из «' + name + '»' : 'Добавить в «' + name + '»', null, function () {
         // желаемое состояние фиксируется при нажатии и уходит в запросе как есть: повтор после потерянного ответа не отменит уже применённое действие
-        var wantUrl = '/kp/watchlist/toggle?type=' + type + '&tmdb=' + it.id + '&profile=' + prof + '&on=' + (on ? 0 : 1);
+        var wantUrl = '/kp/watchlist/toggle?type=' + type + idParam + '&profile=' + prof + '&on=' + (on ? 0 : 1);
         var done = function (r) {
           toast(r.on ? 'Добавлено в «' + name + '»' : 'Убрано из «' + name + '»'); menuClose();
           if (!r.on && (rowId === 'watching' || rowId === 'watching_anime' || rowId === 'my_movies')) dropCard(e, rowId);
@@ -492,7 +552,7 @@
         });
       }]);
       if (rowId === 'continue') ent.push(['Убрать из «Продолжить просмотр»', null, function () {
-        api('/kp/continue/hide?type=' + type + '&tmdb=' + it.id + '&profile=' + prof, function () { toast('Убрано из «Продолжить просмотр»'); menuClose(); dropCard(e, rowId); }, function () { toast('Не удалось убрать'); menuClose(); });
+        api('/kp/continue/hide?type=' + type + idParam + '&profile=' + prof, function () { toast('Убрано из «Продолжить просмотр»'); menuClose(); dropCard(e, rowId); }, function () { toast('Не удалось убрать'); menuClose(); });
       }]);
       ent.push(['Открыть карточку', null, function () { menuClose(); e._act(); }]);
       ent.push(['Закрыть', null, menuClose]);
@@ -543,28 +603,63 @@
   }
 
   // ---------- первая настройка: поиск сервера и профиль воспроизведения ----------
-  function setupShow(open) { state.setupOpen = open; if (open && !state.searchOpen) $('setup').className = ''; $('setup').classList.toggle('hidden', !open); if (!open) { state.setupItems = []; } }
+  function setupShow(open) { state.setupOpen = open; if (open && !state.searchOpen) $('setup').className = ''; $('setup').classList.toggle('hidden', !open); if (!open) { state.setupItems = []; state._kbBack = null; var cancel = state.kinoSignInCancel; state.kinoSignInCancel = null; if (cancel) cancel(); } }
   function setupItems(items) { state.setupItems = items; state.setupIdx = 0; setupFocus(); }
   function setupFocus() {
     var it = state.setupItems; if (!it.length) return;
     for (var i = 0; i < it.length; i++) it[i].classList.remove('focus');
     var e = it[state.setupIdx]; e.classList.add('focus');
     try { e.scrollIntoView({ block: 'nearest' }); } catch (e3) {}
-    if (e.tagName === 'INPUT') e.focus(); else { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }
+    if (e._onFocus) e._onFocus();
+    if (e.tagName === 'INPUT' && !e.readOnly) e.focus(); else { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }
   }
   function setupKey(ev) {
     var k = ev.keyCode, it = state.setupItems, e = it[state.setupIdx];
+    if (state._searchKey) state._searchKey();
+    if ((k === 13 || k === 23) && e && e.classList && e.classList.contains('gc') && e._item && e._item.media_type !== 'person' && e._item.media_type !== 'channel' && state.searchOpen) {
+      var nowS = Date.now();
+      if (!lp.down) {
+        lp.down = true; lp.fired = false; lp.at = nowS; clearTimeout(lp.t);
+        lp.t = setTimeout(function () {
+          if (lp.down && !lp.fired && state.searchOpen) {
+            lp.fired = true;
+            saveSearchForMenu();
+            cardMenu(e, 'search');
+          }
+        }, 600);
+      } else if (!lp.fired && nowS - lp.at > 600) {
+        clearTimeout(lp.t); lp.fired = true;
+        saveSearchForMenu();
+        cardMenu(e, 'search');
+      }
+      ev.preventDefault(); return;
+    }
     if (k === 13 || k === 23) { if (e && e._act) { e._act(); ev.preventDefault(); } return; }
-    if (e && e.tagName === 'INPUT' && (k === 37 || k === 39)) {            // стрелки двигают курсор, а у края текста — уходят на соседние кнопки
+    if (e && e.tagName === 'INPUT' && !e.readOnly && (k === 37 || k === 39)) {            // стрелки двигают курсор, а у края текста — уходят на соседние кнопки
       var cp = e.selectionStart, atEnd = cp === e.value.length && e.selectionEnd === cp, atStart = cp === 0;
       if (!((k === 39 && atEnd) || (k === 37 && atStart))) return;
+    }
+    if (e && e.classList.contains('kb') && (k === 37 || k === 39)) {
+      var bk = e.getBoundingClientRect(), bstk = -1, bdk = 1e9;
+      for (var jk = 0; jk < it.length; jk++) {
+        if (jk === state.setupIdx || !it[jk].classList.contains('kb')) continue;
+        var rk = it[jk].getBoundingClientRect();
+        if (rk.width <= 0 || rk.height <= 0 || Math.abs(rk.top - bk.top) > 5) continue;
+        var dxk = rk.left - bk.left;
+        if ((k === 39 && dxk > 5) || (k === 37 && dxk < -5)) {
+          var dk = Math.abs(dxk);
+          if (dk < bdk) { bdk = dk; bstk = jk; }
+        }
+      }
+      if (bstk >= 0) { state.setupIdx = bstk; setupFocus(); }
+      ev.preventDefault(); return;
     }
     if (e && e.classList.contains('srow') && (k === 37 || k === 39)) { if (k === 37 && e._left) e._left(); if (k === 39 && e._right) e._right(); ev.preventDefault(); return; }
     if (e && e._left && k === 37) { e._left(); ev.preventDefault(); return; }
     if (e && e._right && k === 39) { e._right(); ev.preventDefault(); return; }
-    if ((k === 38 || k === 40) && e && !e.classList.contains('gc') && document.querySelector('#setup .sline')) {
+    if ((k === 38 || k === 40) && e && !e.classList.contains('gc') && document.querySelector('#setup .sline, #setup .skb:not(.hidden)')) {
       var b0 = e.getBoundingClientRect(), bst = -1, bdd = 1e9;
-      for (var j = 0; j < it.length; j++) { if (j === state.setupIdx) continue; var r0 = it[j].getBoundingClientRect(); var dy0 = r0.top - b0.top; if ((k === 40 && dy0 > 5) || (k === 38 && dy0 < -5)) { var d0 = Math.abs(dy0) * 3 + Math.abs(r0.left - b0.left); if (d0 < bdd) { bdd = d0; bst = j; } } }
+      for (var j = 0; j < it.length; j++) { if (j === state.setupIdx) continue; var r0 = it[j].getBoundingClientRect(); if (r0.width <= 0 || r0.height <= 0) continue; var dy0 = r0.top - b0.top; if ((k === 40 && dy0 > 5) || (k === 38 && dy0 < -5)) { var d0 = Math.abs(dy0) * 3 + Math.abs(r0.left - b0.left); if (d0 < bdd) { bdd = d0; bst = j; } } }
       if (bst >= 0) { state.setupIdx = bst; setupFocus(); }
       ev.preventDefault(); return;
     }
@@ -572,8 +667,12 @@
     if (grid && (k === 38 || k === 40) && e && e.classList.contains('gc')) {
       // сетка приложений: ближайшая плитка выше/ниже по горизонтали
       var b = e.getBoundingClientRect(), best = -1, bd = 1e9;
-      for (var i = 0; i < it.length; i++) { if (i === state.setupIdx || !it[i].classList.contains('gc')) continue; var r = it[i].getBoundingClientRect(); var dy = r.top - b.top; if ((k === 40 && dy > 5) || (k === 38 && dy < -5)) { var d = Math.abs(dy) * 3 + Math.abs(r.left - b.left); if (d < bd) { bd = d; best = i; } } }
-      if (best < 0 && k === 38) best = 0;                // выше первого ряда — к полю ввода
+      for (var i = 0; i < it.length; i++) { if (i === state.setupIdx || !it[i].classList.contains('gc')) continue; var r = it[i].getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) continue; var dy = r.top - b.top; if ((k === 40 && dy > 5) || (k === 38 && dy < -5)) { var d = Math.abs(dy) * 3 + Math.abs(r.left - b.left); if (d < bd) { bd = d; best = i; } } }
+      if (best < 0 && k === 38) {
+        var bdu = 1e9;
+        for (var u = 0; u < it.length; u++) { if (it[u].classList.contains('gc')) continue; var ru = it[u].getBoundingClientRect(); if (ru.width <= 0 || ru.height <= 0 || ru.top >= b.top - 5) continue; var du = Math.abs(b.top - ru.top) * 3 + Math.abs(ru.left - b.left); if (du < bdu) { bdu = du; best = u; } }
+        if (best < 0) best = 0;
+      }
       if (best < 0 && k === 40) { for (var q = 0; q < it.length; q++) if (!it[q].classList.contains('gc')) best = q; }   // ниже последней плитки — к кнопке «Готово»
       if (best >= 0) { state.setupIdx = best; setupFocus(); try { it[best].scrollIntoView({ block: 'nearest' }); } catch (e2) {} }
       ev.preventDefault(); return;
@@ -582,6 +681,158 @@
     else if (k === 39 || k === 40) { state.setupIdx = Math.min(it.length - 1, state.setupIdx + 1); setupFocus(); ev.preventDefault(); }
   }
   function tile(title, sub, act) { var t = el('div', 'tile', title); if (sub) t.appendChild(el('small', null, sub)); t._act = act; return t; }
+
+  var KB_LAYOUTS = {
+    ru: [
+      ['й', 'ц', 'у', 'к', 'е', 'н', 'г', 'ш', 'щ', 'з', 'х', 'ъ'],
+      ['ф', 'ы', 'в', 'а', 'п', 'р', 'о', 'л', 'д', 'ж', 'э'],
+      ['я', 'ч', 'с', 'м', 'и', 'т', 'ь', 'б', 'ю', 'ё']
+    ],
+    en: [
+      ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'],
+      ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'],
+      ['z', 'x', 'c', 'v', 'b', 'n', 'm']
+    ],
+    num: [
+      ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
+      ['@', '_', '.', '-', '/', ':', '!', '$', '*', '#'],
+      ['?', '=', '+', '&', '%', '(', ')', '~', ',', '\'']
+    ]
+  };
+  function createKeyboard(opts) {
+    opts = opts || {};
+    var target = opts.input || null;
+    var maxLen = opts.maxLength || 0;
+    var layout = opts.defaultLayout || 'en';
+    if (!KB_LAYOUTS[layout]) layout = 'en';
+    var lang = layout === 'num' ? (opts.fallbackLang || 'en') : layout;
+    var shift = false;
+    var kbOpen = opts.open !== false;
+    var kbBox = el('div', 'skb' + (kbOpen ? '' : ' hidden'));
+    var kbLetters = el('div'); kbBox.appendChild(kbLetters);
+    var kbActions = el('div', 'krow'); kbBox.appendChild(kbActions);
+    var kbButtons = [];
+    function configureInput(inp) {
+      if (!inp) return;
+      inp.readOnly = true;
+      inp.tabIndex = -1;
+      inp.setAttribute('inputmode', 'none');
+    }
+    configureInput(target);
+    function makeKbBtn(label, cls, act) {
+      var b = el('div', 'kb' + (cls ? ' ' + cls : ''), label);
+      b._act = act;
+      return b;
+    }
+    function notify() { if (opts.onChange) opts.onChange(target ? target.value : ''); }
+    function appendChar(ch) {
+      if (!target) return;
+      if (maxLen > 0 && target.value.length >= maxLen) return;
+      target.value += ch;
+      notify();
+    }
+    function visibleActions() {
+      return layout === 'num' ? [btnLang, btnNum, btnSpace, btnBksp, btnClr, btnGo] : actionBtns;
+    }
+    function syncFocusClamped(kbIdx, wasAction) {
+      if (opts.onSync) opts.onSync();
+      if (kbIdx >= 0 && kbButtons.length) {
+        var nextBtn = kbButtons[Math.min(kbIdx, kbButtons.length - 1)];
+        var ni = state.setupItems.indexOf(nextBtn);
+        if (ni >= 0) { state.setupIdx = ni; setupFocus(); }
+      } else if (wasAction) {
+        var fb = visibleActions()[0];
+        var fi = state.setupItems.indexOf(fb);
+        if (fi >= 0) { state.setupIdx = fi; setupFocus(); }
+      }
+    }
+    var btnShift = makeKbBtn('⇧', 'shift', function () {
+      shift = !shift;
+      btnShift.classList.toggle('on', shift);
+      paint(true);
+    });
+    var btnLang = makeKbBtn(lang === 'ru' ? 'EN' : 'RU', 'wide', function () {
+      lang = lang === 'ru' ? 'en' : 'ru';
+      layout = lang;
+      shift = false;
+      btnShift.classList.remove('on');
+      if (opts.persistLayout) save('mc_kbl', layout);
+      btnLang.textContent = lang === 'ru' ? 'EN' : 'RU';
+      btnNum.textContent = '123';
+      paint(true);
+    });
+    var btnNum = makeKbBtn(layout === 'num' ? (lang === 'ru' ? 'АБВ' : 'ABC') : '123', 'wide', function () {
+      var cur = state.setupItems[state.setupIdx];
+      var wasShift = cur === btnShift;
+      layout = layout === 'num' ? lang : 'num';
+      shift = false;
+      btnShift.classList.remove('on');
+      if (opts.persistLayout) save('mc_kbl', layout);
+      btnNum.textContent = layout === 'num' ? (lang === 'ru' ? 'АБВ' : 'ABC') : '123';
+      paint(true, wasShift);
+    });
+    var btnSpace = makeKbBtn('Пробел', 'wide', function () { appendChar(' '); });
+    var btnBksp = makeKbBtn('⌫', 'wide', function () {
+      if (!target || !target.value.length) return;
+      target.value = target.value.slice(0, -1);
+      notify();
+    });
+    var btnClr = makeKbBtn('Очистить', 'wide', function () {
+      if (!target) return;
+      target.value = '';
+      if (opts.onClear) opts.onClear();
+      else notify();
+    });
+    var btnGo = makeKbBtn(opts.submitLabel || 'Готово', 'wide act', function () {
+      if (opts.onSubmit) opts.onSubmit();
+    });
+    var actionBtns = [btnShift, btnLang, btnNum, btnSpace, btnBksp, btnClr, btnGo];
+    actionBtns.forEach(function (b) { kbActions.appendChild(b); });
+    function paint(keepFocus, forceActionFocus) {
+      var cur = state.setupItems[state.setupIdx];
+      var kbIdx = keepFocus ? kbButtons.indexOf(cur) : -1;
+      btnShift.style.display = layout === 'num' ? 'none' : '';
+      kbLetters.innerHTML = '';
+      kbButtons = [];
+      (KB_LAYOUTS[layout] || KB_LAYOUTS.en).forEach(function (row) {
+        var rEl = el('div', 'krow');
+        row.forEach(function (ch) {
+          var disp = (shift && layout !== 'num') ? ch.toUpperCase() : ch;
+          var b = makeKbBtn(disp, '', function () { appendChar(disp); });
+          kbButtons.push(b);
+          rEl.appendChild(b);
+        });
+        kbLetters.appendChild(rEl);
+      });
+      if (keepFocus) syncFocusClamped(kbIdx, forceActionFocus);
+    }
+    paint(false);
+    return {
+      el: kbBox,
+      isOpen: function () { return kbOpen; },
+      setOpen: function (open) {
+        kbOpen = !!open;
+        kbBox.classList.toggle('hidden', !kbOpen);
+        if (opts.onSync) opts.onSync();
+      },
+      attach: function (inp, fieldOpts) {
+        target = inp;
+        configureInput(inp);
+        maxLen = (fieldOpts && fieldOpts.maxLength) || 0;
+        shift = false;
+        btnShift.classList.remove('on');
+        if (fieldOpts && fieldOpts.layout && KB_LAYOUTS[fieldOpts.layout]) {
+          layout = fieldOpts.layout;
+          if (layout !== 'num') lang = layout;
+          btnLang.textContent = lang === 'ru' ? 'EN' : 'RU';
+          btnNum.textContent = layout === 'num' ? (lang === 'ru' ? 'АБВ' : 'ABC') : '123';
+        }
+        paint(false);
+      },
+      buttons: function () { return kbOpen ? kbButtons.concat(visibleActions()) : []; },
+      firstButton: function () { return kbButtons[0] || visibleActions()[0] || null; }
+    };
+  }
 
   function adoptServer(url) {
     getJson(url + '/home/whoami', function (w) {
@@ -638,9 +889,39 @@
     var inp = document.createElement('input'); inp.type = 'text'; inp.value = MC.server() || 'http://192.168.1.80:9118'; box.appendChild(inp);
     var go = tile('Подключиться', null, function () { var u = inp.value.trim(); if (!/^https?:\/\//.test(u)) u = 'http://' + u; if (!/:\d+$/.test(u.replace(/^https?:\/\//, ''))) u += ':9118'; setupProfile(u.replace(/\/$/, '')); });
     var back = tile('Назад к поиску', null, setupFind);
-    inp._act = function () { go._act(); };
+    var kb = createKeyboard({
+      input: inp, defaultLayout: 'en', open: true, submitLabel: 'Готово',
+      onSubmit: function () { go._act(); },
+      onSync: function () {
+        var cur = state.setupItems[state.setupIdx];
+        var items = [inp].concat(kb.buttons(), [go, back]);
+        state.setupItems = items;
+        var idx = cur ? items.indexOf(cur) : -1;
+        state.setupIdx = idx >= 0 ? idx : 0;
+        setupFocus();
+      }
+    });
+    inp._act = function () {
+      kb.setOpen(true);
+      var fb = kb.firstButton();
+      var fi = fb ? state.setupItems.indexOf(fb) : -1;
+      if (fi >= 0) { state.setupIdx = fi; setupFocus(); }
+    };
+    state._kbBack = function () {
+      if (kb.isOpen()) {
+        kb.setOpen(false);
+        state.setupIdx = 0; setupFocus();
+        return true;
+      }
+      return false;
+    };
+    box.appendChild(kb.el);
     box.appendChild(go); box.appendChild(back);
-    setupItems([inp, go, back]);
+    var initItems = [inp].concat(kb.buttons(), [go, back]);
+    state.setupItems = initItems;
+    var firstIdx = kb.firstButton() ? initItems.indexOf(kb.firstButton()) : 0;
+    state.setupIdx = firstIdx >= 0 ? firstIdx : 0;
+    setupFocus();
   }
 
   function setupProfile(url) {
@@ -745,12 +1026,14 @@
     var src = '';
     if (yt) src = item.thumb ? state.server + '/yt/p?u=' + b64url(item.thumb) : '';
     else if (vk) src = item.thumb ? state.server + '/vk/p?u=' + b64url(item.thumb) : '';
-    else if (item.wrestling || item.kp_legacy) src = item.img || '';
+    else if (item.wrestling || item.kp_legacy || item.lift_only) src = item.img || '';
     else if (row.style === 'wide') { var bp = item.backdrop_path || item.poster_path; src = bp ? state.server + '/tmdb/img/t/p/w500' + bp : ''; }
     else src = item.poster_path ? state.server + '/tmdb/img/t/p/w342' + item.poster_path : '';
     deferPoster(img, src);
-    var pic = el('div', 'pic'); pic.appendChild(img); c.appendChild(pic);
+    var pic = el('div', 'pic'); pic.appendChild(img);
     var title = item.title || item.name || '';
+    if (item.lift_only && !src) pic.appendChild(el('div', 'noposter', title));
+    c.appendChild(pic);
     c.appendChild(el('div', 'ttl', title));
     if(item.history_episode)pic.appendChild(el('div','hist',item.history_episode));
     if (yt || vk) {
@@ -760,14 +1043,16 @@
     } else {
       var isTv = item.wrestling || item.media_type === 'tv' || !!item.name || !!item.first_air_date;
       if (isTv) pic.appendChild(el('div', 'tvl', 'TV'));
-      if (item.wrestling) { if (item.wr_new) pic.appendChild(el('div', 'kpb', String(item.wr_new))); }
-      else if (item.kp_id) pic.appendChild(el('div', 'kpb', item.kp_new > 0 ? 'KP +' + item.kp_new : 'KP'));
+      if (item.wrestling) { if (item.wr_new) { var st0 = el('div', 'kstack'); st0.appendChild(el('div', 'kpb', String(item.wr_new))); pic.appendChild(st0); } }
+      else updateBadges(c, item);
       var q = item.release_quality || item.cp_quality || qcache(item);
       if (q) pic.appendChild(el('div', 'bdg', q));
       if (item.vote_average > 0) pic.appendChild(el('div', 'rt', (item.vote_average).toFixed(1)));
       c._tv = isTv;
-      if (!item.kp_id && !item.wrestling) needKp(item, c);
-      if (!q && !item.wrestling && !item.kp_legacy) needQuality(item, c, isTv);
+      if (!item.kp_id && !item.wrestling && !item.lift_only) needKp(item, c);
+      if (item.an_has === undefined && !item.wrestling && !item.lift_only && isAnimeLike(item)) needAl(item, c);
+      if (item.lf_has === undefined && !item.wrestling && !item.lift_only) needLf(item, c);
+      if (!q && !item.wrestling && !item.kp_legacy && !item.lift_only) needQuality(item, c, isTv);
     }
     c._act = function () {
       if (vk && item.vk_album) {
@@ -781,6 +1066,9 @@
         var fn = '(function(a,b){var n=0;var generation=window.__mc_nav_id;var t=null;function run(){if(generation!==window.__mc_nav_id)return;if(window.__yt){clearInterval(t);window.__yt.play(a,b)}else if(++n<=80)t=setTimeout(run,100)}run()})';
         toast('Запускаю ролик…');
         lampaGo(JSON.stringify({ js: fn, arg: JSON.stringify(item.id) + ',' + JSON.stringify(title), keep: true }));
+      } else if (item.lift_only) {
+        var lfOpen = '(function(c,m){window.__mc_ret=1;var n=0;var generation=window.__mc_nav_id;var t=null;function run(){if(generation!==window.__mc_nav_id)return;if(window.__lift_open){clearInterval(t);window.__lift_open(c,m,null)}else if(++n<=80)t=setTimeout(run,100)}run()})';
+        lampaGo(JSON.stringify({ js: lfOpen, arg: JSON.stringify(item) + ',' + JSON.stringify(isTv ? 'tv' : 'movie') }));
       } else if (item.kp_legacy) {
         // тайтл без карточки TMDB: открывается страницей самого Кинопаба
         lampaGo(JSON.stringify({ js: '(function(a){window.__mc_ret=1;var n=0;var generation=window.__mc_nav_id;var t=null;function run(){if(generation!==window.__mc_nav_id)return;if(window.__kp_open){clearInterval(t);window.__kp_open(a)}else if(++n<=80)t=setTimeout(run,100)}run()})', arg: String(item.kp_id) }));
@@ -794,7 +1082,7 @@
   }
 
   // ---------- «KP» и качество для карточек, у которых сервер их не передал (пачками, с кэшем) ----------
-  var kpQ = {}, kpT = null, qQ = {}, qT = null;
+  var kpQ = {}, kpT = null, alQ = {}, alT = null, alRetries = {}, lfQ = {}, lfT = null, lfRetries = {}, qQ = {}, qT = null;
   // кэши значков и качества привязаны к серверу и профилю: чужой сервер/профиль не показывает чужие значки
   function scopedKey(base) { var n = String(state.server || '') + '|' + String(state.profile || ''), h = 0; for (var i = 0; i < n.length; i++) h = (h * 31 + n.charCodeAt(i)) | 0; return base + '_' + (h >>> 0).toString(36); }
   function keyOf(item, tv) { return (tv ? 'tv:' : 'movie:') + item.id; }
@@ -819,10 +1107,61 @@
   function qualityKey(item) { return (item.media_type === 'tv' || item.name || item.first_air_date ? 't' : 'm') + item.id; }
   function qcache(item) { var m = load(scopedKey('mc_q_v2'), {}); return cget(m, qualityKey(item)) || ''; }
   function refreshInfoQuality(keys) { if (infoItem && keys.indexOf(qualityKey(infoItem)) >= 0) showInfo(infoItem); }
+  function isAnimeLike(d) {
+    if (!d) return false;
+    if (d.home_kind && String(d.home_kind).indexOf('anime_') === 0) return true;
+    var g = d.genre_ids || [];
+    if (!g.length && Array.isArray(d.genres)) g = d.genres.map(function (x) { return x && x.id; });
+    if (!g || g.indexOf(16) < 0) return false;
+    var lang = d.original_language, oc = d.origin_country || [];
+    return lang === 'ja' || oc.indexOf('JP') >= 0 || (!lang && !oc.length);
+  }
+  function formatSourceBadge(d, kpId) {
+    d = d || {};
+    var parts = [];
+    if (d.kp_new_kp > 0) parts.push('KP+' + d.kp_new_kp);
+    if (d.kp_new_tor > 0) parts.push('TOR+' + d.kp_new_tor);
+    if (d.kp_new_an > 0) parts.push('AN+' + d.kp_new_an);
+    if (d.kp_new_lf > 0) parts.push('LF+' + d.kp_new_lf);
+    if (parts.length) return parts.join(' ');
+    var hasSplit = d.kp_new_kp !== undefined || d.kp_new_tor !== undefined || d.kp_new_an !== undefined || d.kp_new_lf !== undefined;
+    var id = kpId !== undefined ? kpId : (d.kp_id || 0);
+    if (!hasSplit && id && d.kp_new > 0) return 'KP +' + d.kp_new;
+    return id ? 'KP' : '';
+  }
+  function updateBadges(card, item, kpOverride, alOverride, lfOverride) {
+    if (!card || !item) return;
+    if (kpOverride !== undefined) card._kp = kpOverride;
+    if (alOverride !== undefined) card._al = !!alOverride;
+    if (lfOverride !== undefined) card._lf = !!lfOverride;
+    var kpId = card._kp !== undefined ? card._kp : (item.kp_id || 0);
+    var hasAl = card._al !== undefined ? card._al : (item.an_has === true);
+    var hasLf = card._lf !== undefined ? card._lf : (item.lf_has === true);
+    var kpText = formatSourceBadge(item, kpId);
+    var pic = picOf(card);
+    if (!pic) return;
+    var st = pic.querySelector('.kstack');
+    if (!kpText && !hasAl && !hasLf) { if (st) st.remove(); return; }
+    if (!st) { st = el('div', 'kstack'); pic.appendChild(st); }
+    var kpb = st.querySelector('.kpb');
+    if (kpText) {
+      if (!kpb) { kpb = el('div', 'kpb', kpText); st.insertBefore(kpb, st.firstChild); }
+      else kpb.textContent = kpText;
+    } else if (kpb) kpb.remove();
+    var hasSeriesCounter = !!(kpText && kpText.indexOf('+') >= 0);
+    var alb = st.querySelector('.alb');
+    if (hasAl && !hasSeriesCounter) {
+      if (!alb) st.appendChild(el('div', 'alb', 'AL'));
+    } else if (alb) alb.remove();
+    var lfb = st.querySelector('.lfb');
+    if (hasLf && !hasSeriesCounter) {
+      if (!lfb) st.appendChild(el('div', 'lfb', 'LF'));
+    } else if (lfb) lfb.remove();
+  }
   function needKp(item, card) {
     var tv = item.media_type === 'tv' || !!item.name, k = keyOf(item, tv);
-    var m = load(scopedKey('mc_kp'), {}), v = cget(m, k); if (v !== undefined) { if (v) picOf(card).appendChild(el('div', 'kpb', 'KP')); return; }
-    (kpQ[k] = kpQ[k] || []).push(card);
+    var m = load(scopedKey('mc_kp'), {}), v = cget(m, k); if (v !== undefined) { if (v) updateBadges(card, item, v, undefined); return; }
+    (kpQ[k] = kpQ[k] || []).push({ c: card, i: item });
     if (!kpT) kpT = setTimeout(flushKp, 500);
   }
   function flushKp() {
@@ -831,9 +1170,74 @@
     var cx = ctxOf(), ck = scopedFor('mc_kp', cx);
     api('/kp/has?keys=' + encodeURIComponent(keys.join(',')) + '&profile=' + encodeURIComponent(cx.profile), function (d) {
       var m = load(ck, {}), here = sameCtx(cx);
-      keys.forEach(function (k) { cput(m, k, d[k] || 0); if (here && d[k]) (batch[k] || []).forEach(function (c) { if (!c.querySelector('.kpb')) picOf(c).appendChild(el('div', 'kpb', 'KP')); }); });
+      keys.forEach(function (k) { cput(m, k, d[k] || 0); if (here && d[k]) (batch[k] || []).forEach(function (x) { updateBadges(x.c, x.i, d[k], undefined); }); });
       save(ck, ctrim(m)); if (Object.keys(kpQ).length) kpT = setTimeout(flushKp, 300);
     }, function () { if (Object.keys(kpQ).length) kpT = setTimeout(flushKp, 5000); });
+  }
+  function needAl(item, card) {
+    var tv = item.media_type === 'tv' || !!item.name, k = keyOf(item, tv);
+    var m = load(scopedKey('an_has_v1'), {}), e = m[k];
+    var ts = e ? (e.at || e.t || 0) : 0;
+    if (e && Date.now() - ts < (e.v ? 6 * 3600 * 1000 : 3600 * 1000)) { if (e.v) updateBadges(card, item, undefined, true); return; }
+    (alQ[k] = alQ[k] || []).push({ c: card, i: item });
+    if (!alT) alT = setTimeout(flushAl, 500);
+  }
+  function flushAl() {
+    alT = null; var keys = Object.keys(alQ).slice(0, 40); if (!keys.length) return;
+    var batch = {}; keys.forEach(function (k) { batch[k] = alQ[k]; delete alQ[k]; });
+    var cx = ctxOf(), ck = scopedFor('an_has_v1', cx);
+    api('/anime/has?keys=' + encodeURIComponent(keys.join(',')), function (d) {
+      var m = load(ck, {}), here = sameCtx(cx);
+      keys.forEach(function (k) {
+        var v = d[k];
+        if (v === null || v === undefined) {
+          alRetries[k] = (alRetries[k] || 0) + 1;
+          if (here && alRetries[k] <= 3) setTimeout(function () { if (!sameCtx(cx)) return; (alQ[k] = alQ[k] || []).push.apply(alQ[k], batch[k] || []); if (!alT) alT = setTimeout(flushAl, 300); }, 6000);
+          return;
+        }
+        m[k] = { v: v ? 1 : 0, at: Date.now() };
+        if (here && v) (batch[k] || []).forEach(function (x) { updateBadges(x.c, x.i, undefined, true); });
+      });
+      save(ck, ctrim(m)); if (Object.keys(alQ).length) alT = setTimeout(flushAl, 300);
+    }, function () { if (Object.keys(alQ).length) alT = setTimeout(flushAl, 5000); });
+  }
+  function needLf(item, card) {
+    var tv = item.media_type === 'tv' || !!item.name, k = keyOf(item, tv);
+    var m = load(scopedKey('lf_has_v1'), {}), e = m[k];
+    var ts = e ? (e.at || e.t || 0) : 0;
+    if (e && Date.now() - ts < (e.v ? 6 * 3600 * 1000 : 30 * 60 * 1000)) {
+      if (e.v) {
+        if (e.n > 0) item.kp_new_lf = e.n;
+        updateBadges(card, item, undefined, undefined, true);
+      }
+      return;
+    }
+    (lfQ[k] = lfQ[k] || []).push({ c: card, i: item });
+    if (!lfT) lfT = setTimeout(flushLf, 600);
+  }
+  function flushLf() {
+    lfT = null; var keys = Object.keys(lfQ).slice(0, 40); if (!keys.length) return;
+    var batch = {}; keys.forEach(function (k) { batch[k] = lfQ[k]; delete lfQ[k]; });
+    var cx = ctxOf(), ck = scopedFor('lf_has_v1', cx);
+    api('/home/lift/has?keys=' + encodeURIComponent(keys.join(',')), function (d) {
+      var m = load(ck, {}), here = sameCtx(cx);
+      keys.forEach(function (k) {
+        var v = d && d[k];
+        if (v === null || v === undefined) {
+          lfRetries[k] = (lfRetries[k] || 0) + 1;
+          if (here && lfRetries[k] <= 2) setTimeout(function () { if (!sameCtx(cx)) return; (lfQ[k] = lfQ[k] || []).push.apply(lfQ[k], batch[k] || []); if (!lfT) lfT = setTimeout(flushLf, 300); }, 7000);
+          return;
+        }
+        var has = !!(v && v.has), nw = (v && v.new) || 0;
+        m[k] = { v: has ? 1 : 0, n: nw, at: Date.now() };
+        if (here && has) (batch[k] || []).forEach(function (x) {
+          x.i.lf_has = true;
+          if (nw > 0) x.i.kp_new_lf = nw;
+          updateBadges(x.c, x.i, undefined, undefined, true);
+        });
+      });
+      save(ck, ctrim(m)); if (Object.keys(lfQ).length) lfT = setTimeout(flushLf, 300);
+    }, function () { if (Object.keys(lfQ).length) lfT = setTimeout(flushLf, 5000); });
   }
   function needQuality(item, card, tv) {
     var yr = String(item.release_date || item.first_air_date || '').slice(0, 4), title = item.title || item.name;
@@ -871,7 +1275,7 @@
   function cardKey(x) { return (x.media_type || (x.name || x.first_air_date ? 'tv' : 'movie')) + ':' + x.id; }
   function sig(list) {
     return (list || []).map(function (x) {
-      return [cardKey(x), x.kp_new, x.release_quality || x.cp_quality || '', x.vote_average || '', x.poster_path || x.img || x.thumb || '', x.title || x.name || '', x.wr_new || '', x.watch_pct || '', x.kp_id || '', x.backdrop_path || '', strHash(x.overview || ''), x.history_episode || '', x.published || '', x.ago || '', x.duration || '', x.channel || '', x.release_date || x.first_air_date || ''].join('~');
+      return [cardKey(x), x.kp_new, x.kp_new_kp, x.kp_new_tor, x.kp_new_an, x.kp_new_lf, x.an_has === undefined ? '' : (x.an_has ? 1 : 0), x.lf_has === undefined ? '' : (x.lf_has ? 1 : 0), x.release_quality || x.cp_quality || '', x.vote_average || '', x.poster_path || x.img || x.thumb || '', x.title || x.name || '', x.wr_new || '', x.watch_pct || '', x.kp_id || '', x.backdrop_path || '', strHash(x.overview || ''), x.history_episode || '', x.published || '', x.ago || '', x.duration || '', x.channel || '', x.release_date || x.first_air_date || ''].join('~');
     }).join('|');
   }
 
@@ -1245,8 +1649,10 @@
 
   function startHome(fresh) {
     state.server = MC.server(); state.profile = load('mc_profile', 'main');
+    paintSub(null);
     if (!state.server) { setupFind(); return; }
     if (!ensureUser()) return;
+    loadSub();
     seedLampa();
     state.dev = load('mc_dev', {}); syncAfr(); applyWall();
     buildBar(); buildApps(); loadWeather();
@@ -1271,6 +1677,7 @@
         buildRows(rows);
         rows.forEach(function (r) { var cc = load(rowKey(r.id), null); if (cc) fillRow(r, cc, true); else r._box.classList.add('hidden'); });
       } else { state.cfg.forEach(function (r, i) { r.url = rows[i].url; }); }
+      state.lists = (c.server && c.server.lists) || 0;
       rebuildNav(); state.lastLoad = Date.now(); loadRows();
       setTimeout(function () { try { MC.warm(); } catch (e) {} }, 2500);
       if (!autoDone) { autoDone = true; setTimeout(function () { maybeAutoTv(0); }, 3500); }   // Lampa прогревается в фоне, пока вы смотрите главную
@@ -1278,7 +1685,16 @@
   }
 
   // обновления: периодически и при возвращении на экран; ленты меняются по месту
-  setInterval(function () { if(!state.setupOpen&&refreshUserPolicy())return; if(!state.setupOpen&&state.server){refreshMyChannels();refreshMyVk();} if (!state.setupOpen && state.server && Date.now() - state.lastLoad > 5 * 60000) { state.lastLoad = Date.now(); loadRows(); } }, 60000);
+  setInterval(function () {
+    if(!state.setupOpen&&refreshUserPolicy())return;
+    if(!state.setupOpen&&state.server){refreshMyChannels();refreshMyVk();}
+    if (!state.setupOpen && state.server) api('/home/kp/lists', function (d) {
+      var at = d && d.at || 0;
+      if (typeof state.lists === 'number' && at !== state.lists) { state.lists = at; state.lastLoad = Date.now(); loadRows(true); return; }
+      state.lists = at;
+    });
+    if (!state.setupOpen && state.server && Date.now() - state.lastLoad > 5 * 60000) { state.lastLoad = Date.now(); loadRows(); }
+  }, 60000);
 
   // ---------- настройки устройства (хранятся на сервере в записи устройства) ----------
   function applyWall() {
@@ -1430,13 +1846,250 @@
     opt('mc_auto'); opt('engine'); opt('buf'); opt('font'); opt('alpha');
     group('Кино и сериалы');
     opt('maxh'); opt('vodbuf');
-    var kpRow = row('Профиль Кинопаба', 'аккаунт и качество воспроизведения', function () { return (state.dev || {}).kpprof || state.profile || 'main'; }, null, function (paint) {
+    function shellFacts() { try { return JSON.parse(MC.deviceFacts()); } catch (e) { return {}; } }
+    function bindKino(prof) {
+      var facts = shellFacts();
+      if (!facts.model || !facts.android_id) { toast('Приставка не сообщила свои данные'); return; }
+      var q = 'profile=' + encodeURIComponent(prof) + '&dev=' + encodeURIComponent(MC.deviceId())
+        + '&model=' + encodeURIComponent(facts.model) + '&release=' + encodeURIComponent(facts.release || '')
+        + '&android_id=' + encodeURIComponent(facts.android_id) + '&build=' + encodeURIComponent(facts.build || '');
+      api('/kp/device/adopt?' + q, function () {
+        api('/kp/auth/start?profile=' + encodeURIComponent(prof), function (d) {
+          if (!d || !d.user_code) { toast('Не удалось начать привязку'); return; }
+          var box = $('setup'); box.innerHTML = '';
+          box.appendChild(el('h1', null, 'Кинопаб'));
+          box.appendChild(el('p', null, 'Откройте ' + (d.verification_uri || 'kino.pub/device') + ' и введите код'));
+          var code = el('h1', null, d.user_code); box.appendChild(code);
+          var status = el('p', null, 'Жду подтверждения…'); box.appendChild(status);
+          var stopped = false;
+          var timer = setInterval(function () {
+            if (stopped) return;
+            api('/kp/auth/poll?profile=' + encodeURIComponent(prof), function (r) {
+              if (stopped) return;
+              if (r.status === 'ok') { stopped = true; clearInterval(timer); toast('Кинопаб привязан'); openSettings(); }
+              else if (r.status && r.status !== 'pending') { stopped = true; clearInterval(timer); status.textContent = 'Не получилось, начните заново'; }
+            });
+          }, Math.max(3, d.interval || 5) * 1000);
+          var back = tile('Назад', null, function () { stopped = true; clearInterval(timer); openSettings(); });
+          box.appendChild(back); setupItems([back]);
+        }, function () { toast('Не удалось начать привязку'); });
+      }, function () { toast('Профиль уже закреплён за другой приставкой'); });
+    }
+    function kinoProfile() { return (state.dev || {}).kpprof || state.profile || 'main'; }
+    function chooseLegacyKinoProfile(paint) {
       api('/kp/profiles', function (d) {
-        var ps = d.profiles || [], cur = (state.dev || {}).kpprof || 'main', i = 0; ps.forEach(function (p, n) { if (p.id === cur) i = n; });
+        var mine = MC.deviceId();
+        var ps = (d.profiles || []).filter(function (p) { return !p.bound || p.bound === mine; });
+        if (!ps.length) { toast('Нет свободного профиля'); return; }
+        var cur = (state.dev || {}).kpprof || 'main', i = 0; ps.forEach(function (p, n) { if (p.id === cur) i = n; });
         var nx = ps[(i + 1) % ps.length]; if (!nx) return;
         devSet('kpprof', nx.id, function () { state.profile = nx.id; save('mc_profile', nx.id); paint(); toast('Профиль: ' + (nx.label || nx.id)); state.lastLoad = 0; });
       });
-    });
+    }
+    function bindLegacyKinoProfile() {
+      var prof = kinoProfile();
+      api('/kp/profiles', function (d) {
+        var p = null; (d.profiles || []).forEach(function (x) { if (x.id === prof) p = x; });
+        if (p && p.authorized && p.bound === MC.deviceId()) { toast('Уже привязан: ' + (p.model || prof)); return; }
+        if (p && p.bound && p.bound !== MC.deviceId()) { toast('Профиль закреплён за другой приставкой'); return; }
+        bindKino(prof);
+      }, function () { toast('Нет связи с сервером'); });
+    }
+    function signInChrome(revision, height, recover) {
+      var challenge = '', busy = false, remember = false;
+      var view = el('div', 'slist');
+      var status = el('p');
+      var labels = { chrome_busy: 'Завершите просмотр на этой приставке', login_limit: 'Повторите через минуту',
+        code_rejected: 'Кинопаб не принял код', login_rejected: 'Проверьте логин и пароль',
+        challenge_expired: 'Код истёк. Войдите заново', binding_conflict: 'Привязка изменилась. Откройте настройки заново',
+        credentials_required: 'Введите логин и пароль', recovery_not_needed: 'Откройте настройки заново' };
+      box.innerHTML = ''; box.appendChild(view);
+      function current() { return state.setupOpen && box.contains(view); }
+      function cancel(ticket) {
+        if (ticket) writeApi('/kp/chrome/session', {action:'cancel', revision:revision, challenge:ticket}, function () {}, function () {});
+      }
+      state.kinoSignInCancel = function () { cancel(challenge); };
+      function field(type, label) {
+        var input = el('input'); input.type = type; input.placeholder = label;
+        input.setAttribute('aria-label', label); input.autocomplete = 'off';
+        view.appendChild(input); return input;
+      }
+      function request(body) {
+        if (busy) return;
+        body.revision = revision;
+        busy = true; status.textContent = 'Ожидаем ответ Кинопаба…';
+        writeApi('/kp/chrome/session', body, function (answer) {
+          busy = false;
+          if (!current()) { if (answer.state === 'code_required') cancel(answer.challenge); return; }
+          if (answer.state === 'active') {
+            state.kinoSignInCancel = null; loadSub(); toast('Кинопаб подключён'); chooseKinoQuality(revision, height, openSettings, true); return;
+          }
+          if (answer.state === 'code_required') { challenge = answer.challenge; status.textContent = ''; paint(); return; }
+          status.textContent = labels[answer.error] || 'Кинопаб недоступен';
+          if (challenge && !answer.can_retry && answer.error !== 'chrome_busy') { challenge = ''; paint(); }
+        }, function () { busy = false; if (current()) status.textContent = 'Нет связи с сервером'; });
+      }
+      function paint() {
+        view.innerHTML = '';
+        view.appendChild(el('h1', null, challenge ? 'Код подтверждения Кинопаб' : 'Вход в Кинопаб'));
+        var first = field('text', challenge ? 'Шестизначный код' : 'Логин');
+        var password = challenge ? null : field('password', 'Пароль');
+        if (challenge) { first.inputMode = 'none'; first.maxLength = 6; }
+        var togglePwd = password ? tile('Показать пароль', null, function () {
+          password.type = password.type === 'password' ? 'text' : 'password';
+          togglePwd.textContent = password.type === 'password' ? 'Показать пароль' : 'Скрыть пароль';
+        }) : null;
+        if (togglePwd) view.appendChild(togglePwd);
+        view.appendChild(status);
+        var activeField = first;
+        function submit() {
+          if (busy) return;
+          var body = challenge ? {action:'code', challenge:challenge, code:first.value.trim()}
+            : {action:'start', login:first.value.trim(), password:password.value, remember:remember};
+          if (challenge ? !/^\d{6}$/.test(body.code) : !body.login || !body.password) {
+            status.textContent = challenge ? 'Введите шесть цифр' : 'Введите логин и пароль'; return;
+          }
+          if (password) { password.value = ''; password.type = 'password'; }
+          request(body);
+        }
+        var save = password ? tile(remember ? 'Запомнить пароль · да' : 'Запомнить пароль · нет', null, function () {
+          remember = !remember; save.textContent = remember ? 'Запомнить пароль · да' : 'Запомнить пароль · нет';
+        }) : null;
+        var go = tile(challenge ? 'Подтвердить' : 'Войти', null, submit);
+        var back = tile('Отмена', null, function () {
+          if (password) password.type = 'password';
+          state._kbBack = null;
+          setupShow(false); openSettings();
+        });
+        var kb = createKeyboard({
+          input: first,
+          defaultLayout: challenge ? 'num' : 'en',
+          open: true,
+          maxLength: challenge ? 6 : 0,
+          submitLabel: challenge ? 'Подтвердить' : 'Войти',
+          onSubmit: submit,
+          onSync: syncSignItems
+        });
+        function syncSignItems() {
+          var cur = state.setupItems[state.setupIdx];
+          var items = password
+            ? [first, password, togglePwd].concat(kb.buttons(), [save, go, back])
+            : [first].concat(kb.buttons(), [go, back]);
+          state.setupItems = items;
+          var idx = cur ? items.indexOf(cur) : -1;
+          state.setupIdx = idx >= 0 ? idx : 0;
+          setupFocus();
+        }
+        function bindFieldFocus(inp, layout, maxL) {
+          inp._onFocus = function () {
+            if (activeField !== inp) {
+              activeField = inp;
+              kb.attach(inp, { layout: layout, maxLength: maxL });
+              syncSignItems();
+            }
+          };
+          inp._act = function () {
+            activeField = inp;
+            kb.attach(inp, { layout: layout, maxLength: maxL });
+            kb.setOpen(true);
+            var fb = kb.firstButton();
+            var fi = fb ? state.setupItems.indexOf(fb) : -1;
+            if (fi >= 0) { state.setupIdx = fi; setupFocus(); }
+          };
+        }
+        bindFieldFocus(first, challenge ? 'num' : 'en', challenge ? 6 : 0);
+        if (password) bindFieldFocus(password, 'en', 0);
+        state._kbBack = function () {
+          if (kb.isOpen()) {
+            kb.setOpen(false);
+            var ai = state.setupItems.indexOf(activeField);
+            state.setupIdx = ai >= 0 ? ai : 0;
+            setupFocus();
+            return true;
+          }
+          return false;
+        };
+        state.kinoSignInCancel = function () { if (password) password.type = 'password'; cancel(challenge); };
+        view.appendChild(kb.el);
+        if (save) view.appendChild(save);
+        view.appendChild(go); view.appendChild(back);
+        var initItems = password
+          ? [first, password, togglePwd].concat(kb.buttons(), [save, go, back])
+          : [first].concat(kb.buttons(), [go, back]);
+        state.setupItems = initItems;
+        var fi = kb.firstButton() ? initItems.indexOf(kb.firstButton()) : 0;
+        state.setupIdx = fi >= 0 ? fi : 0;
+        setupFocus();
+      }
+      setupShow(true); paint();
+      writeApi('/kp/chrome/session', {action:'pending', revision:revision}, function (answer) {
+        if (!current() || busy) return;
+        if (answer.state === 'code_required') {
+          challenge = answer.challenge; status.textContent = ''; paint();
+        } else if (recover && answer.state === 'no_challenge') request({action:'recover'});
+      }, function () {});
+    }
+    if (!userContext || !userContext.profile || !userContext.profile.is_child) {
+      var kinoMode = '', kinoStatus = '', kinoSession = null;
+      var kpRow = row('Кинопаб', '', function () { return kinoMode === 'legacy' ? kinoProfile() : kinoStatus; }, null, function (paint) {
+        if (kinoMode === 'legacy') {
+          menuShow('Кинопаб', [
+            ['Выбрать профиль', kinoProfile(), function () { menuClose(); chooseLegacyKinoProfile(paint); }],
+            ['Привязать профиль', null, function () { menuClose(); bindLegacyKinoProfile(); }]
+          ]);
+          return;
+        }
+        if (kinoSession && kinoSession.assigned) {
+          var revision = kinoSession.revision;
+          var height = kinoSession.max_height || 0;
+          var actions = [['Качество', kinoQualityLabel(height), function () { chooseKinoQuality(revision, height, openSettings); }]];
+          if (kinoSession.sign_in && kinoSession.state === 'login_required')
+            actions.unshift(['Привязать Кинопаб', null, function () { signInChrome(revision, height, kinoSession.can_recover); }]);
+          if (kinoSession.can_recover) actions.push(['Удалить сохранённый пароль', null, function () {
+            menuShow('Удалить сохранённый пароль Кинопаба?', [
+              ['Удалить', null, function () {
+                writeApi('/kp/chrome/session', {action:'forget_credentials', revision:revision}, function (answer) {
+                  toast(answer.can_recover === false ? 'Пароль удалён' : 'Не удалось удалить пароль'); openSettings();
+                }, function () { toast('Нет связи с сервером'); openSettings(); });
+              }], ['Отмена', null, openSettings]
+            ]);
+          }]);
+          if (kinoSession.sign_in) actions.push(['Сбросить сессию', null, function () {
+            menuShow('Сбросить сессию Кинопаба?', [
+              ['Сбросить', null, function () {
+                menuClose();
+                writeApi('/kp/chrome/session', {action:'reset', revision:revision}, function (answer) {
+                  loadSub();
+                  toast(answer.state === 'login_required' ? 'Сессия сброшена' : 'Не удалось сбросить сессию');
+                  openSettings();
+                }, function () { toast('Нет связи с сервером'); openSettings(); });
+              }],
+              ['Отмена', null, openSettings]
+            ]);
+          }]);
+          actions.push(['Назад', null, openSettings]);
+          menuShow('Кинопаб', actions); return;
+        }
+        loadKinoState();
+      });
+      function loadKinoState() {
+        if (kinoMode === 'loading') return;
+        kinoMode = 'loading'; kinoSession = null; kinoStatus = 'Проверяем состояние'; kpRow._repaint();
+        api('/kp/chrome/session', function (data) {
+          kinoMode = 'chrome'; kinoSession = data;
+          var labels = { active: 'Сессия подтверждена', login_required: 'Кинопаб не активирован',
+            unassigned: 'Chrome не назначен', unavailable: 'Кинопаб недоступен', unknown: 'Сессия требует подтверждения' };
+          kinoStatus = labels[data && data.state] || labels.unavailable;
+          if (data && data.sign_in && data.state === 'login_required') kinoStatus += ' · Привязать Кинопаб';
+          else if (data && data.assigned) kinoStatus += ' · ' + kinoQualityLabel(data.max_height);
+          kpRow._repaint();
+        }, function (status) {
+          kinoMode = status === 404 ? 'legacy' : 'error';
+          kinoStatus = 'Кинопаб недоступен'; kpRow._repaint();
+        }, 5000);
+      }
+      loadKinoState();
+    }
     group('Главный экран');
     opt('mc_clock', applyClock);
     opt('mc_info', function () { showInfo(null); });
@@ -1609,10 +2262,32 @@
     box.className = 'searchbox hidden';
     box.appendChild(el('h1', null, 'Поиск'));
     var line = el('div', 'sline'); box.appendChild(line);
-    var inp = document.createElement('input'); inp.type = 'search'; inp.setAttribute('enterkeyhint', 'search'); inp.placeholder = 'Что искать?'; inp.value = q0 || lastQuery || '';
+    var inp = document.createElement('input'); inp.type = 'text'; inp.readOnly = true; inp.setAttribute('inputmode', 'none'); inp.tabIndex = -1; inp.placeholder = 'Нажмите ОК для клавиатуры…'; inp.value = q0 || lastQuery || '';
+    var searchBtn = tile('Поиск', null, function () { submitSearch(); });
     var mic = tile('🎤 Голос', null, function () { try { MC.voice(); } catch (e) {} });
     var back = tile('Закрыть', null, closeSearch);
-    line.appendChild(inp); line.appendChild(mic); line.appendChild(back);
+    line.appendChild(inp); line.appendChild(searchBtn); line.appendChild(mic); line.appendChild(back);
+
+    var kb = createKeyboard({
+      input: inp,
+      defaultLayout: load('mc_kbl', 'ru'),
+      fallbackLang: 'ru',
+      persistLayout: true,
+      open: !inp.value.trim(),
+      submitLabel: 'Поиск',
+      onChange: function (val) { lastQuery = val; },
+      onClear: function () {
+        lastQuery = '';
+        last = '';
+        res.innerHTML = ''; section = null; nextPage = 0;
+        info.textContent = 'Введите запрос или нажмите «Голос»';
+        syncItems();
+      },
+      onSubmit: function () { submitSearch(); },
+      onSync: syncItems
+    });
+    box.appendChild(kb.el);
+    inp._act = function () { kb.setOpen(!kb.isOpen()); };
 
     // девять взаимоисключающих категорий; выбранная подсвечена жёлтым, фокус пульта — белой рамкой
     var catBox = el('div', 'scats'); box.appendChild(catBox);
@@ -1620,7 +2295,7 @@
     function paintCats() { cats.forEach(function (c) { c.classList.toggle('sel', c._cat === searchMode()); }); }
     searchCategories().forEach(function (c) {
       var t = tile(c[1], null, function () {
-        save('mc_smode', c[0]); paintCats(); applyCategoryUi(); last = ''; run(inp.value);
+        save('mc_smode', c[0]); paintCats(); applyCategoryUi(); last = ''; run(inp.value, false);
       });
       t._cat = c[0]; t.classList.add('cat'); cats.push(t); catBox.appendChild(t);
     });
@@ -1630,25 +2305,47 @@
     function lab(list, v) { for (var i = 0; i < list.length; i++) if (String(list[i][0]) === String(v)) return list[i][1]; return list[0][1]; }
     function cyc(list, v) { var i = 0; list.forEach(function (x, n) { if (String(x[0]) === String(v)) i = n; }); return list[(i + 1) % list.length][0]; }
     var sf = sfGet();
-    var fPer = tile('Период: ' + lab(PERIODS, sf.p), null, function () { var f = sfGet(); f.p = cyc(PERIODS, f.p); save('mc_sf', f); fPer.firstChild.textContent = 'Период: ' + lab(PERIODS, f.p); last = ''; run(inp.value); });
-    var fCou = tile('Страна: ' + lab(COUNTRIES, sf.c), null, function () { var f = sfGet(); f.c = cyc(COUNTRIES, f.c); save('mc_sf', f); fCou.firstChild.textContent = 'Страна: ' + lab(COUNTRIES, f.c); last = ''; run(inp.value); });
-    var fRat = tile('Рейтинг: ' + lab(RATINGS, sf.r), null, function () { var f = sfGet(); f.r = cyc(RATINGS, f.r); save('mc_sf', f); fRat.firstChild.textContent = 'Рейтинг: ' + lab(RATINGS, f.r); last = ''; run(inp.value); });
+    var fPer = tile('Период: ' + lab(PERIODS, sf.p), null, function () { var f = sfGet(); f.p = cyc(PERIODS, f.p); save('mc_sf', f); fPer.firstChild.textContent = 'Период: ' + lab(PERIODS, f.p); last = ''; run(inp.value, false); });
+    var fCou = tile('Страна: ' + lab(COUNTRIES, sf.c), null, function () { var f = sfGet(); f.c = cyc(COUNTRIES, f.c); save('mc_sf', f); fCou.firstChild.textContent = 'Страна: ' + lab(COUNTRIES, f.c); last = ''; run(inp.value, false); });
+    var fRat = tile('Рейтинг: ' + lab(RATINGS, sf.r), null, function () { var f = sfGet(); f.r = cyc(RATINGS, f.r); save('mc_sf', f); fRat.firstChild.textContent = 'Рейтинг: ' + lab(RATINGS, f.r); last = ''; run(inp.value, false); });
     fline.appendChild(fPer); fline.appendChild(fCou); fline.appendChild(fRat);
     function filtersApply() { var c = searchMode(); return c !== 'person' && c !== 'yc' && c !== 'yv' && c !== 'vc' && c !== 'vv' && c !== 'vp'; }
     function applyCategoryUi() { fline.style.display = filtersApply() ? '' : 'none'; }
 
     var info = el('p', 'sinfo', 'Введите запрос или нажмите «Голос»'); box.appendChild(info);
     var res = el('div', 'list picker sres'); box.appendChild(res);
-    var timer = null, last = '', gen = 0, xhr = null, section = null, nextPage = 0;
+    var timer = null, last = '', gen = 0, focusResultsGen = 0, xhr = null, section = null, nextPage = 0;
     function head() {
-      var items = [inp, mic, back].concat(cats);
+      var items = [inp, searchBtn, mic, back];
+      if (kb.isOpen()) items = items.concat(kb.buttons());
+      items = items.concat(cats);
       if (filtersApply()) items.push(fPer, fCou, fRat);
       return items;
     }
     function syncItems() {
+      var cur = state.setupItems[state.setupIdx];
       var items = head();
       [].slice.call(res.querySelectorAll('.gc')).forEach(function (n) { items.push(n); });
       state.setupItems = items;
+      var idx = cur ? items.indexOf(cur) : -1;
+      state.setupIdx = idx >= 0 ? idx : Math.min(state.setupIdx, Math.max(0, items.length - 1));
+      setupFocus();
+    }
+    function focusFirstResult() {
+      var first = state.setupItems.filter(function (n) { return n.classList && n.classList.contains('gc'); })[0];
+      if (first) { state.setupIdx = state.setupItems.indexOf(first); setupFocus(); return true; }
+      return false;
+    }
+    function submitSearch() {
+      clearTimeout(timer);
+      kb.setOpen(false);
+      var cur = state.setupItems[state.setupIdx];
+      if (cur && cur.classList && cur.classList.contains('kb')) {
+        var si = state.setupItems.indexOf(searchBtn);
+        if (si >= 0) state.setupIdx = si;
+      }
+      last = '';
+      run(inp.value, true);
     }
     // запрос с отменой: ответ устаревшего запроса не меняет ни страницу, ни список навигации
     function request(path, ok, fail, timeout) {
@@ -1679,11 +2376,12 @@
         c.classList.add('gc'); section.appendChild(c);
       });
     }
-    function run(q) {
+    function run(q, focusFirst) {
       q = (q || '').trim(); if (q === last) return; last = q; lastQuery = q;
       if (xhr) { try { xhr.abort(); } catch (e) {} } gen++;
+      focusResultsGen = focusFirst ? gen : 0;
       res.innerHTML = ''; section = null; nextPage = 0; syncItems();
-      if (q.length < 2) { info.textContent = 'Введите запрос или нажмите «Голос»'; return; }
+      if (q.length < 2) { focusResultsGen = 0; info.textContent = 'Введите запрос или нажмите «Голос»'; return; }
       var cat = searchMode(), name = lab(SEARCH_CATEGORIES, cat);
       info.textContent = name + ': ищу «' + q + '»…';
       var path;
@@ -1696,6 +2394,7 @@
         var f = sfGet(), pr = periodParams(f.p);
         path = '/home/search/v2?category=' + cat + '&q=' + encodeURIComponent(q) + '&country=' + f.c + (pr[0] ? '&from=' + pr[0] + '&to=' + pr[1] : '') + (f.r ? '&minr=' + f.r : '');
       }
+      var my = gen;
       searchWithAlternative(path, q, cat, request, function (d, resolvedPath) {
         var list = d.results || [];
         render(cat, list, false);
@@ -1704,7 +2403,8 @@
         if (nextPage) { var m = tile('Показать ещё', null, function () { loadMore(cat, resolvedPath); }); m.classList.add('gc', 'more'); section.appendChild(m); }
         info.textContent = name + ': ' + (list.length ? 'найдено ' + list.length + (nextPage ? ' (есть ещё)' : '') : (nextPage ? 'в этой порции ничего нет — нажмите «Показать ещё»' : 'ничего не найдено'));
         syncItems();
-      }, function () { last = ''; info.textContent = name + ': источник недоступен, повторите поиск'; });
+        if (focusResultsGen === my) { focusResultsGen = 0; focusFirstResult(); }
+      }, function () { last = ''; focusResultsGen = 0; info.textContent = name + ': источник недоступен, повторите поиск'; });
     }
     function loadMore(cat, path) {
       var np = nextPage; if (!np) return;
@@ -1721,17 +2421,30 @@
         info.textContent = 'Не удалось загрузить следующую страницу — нажмите «Показать ещё» ещё раз';
       });
     }
-    inp.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(function () { run(inp.value); }, 700); });
-    // OK in the text field belongs to WebView: it opens the Android keyboard.
-    // The keyboard's Search action submits via the standard search event.
-    inp.addEventListener('search', function () { clearTimeout(timer); run(inp.value); try { inp.blur(); } catch (e) {} syncItems(); var first = state.setupItems.filter(function (n) { return n.classList && n.classList.contains('gc'); })[0]; if (first) { state.setupIdx = state.setupItems.indexOf(first); setupFocus(); } });
-    window.__mc.onVoice = function (t) { if (t) { inp.value = t; run(t); } };
-    state._searchClose = function () { clearTimeout(timer); if (xhr) { try { xhr.abort(); } catch (e) {} } gen++; window.__mc.onVoice = function () {}; };
+    window.__mc.onVoice = function (t) {
+      if (t) {
+        inp.value = t;
+        lastQuery = t;
+        kb.setOpen(false);
+        last = '';
+        run(t, true);
+      }
+    };
+    state._searchKey = function () { focusResultsGen = 0; };
+    state._kbBack = function () {
+      if (kb.isOpen() && (res.querySelector('.gc') || inp.value.trim())) {
+        kb.setOpen(false);
+        if (!focusFirstResult()) { state.setupIdx = 0; setupFocus(); }
+        return true;
+      }
+      return false;
+    };
+    state._searchClose = function () { clearTimeout(timer); if (xhr) { try { xhr.abort(); } catch (e) {} } gen++; focusResultsGen = 0; state._kbBack = null; state._searchKey = null; window.__mc.onVoice = function () {}; };
     state.searchOpen = true;
     box.classList.remove('hidden');
     paintCats(); applyCategoryUi();
-    setupShow(true); state.setupItems = head(); state.setupIdx = 0; setupFocus();
-    if (inp.value) { last = ''; run(inp.value); }
+    setupShow(true); state.setupItems = head(); var fb = kb.isOpen() ? kb.firstButton() : null; state.setupIdx = fb ? state.setupItems.indexOf(fb) : 0; setupFocus();
+    if (inp.value) { last = ''; run(inp.value, false); }
   }
   function cardOfYt(v) { return { id: v.id, title: v.title, thumb: v.thumb, duration: v.duration, channel: v.channel, channel_id: v.channel_id, published: v.published, views: v.views }; }
   function cardOfVk(v) { return { id: v.id, title: v.title, thumb: v.thumb, duration: v.duration, provider: 'vk', channel: v.channel || '', channel_id: v.channel_id || '' }; }
@@ -1796,13 +2509,14 @@
       syncAfr();
       state.waiting=false;hideWait();
       if(refreshUserPolicy())return;
+      loadSub();
       if(!state.setupOpen&&state.server){refreshMyChannels();refreshMyVk();if(away>=3)loadWeather();}
       // вернулись из плеера/Lampa (≥15 с): ленты «Продолжить» и «Мои сериалы» обновляем сразу, остальное — раз в 2 минуты
       if (!state.setupOpen && state.server && (away >= 3 || Date.now() - state.lastLoad > 120000)) { state.lastLoad = Date.now(); loadRows(away >= 3); }
       if (away > 300) maybeAutoTv(away);
     },
     ack: function (id) { try { MC.shellAck(id, true); } catch (e) {} },
-    back: function () { if (state.move) { moveCancel(); return; } if (state.waiting) { try{if(MC.cancelNavigation)MC.cancelNavigation();}catch(e){}state.waiting = false; hideWait(); } else if (state.searchOpen) { closeSearch(); } else if (state.setupOpen && !state.firstRun) { setupShow(false); } else if (!state.setupOpen) setFocus(0, 0); },
+    back: function () { if (state.move) { moveCancel(); return; } if (state.waiting) { try{if(MC.cancelNavigation)MC.cancelNavigation();}catch(e){}state.waiting = false; hideWait(); } else if (state.setupOpen && state._searchMenuSaved) { menuClose(); } else if (state.setupOpen && state._kbBack && state._kbBack()) { return; } else if (state.searchOpen) { closeSearch(); } else if (state.setupOpen && !state.firstRun) { setupShow(false); } else if (!state.setupOpen) setFocus(0, 0); },
     onFound: function () {}, onScanDone: function () {}
   };
 

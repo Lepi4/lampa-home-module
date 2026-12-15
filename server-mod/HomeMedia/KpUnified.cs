@@ -94,7 +94,7 @@ public static class KpUnified
     {
         DateTime Date(JObject c)
         {
-            string value = (string)c["last_episode_to_air"]?["air_date"] ?? (string)c["last_air_date"] ?? (string)c["release_date"];
+            string value = (string)c["last_episode_to_air"]?["air_date"] ?? (string)c["last_air_date"] ?? (string)c["release_date"] ?? (string)c["first_air_date"];
             return DateTime.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out var d) && d.Date <= DateTime.UtcNow.Date ? d.Date : DateTime.MinValue;
         }
         return new JArray(cards.Children<JObject>().OrderByDescending(Date).ThenByDescending(c => (int?)c["last_episode_to_air"]?["season_number"] ?? 0).ThenByDescending(c => (int?)c["last_episode_to_air"]?["episode_number"] ?? 0).ThenBy(c => (string)c["name"] ?? (string)c["title"], StringComparer.Ordinal));
@@ -231,6 +231,65 @@ public static class KpUnified
     }
 
     // Есть ли у сериала вышедшие, но не просмотренные серии. Считаем от первого сезона, который зритель вообще начал (раньше не смотрел — не долг).
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<(long tmdb, int season, string lang), (DateTime at, JArray episodes)> seasonEpisodesCache = new();
+
+    public static async Task<JArray> TmdbSeasonEpisodes(long tmdb, int season, int maxAired, string lang = "ru", System.Threading.CancellationToken ct = default)
+    {
+        if (tmdb <= 0 || season <= 0 || maxAired <= 0) return null;
+        string l = string.IsNullOrWhiteSpace(lang) ? "ru" : lang.Trim().ToLowerInvariant();
+        var key = (tmdb, season, l);
+        if (seasonEpisodesCache.TryGetValue(key, out var hit) && DateTime.UtcNow - hit.at < TimeSpan.FromHours(3))
+            return FilterSeasonEpisodes(hit.episodes, maxAired);
+        try
+        {
+            var d = await KpMap.TmdbRaw($"tv/{tmdb}/season/{season}?language={Uri.EscapeDataString(l)}").WaitAsync(ct);
+            if (d?["episodes"] is not JArray raw || raw.Count == 0) return null;
+            var all = new JArray();
+            foreach (var ep in raw.Children<JObject>())
+            {
+                int num = (int?)ep["episode_number"] ?? 0;
+                if (num <= 0) continue;
+                string name = ((string)ep["name"])?.Trim();
+                all.Add(new JObject
+                {
+                    ["number"] = num,
+                    ["title"] = string.IsNullOrEmpty(name) ? $"Серия {num}" : name,
+                    ["air_date"] = (string)ep["air_date"] ?? ""
+                });
+            }
+            if (all.Count == 0) return null;
+            if (seasonEpisodesCache.Count > 512)
+            {
+                var now = DateTime.UtcNow;
+                foreach (var kv in seasonEpisodesCache.ToArray())
+                    if (now - kv.Value.at >= TimeSpan.FromHours(3)) seasonEpisodesCache.TryRemove(kv.Key, out _);
+                if (seasonEpisodesCache.Count > 512)
+                    foreach (var kv in seasonEpisodesCache.ToArray().OrderBy(x => x.Value.at).Take(seasonEpisodesCache.Count - 384))
+                        seasonEpisodesCache.TryRemove(kv.Key, out _);
+            }
+            seasonEpisodesCache[key] = (DateTime.UtcNow, all);
+            return FilterSeasonEpisodes(all, maxAired);
+        }
+        catch { return null; }
+    }
+
+    static JArray FilterSeasonEpisodes(JArray all, int maxAired)
+    {
+        var today = DateTime.UtcNow.Date;
+        var res = new JArray();
+        foreach (var ep in all.Children<JObject>())
+        {
+            int num = (int?)ep["number"] ?? 0;
+            if (num < 1 || num > maxAired) continue;
+            string airDate = (string)ep["air_date"];
+            if (!string.IsNullOrEmpty(airDate) && DateTime.TryParse(airDate, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out var dt)
+                && dt.Date > today) continue;
+            res.Add(ep.DeepClone());
+        }
+        return res;
+    }
+
     // null — определить не удалось (тогда сериал не скрываем).
     public static bool? HasUnseenAired(Dictionary<int, int> aired, HashSet<(int, int)> seen, int? startedFirst = null, HashSet<(int, int)> resets = null)
     {
@@ -246,6 +305,46 @@ public static class KpUnified
         }
         return false;
     }
+
+    public static List<(int s, int e)> UnseenAiredList(Dictionary<int, int> aired, HashSet<(int, int)> seen, int? startedFirst = null, HashSet<(int, int)> resets = null)
+    {
+        if (aired == null || aired.Count == 0) return null;
+        int first = 1;
+        if (seen != null && seen.Any(x => x.Item1 > 0))
+        {
+            first = seen.Where(x => x.Item1 > 0).Min(x => x.Item1);
+            if (startedFirst.HasValue && startedFirst.Value > 0 && startedFirst.Value < first)
+                first = startedFirst.Value;
+        }
+        else if (startedFirst.HasValue && startedFirst.Value > 0)
+        {
+            first = startedFirst.Value;
+        }
+        var list = new List<(int s, int e)>();
+        var added = new HashSet<(int s, int e)>();
+        foreach (var kv in aired)
+        {
+            if (kv.Key <= 0 || kv.Key < first || kv.Value <= 0) continue;
+            for (int e = 1; e <= kv.Value; e++)
+            {
+                if ((seen == null || !seen.Contains((kv.Key, e))) && added.Add((kv.Key, e)))
+                    list.Add((kv.Key, e));
+            }
+        }
+        if (resets != null)
+        {
+            foreach (var (rs, re) in resets)
+            {
+                if (rs > 0 && rs < first && aired.TryGetValue(rs, out int maxE) && re >= 1 && re <= maxE
+                    && (seen == null || !seen.Contains((rs, re))) && added.Add((rs, re)))
+                    list.Add((rs, re));
+            }
+        }
+        return list;
+    }
+
+    public static int? CountUnseenAired(Dictionary<int, int> aired, HashSet<(int, int)> seen, int? startedFirst = null, HashSet<(int, int)> resets = null)
+        => UnseenAiredList(aired, seen, startedFirst, resets)?.Count;
 
     // ---------- постоянное отслеживание сериала (не зависит от давности последнего просмотра) ----------
     static bool trackReady;
@@ -301,7 +400,7 @@ public static class KpUnified
 
     static string DateOf(JObject c) => (string)c["release_date"] ?? (string)c["first_air_date"] ?? "";
 
-    // Общие новинки: новые релизы TMDB (то, что показывает сама Lampa) + свежее kino.pub; совпавшие склеиваются.
+    // Общие новинки: только новые релизы TMDB. Название, постер и описание не добираем из Кинопаба.
     // Индийское и турецкое по языку оригинала не показываем.
     // Аниме: мультипликация (жанр 16) японского производства. anime: null — всё, "no" — без аниме
     public static bool IsAnime(JObject c) => CardKind.IsAnime(c);
@@ -327,6 +426,49 @@ public static class KpUnified
         }
     }
 
+    public static bool IsRussianOriginal(JObject c)
+    {
+        if (c == null) return false;
+        string lang = ((string)c["original_language"] ?? "").Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(lang)) return lang == "ru";
+        if (c["origin_country"] is JArray oc && oc.Any(x => { var s = ((string)x ?? "").Trim().ToUpperInvariant(); return s == "RU" || s == "SU"; }))
+            return true;
+        if (c["production_countries"] is JArray pc && pc.OfType<JObject>().Any(x =>
+        {
+            var iso = ((string)x["iso_3166_1"] ?? "").Trim().ToUpperInvariant();
+            var name = ((string)x["name"] ?? "").Trim();
+            return iso == "RU" || iso == "SU" || name.IndexOf("Россия", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("Russia", StringComparison.OrdinalIgnoreCase) >= 0;
+        })) return true;
+        return false;
+    }
+
+    public static bool InNoveltyWindow(JObject c, string media, string from)
+    {
+        if (c == null) return false;
+        if (media == "tv")
+        {
+            string f = (string)c["first_air_date"] ?? "";
+            string l = (string)c["last_air_date"] ?? "";
+            return (f.Length >= 4 && string.CompareOrdinal(f, from) >= 0) || (l.Length >= 4 && string.CompareOrdinal(l, from) >= 0);
+        }
+        string d = (string)c["release_date"] ?? "";
+        return d.Length >= 4 && string.CompareOrdinal(d, from) >= 0;
+    }
+
+    public static bool AcceptNewRelease(JObject c, string media, string anime, string from)
+    {
+        if (c == null || (bool?)c["adult"] == true || BadLang.Contains((string)c["original_language"] ?? "")) return false;
+        if (IsRussianOriginal(c)) return false;
+        if (!InNoveltyWindow(c, media, from)) return false;
+        if (anime == "no")
+        {
+            if (CardKind.Kind(c) != "series") return false;
+            if ((c["genres_ru"] as JArray ?? new JArray()).Any(g => System.Text.RegularExpressions.Regex.IsMatch((string)g ?? "", "мульт|анимац|anime|animation", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
+                return false;
+        }
+        return true;
+    }
+
     public static async Task<(JArray results, int total)> NewReleases(string media, int page, string tok, string anime = null, bool requireSource = false)
     {
         page = Math.Max(1, page);
@@ -338,114 +480,49 @@ public static class KpUnified
             ? $"discover/tv?language=ru&sort_by=first_air_date.desc&first_air_date.gte={from}&first_air_date.lte={to}&vote_count.gte=5{(anime=="no"?"&without_genres=16":"")}&page={page}"
             : $"discover/movie?language=ru&sort_by=primary_release_date.desc&primary_release_date.gte={from}&primary_release_date.lte={to}&vote_count.gte=10&page={page}";
 
-        var tmdbTask = Task.Run(async () =>
-        {
-            try { return await KpMap.TmdbRaw(tmdbPath); } catch { return null; }
-        });
-
-        var kinoTask = Task.Run(async () =>
-        {
-            var list = new List<JObject>(); int total = 1;
-            if (tok == null) return (list, total);
-            try
-            {
-                var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/items/fresh?type={(media == "tv" ? "serial" : "movie")}&perpage=20&page={page}", tok);
-                if (code == 200)
-                {
-                    var d = JObject.Parse(body);
-                    total = (int?)d["pagination"]?["total"] ?? 1;
-                    var src = ((JArray)(d["items"] ?? new JArray())).Children<JObject>().ToList();
-                    var cards = await KpMap.ToTmdbCards(src, tok);
-                    for (int i = 0; i < cards.Length; i++)
-                    {
-                        var c = cards[i];
-                        if (c == null)
-                        {
-                            // соответствия в TMDB нет: показываем карточку из данных самого Кинопаба (название, постер, рейтинг)
-                            var it = src[i];
-                            long kid = (long?)it["id"] ?? 0;
-                            if (kid <= 0) continue;
-                            string kt0 = (string)it["title"] ?? "";
-                            var parts = kt0.Split(new[] { " / " }, StringSplitOptions.None);
-                            var po = it["posters"] as JObject;
-                            string tp = (string)it["type"];
-                            bool tvk = tp == "serial" || tp == "docuserial" || tp == "tvshow";
-                            c = new JObject
-                            {
-                                ["kp_legacy"] = true,
-                                ["id"] = -kid,
-                                ["kp_id"] = kid,
-                                ["kp_type"] = tp,
-                                ["media_type"] = tvk ? "tv" : "movie",
-                                [tvk ? "name" : "title"] = parts[0].Trim(),
-                                [tvk ? "original_name" : "original_title"] = parts.Length > 1 ? parts[1].Trim() : parts[0].Trim(),
-                                ["img"] = (string)po?["medium"] ?? (string)po?["big"] ?? (string)po?["small"] ?? "",
-                                ["vote_average"] = (double?)it["kinopoisk_rating"] ?? (double?)it["imdb_rating"] ?? 0,
-                                ["overview"] = (string)it["plot"] ?? "",
-                                ["release_date"] = ((int?)it["year"] ?? 0) > 0 ? ((int)it["year"]).ToString() + "-01-01" : null,
-                                ["genres_ru"] = new JArray(((it["genres"] as JArray) ?? new JArray()).Select(g => (string)g["title"]).Where(x => !string.IsNullOrEmpty(x))),
-                                ["countries_ru"] = new JArray(((it["countries"] as JArray) ?? new JArray()).Select(g => (string)g["title"]).Where(x => !string.IsNullOrEmpty(x))),
-                                ["source"] = "kinopub",
-                                ["kp"] = it
-                            };
-                            long ca0 = (long?)it["created_at"] ?? 0;
-                            if (ca0 > 0) c["kp_added"] = DateTimeOffset.FromUnixTimeSeconds(ca0).ToString("yyyy-MM-dd");
-                            list.Add(c);
-                            continue;
-                        }
-                        // дата добавления на kino.pub: старый фильм, который только что появился в каталоге, — тоже новинка
-                        long ca = (long?)src[i]["created_at"] ?? 0;
-                        if (ca > 0) c["kp_added"] = DateTimeOffset.FromUnixTimeSeconds(ca).ToString("yyyy-MM-dd");
-                        // у свежих тайтлов в TMDB часто ещё нет русского названия — берём русское название из kino.pub («Русское / Original»)
-                        string kt = (string)src[i]["title"] ?? "";
-                        string ru = kt.Split(new[] { " / " }, StringSplitOptions.None)[0].Trim();
-                        string key = c["title"] != null ? "title" : "name";
-                        if (ru.Length > 0 && System.Text.RegularExpressions.Regex.IsMatch(ru, "[А-Яа-яЁё]") && !System.Text.RegularExpressions.Regex.IsMatch((string)c[key] ?? "", "[А-Яа-яЁё]"))
-                            c[key] = ru;
-                        // описание: у свежих тайтлов в TMDB оно пустое или английское — берём русское из kino.pub
-                        string plot = (string)src[i]["plot"] ?? "";
-                        if (plot.Length > 0 && !System.Text.RegularExpressions.Regex.IsMatch((string)c["overview"] ?? "", "[А-Яа-яЁё]"))
-                            c["overview"] = plot;
-                        list.Add(c);
-                    }
-                }
-            }
-            catch { }
-            return (list, total);
-        });
-
-        var tmdb = await tmdbTask;
-        var (kino, kinoTotal) = await kinoTask;
+        JObject tmdb = null;
+        try { tmdb = await KpMap.TmdbRaw(tmdbPath); } catch { tmdb = null; }
         // A failed source must not become a successful empty page and permanently exhaust the shared pool.
         if(requireSource && tmdb?["results"] is not JArray)
             throw new HttpRequestException("catalog_source_unavailable");
 
+        var ahead = KpFresh.Ahead(media, anime);
+        var aheadIds = new HashSet<long>(ahead.Select(c => (long?)c["id"] ?? 0).Where(id => id > 0));
         var merged = new Dictionary<long, JObject>();
-        foreach (var c in kino) merged[(long)c["id"]] = c;
-
+        if (page == 1)
+            foreach (JObject c in ahead.Children<JObject>())
+            {
+                long id = (long?)c["id"] ?? 0;
+                if (id > 0 && AcceptNewRelease(c, media, anime, from)) merged[id] = c;
+            }
         if (tmdb?["results"] is JArray arr)
         {
             foreach (var r in arr.Children<JObject>())
             {
                 long id = (long)r["id"];
-                if (merged.ContainsKey(id)) continue;
-                if ((bool?)r["adult"] == true || BadLang.Contains((string)r["original_language"] ?? "")) continue;
+                if (aheadIds.Contains(id) && page > 1) continue;
                 r["media_type"] = media;
+                if (!AcceptNewRelease(r, media, anime, from)) continue;
                 long kp = KpMap.CachedKp(media, id);
                 if (kp > 0) r["kp_id"] = kp;
+                if (page == 1 && merged.ContainsKey(id))
+                {
+                    if (kp > 0) merged[id]["kp_id"] = kp;
+                    if (string.IsNullOrWhiteSpace((string)merged[id]["overview"]) && !string.IsNullOrWhiteSpace((string)r["overview"]))
+                        merged[id]["overview"] = r["overview"];
+                    continue;
+                }
                 merged[id] = r;
             }
         }
 
-        if (page == 1) await MergeRecentTorrents(media, merged, c => anime != "no" || CardKind.Kind(c) == "series");
-        var items = merged.Values.Where(c => !BadLang.Contains((string)c["original_language"] ?? "")
-            && string.CompareOrdinal(SortKey(c), from) >= 0).ToList();
-        if (anime == "no") items = items.Where(c => CardKind.Kind(c)=="series"&&
-            !(c["genres_ru"] as JArray??new JArray()).Any(g=>System.Text.RegularExpressions.Regex.IsMatch((string)g??"","мульт|анимац|anime|animation",System.Text.RegularExpressions.RegexOptions.IgnoreCase))).ToList();
+        if (page == 1) await MergeRecentTorrents(media, merged, c => AcceptNewRelease(c, media, anime, from));
+        var items = merged.Values.Where(c => AcceptNewRelease(c, media, anime, from)).ToList();
         items = items.OrderByDescending(SortKey, StringComparer.Ordinal).ToList();
 
         int tmdbPages = (int?)tmdb?["total_pages"] ?? 1;
-        int total = Math.Max(1, Math.Min(500, Math.Max(kinoTotal, tmdbPages)));
+        int total = Math.Max(1, Math.Min(500, tmdbPages));
+        _ = tok;
         return (new JArray(items), total);
     }
 
@@ -461,6 +538,7 @@ public static class KpUnified
         public readonly DateTime Created = DateTime.UtcNow;
     }
     static readonly ConcurrentDictionary<string, TopPool> TopPools = new();
+    public static void InvalidateTopPools() => TopPools.Clear();
 
     public static async Task<(JArray results, int total)> TopNew(int page, int months, double minRate, string tok, bool sourcePage=false, bool fresh=false)
     {
@@ -497,7 +575,7 @@ public static class KpUnified
         finally { pool.Gate.Release(); }
     }
 
-    // Одна страница источников: TMDB (общий рейтинг и отдельно российское производство) и свежее kino.pub.
+    // Одна страница источников: TMDB (общий рейтинг и отдельно российское производство).
     static async Task<(List<JObject> items, int totalPages)> TopSlice(int page, int months, double minRate, string tok)
     {
         page = Math.Max(1, page);
@@ -515,30 +593,7 @@ public static class KpUnified
         };
         var tmdbTasks = queries.Select(q => Task.Run(async () => { try { return (q.media, data: await KpMap.TmdbRaw(q.path)); } catch { return (q.media, data: (JObject)null); } })).ToList();
 
-        // свежее kino.pub (последние добавленные): берём то, у чего рейтинг достаточный
-        var kinoTask = Task.Run(async () =>
-        {
-            var list = new List<JObject>();
-            if (tok == null) return list;
-            foreach (var kind in new[] { "movie", "serial" })
-            {
-                try
-                {
-                    var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/items/fresh?type={kind}&perpage=20&page={page}", tok);
-                    if (code != 200) continue;
-                    foreach (var it in ((JArray)(JObject.Parse(body)["items"] ?? new JArray())).Children<JObject>())
-                    {
-                        double r = Math.Max((double?)it["kinopoisk_rating"] ?? 0, (double?)it["imdb_rating"] ?? 0);
-                        if (r >= minRate) list.Add(it);
-                    }
-                }
-                catch { }
-            }
-            return list;
-        });
-
         await Task.WhenAll(tmdbTasks);
-        var kinoItems = await kinoTask;
         if(tmdbTasks.Any(t=>t.Result.data?["results"] is not JArray))throw new HttpRequestException("catalog_source_unavailable");
 
         var merged = new Dictionary<string, JObject>();
@@ -557,42 +612,31 @@ public static class KpUnified
                 merged[t.media + ":" + (long)r["id"]] = r;
             }
         }
-        var cards = await KpMap.ToTmdbCards(kinoItems, tok);
-        for (int i = 0; i < kinoItems.Count; i++)
-        {
-            var c = cards[i];
-            if (c == null) continue;                                    // без соответствия в TMDB карточка получилась бы пустой — в этой ленте её нет
-            string media = c["name"] != null && c["title"] == null ? "tv" : (string)c["media_type"] ?? (kinoItems[i]["type"]?.ToString() == "movie" ? "movie" : "tv");
-            c["media_type"] = media;
-            // показываем тот рейтинг, по которому тайтл прошёл отбор (Кинопоиск/IMDb из kino.pub), а не случайную оценку TMDB
-            c["vote_average"] = Math.Max((double?)kinoItems[i]["kinopoisk_rating"] ?? 0, (double?)kinoItems[i]["imdb_rating"] ?? 0);
-            long ca = (long?)kinoItems[i]["created_at"] ?? 0;
-            if (ca > 0) c["kp_added"] = DateTimeOffset.FromUnixTimeSeconds(ca).ToString("yyyy-MM-dd");
-            merged.TryAdd(media + ":" + (long)c["id"], c);
-        }
 
         // русское название и озвучка — как в остальных лентах (фильмы и сериалы проверяются вместе, не друг за другом)
         var moviesById = merged.Where(kv => kv.Key.StartsWith("movie:")).Select(kv => kv.Value).ToDictionary(c => (long)c["id"]);
         var tvsById = merged.Where(kv => kv.Key.StartsWith("tv:")).Select(kv => kv.Value).ToDictionary(c => (long)c["id"]);
+        string from=today.AddMonths(-BestNoveltyMonths).ToString("yyyy-MM-dd");
         if (page == 1)
         {
-            bool Rated(JObject card)
+            bool Rated(JObject card, string m)
             {
+                if (!InNoveltyWindow(card, m, from)) return false;
                 double rating = (double?)card["vote_average"] ?? 0;
                 int votes = (int?)card["vote_count"] ?? 0;
                 return (votes >= 100 && rating >= minRate) ||
                     ((string)card["original_language"] == "ru" && votes >= 25 && rating >= Math.Max(6.5, minRate - 0.9));
             }
-            await Task.WhenAll(MergeRecentTorrents("movie", moviesById, Rated), MergeRecentTorrents("tv", tvsById, Rated));
+            await Task.WhenAll(MergeRecentTorrents("movie", moviesById, c => Rated(c, "movie")), MergeRecentTorrents("tv", tvsById, c => Rated(c, "tv")));
         }
         var movies = new JArray(moviesById.Values);
         var tvs = new JArray(tvsById.Values);
         await Task.WhenAll(
-            Availability.Filter(movies, "movie", tok, KpStore.DefaultProfile, 400),
-            Availability.Filter(tvs, "tv", tok, KpStore.DefaultProfile, 400));
+            Availability.Filter(movies, "movie", tok, KpStore.DefaultProfile, 1500, strict: true),
+            Availability.Filter(tvs, "tv", tok, KpStore.DefaultProfile, 1500, strict: true));
 
-        string from=today.AddMonths(-BestNoveltyMonths).ToString("yyyy-MM-dd");
-        var items = movies.Children<JObject>().Concat(tvs.Children<JObject>()).Where(c=>string.CompareOrdinal(SortKey(c),from)>=0)
+        var items = movies.Children<JObject>().Where(c => InNoveltyWindow(c, "movie", from))
+            .Concat(tvs.Children<JObject>().Where(c => InNoveltyWindow(c, "tv", from)))
             .OrderByDescending(SortKey, StringComparer.Ordinal).ToList();
         return (items, Math.Max(1, tp));
     }
@@ -627,6 +671,18 @@ public static class KpUnified
         if (page > 1) return result;
         var merged = result.results.Children<JObject>().ToDictionary(c => (long)c["id"]);
         await MergeRecentTorrents("tv", merged, IsAnime);
+        return (new JArray(merged.Values.OrderByDescending(c => c["home_torrent_published_at"] != null ? SortKey(c) : DateOf(c),
+            StringComparer.Ordinal)), result.total);
+    }
+
+    // «Аниме-фильмы»: японские полнометражные аниме, сначала новинки
+    public static async Task<(JArray results, int total)> AnimeMovieList(int page)
+    {
+        string to = DateTime.UtcNow.Date.ToString("yyyy-MM-dd");
+        var result = await DiscoverPaged($"discover/movie?language=ru&sort_by=primary_release_date.desc&with_genres=16&with_original_language=ja&primary_release_date.lte={to}&vote_count.gte=2", "movie", page);
+        if (page > 1) return result;
+        var merged = result.results.Children<JObject>().ToDictionary(c => (long)c["id"]);
+        await MergeRecentTorrents("movie", merged, IsAnime);
         return (new JArray(merged.Values.OrderByDescending(c => c["home_torrent_published_at"] != null ? SortKey(c) : DateOf(c),
             StringComparer.Ordinal)), result.total);
     }
@@ -800,5 +856,126 @@ public static class KpUnified
         }));
 
         return (new JArray(cards.Where(c => c != null)), total);
+    }
+}
+
+// Свежие позиции Кинопаба не заменяют ленту TMDB. За один заход — одна страница и не больше
+// шести ещё не сопоставленных карточек, с паузой 5 секунд. Следующий заход через несколько часов.
+public static class KpFresh
+{
+    const int PauseSec = 5;
+    const int DetailCap = 6;
+    const int PageCap = 2;
+    static readonly SemaphoreSlim Gate = new(1, 1);
+    static int walking;
+    static int cursor;
+    static DateTime next = DateTime.MinValue;
+    static readonly ConcurrentDictionary<string, JArray> pages = new();
+
+    public static void Nudge() { if (next > DateTime.UtcNow) next = DateTime.UtcNow; }
+
+    public static void Ensure(string profile)
+    {
+        if (string.IsNullOrEmpty(profile) || DateTime.UtcNow < next) return;
+        if (DeviceStore.AwakeKpProfiles().Count == 0) return;
+        if (Interlocked.CompareExchange(ref walking, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try { await Step(profile); }
+            finally { Interlocked.Exchange(ref walking, 0); }
+        });
+    }
+
+    public static JArray Ahead(string media, string anime)
+    {
+        string type = media == "tv" ? "serial" : "movie";
+        var cards = new JArray();
+        var seen = new HashSet<long>();
+        foreach (var kv in pages)
+        {
+            if (!kv.Key.StartsWith(type + ":", StringComparison.Ordinal)) continue;
+            foreach (var it in kv.Value.Children<JObject>())
+            {
+                long id = (long?)it["id"] ?? 0;
+                if (id <= 0 || !seen.Add(id)) continue;
+                var card = KpMap.CardForKp(id);
+                if (card == null) continue;
+                if (anime == "no" && KpUnified.IsAnime(card)) continue;
+                card["kp_id"] = id;
+                card["kp_type"] = (string)it["type"];
+                card["media_type"] = media == "tv" ? "tv" : "movie";
+                string plot = (string)it["plot"];
+                if (string.IsNullOrWhiteSpace((string)card["overview"]) && !string.IsNullOrWhiteSpace(plot))
+                    card["overview"] = plot;
+                cards.Add(card);
+            }
+        }
+        return cards;
+    }
+
+    static async Task Step(string profile)
+    {
+        await Gate.WaitAsync();
+        try
+        {
+            if (DeviceStore.AwakeKpProfiles().Count == 0) { next = DateTime.UtcNow.AddMinutes(30); return; }
+            string tok = await KpStore.Token(profile);
+            if (tok == null) { next = DateTime.UtcNow.AddHours(1); return; }
+            string[] order = { "movie:1", "serial:1", "movie:2", "serial:2" };
+            string key = order[cursor % order.Length];
+            cursor++;
+            var parts = key.Split(':');
+            string type = parts[0];
+            int page = int.Parse(parts[1]);
+            if (page > PageCap) { next = DateTime.UtcNow.AddHours(8); return; }
+            if (!pages.ContainsKey(key))
+            {
+                var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/items/fresh?type={type}&perpage=20&page={page}", tok, null, profile);
+                if (code == 409) { cursor--; next = DateTime.UtcNow.AddMinutes(30); return; }
+                if (code != 200 || string.IsNullOrEmpty(body)) { next = DateTime.UtcNow.AddHours(3); return; }
+                var doc = JObject.Parse(body);
+                pages[key] = doc["items"] as JArray ?? new JArray();
+            }
+            int details = 0;
+            foreach (var it in pages[key].Children<JObject>())
+            {
+                long id = (long?)it["id"] ?? 0;
+                if (id <= 0 || KpMap.Settled(id)) continue;
+                if (details >= DetailCap) break;
+                if (details > 0) await Task.Delay(TimeSpan.FromSeconds(PauseSec));
+                details++;
+                try { await KpMap.ToTmdbCard(it, tok, profile); } catch { }
+                if (!KpMap.Settled(id)) { cursor--; next = DateTime.UtcNow.AddMinutes(30); return; }
+                KpBridge.TouchLists();
+            }
+            await FillOnePlot(tok, profile, pages[key]);
+            bool round = cursor % order.Length == 0;
+            next = DateTime.UtcNow.AddHours(round ? 8 : 3);
+        }
+        catch { next = DateTime.UtcNow.AddMinutes(30); }
+        finally { Gate.Release(); }
+    }
+
+    static async Task FillOnePlot(string tok, string profile, JArray items)
+    {
+        long.TryParse(HomeDb.Get("kp_plot_at"), out long at);
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (at > 0 && now - at < 3 * 3600) return;
+        foreach (var it in items.Children<JObject>())
+        {
+            long id = (long?)it["id"] ?? 0;
+            var card = KpMap.CardForKp(id);
+            if (card == null || !string.IsNullOrWhiteSpace((string)card["overview"]) || !string.IsNullOrWhiteSpace((string)it["plot"])) continue;
+            HomeDb.Set("kp_plot_at", now.ToString());
+            try
+            {
+                var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/items/{id}", tok, null, profile);
+                if (code != 200) return;
+                string plot = (string)JObject.Parse(body)["item"]?["plot"];
+                if (!string.IsNullOrWhiteSpace(plot)) it["plot"] = plot;
+            }
+            catch { }
+            return;
+        }
     }
 }

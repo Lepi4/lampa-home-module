@@ -15,7 +15,7 @@ function fixture(bootstrap){
  vm.runInContext(fs.readFileSync(path.join(media,'LiftBeforeNative.js'),'utf8'),c);
  c.__home_prepare_progress=(data,ok)=>ok();
  Lampa.Player={play:data=>c.__home_lift_before_native(data,()=>launched++,s=>errors.push(s))};
- const descriptor={source:'lift',codec:'vp9',protocol:'dash',profile_id:'a',identity:'movie-42',card:'42_movie',hash:'111',item:99,edition:'e1',binding_revision:'r1',video:'https://media.example/video.mpd',voices:[{name:'Voice',representation_id:'0'}],selected_voice:{name:'Voice',representation_id:'0'},representations:[]};
+ const descriptor={source:'lift',codec:'vp9',protocol:'dash',mime:'application/dash+xml',quality_height:1080,profile_id:'a',identity:'movie-42',card:'42_movie',hash:'111',item:99,edition:'e1',binding_revision:'r1',video:'https://media.example/video.mpd',voices:[{name:'Voice',representation_id:'0'}],selected_voice:{name:'Voice',representation_id:'0'},representations:[]};
  function reply(suffix,result){const req=requests.find(r=>!r.done&&r.x.url.endsWith(suffix));assert.ok(req,suffix);req.done=true;req.o.success(result)}
  function start(){c.HomeLift.open({id:42,title:'Fixture'},'movie',{voice_name:'Voice'});}
  return {requests,owner,start,reply,descriptor,errors,get launched(){return launched}};
@@ -25,7 +25,7 @@ for(const [name,file] of [['APK','LAMPA/app/src/main/assets/profile-start.js'],[
   const f=fixture(path.join(root,file));f.start();assert.equal(f.requests[0].x.headers['x-home-session'],f.owner.token);
  });
  test(name+': every step through fresh resolve uses one session header',()=>{
-  const f=fixture(path.join(root,file));f.start();f.reply('/home/lift/item?media=movie&tmdb=42',{items:[{key:'movie:42:0:0'}]});f.reply('/home/lift/options',f.descriptor);f.reply('/home/lift/resolve',f.descriptor);f.reply('/home/lift/position-context',{compatible:true});f.reply('/home/lift/resolve',f.descriptor);
-  assert.equal(f.requests.length,5);f.requests.forEach(r=>assert.equal(r.x.headers['x-home-session'],f.owner.token));assert.equal(f.launched,1);assert.equal(f.errors.length,0);
+  const f=fixture(path.join(root,file));f.start();f.reply('/home/lift/item?media=movie&tmdb=42',{matched:true,item:99,seasons:[]});f.reply('/home/lift/resolve',f.descriptor);f.reply('/home/lift/position-context',{compatible:true});f.reply('/home/lift/resolve',f.descriptor);
+  assert.equal(f.requests.length,4);f.requests.forEach(r=>assert.equal(r.x.headers['x-home-session'],f.owner.token));assert.equal(f.launched,1);assert.equal(f.errors.length,0);
  });
 }

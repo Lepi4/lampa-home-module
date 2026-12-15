@@ -43,6 +43,76 @@ public class AltsController : BaseController
     const long Fresh = 30 * 60_000, Stale = 12L * 3600_000;
     static readonly ConcurrentDictionary<string, (long at, Task<JObject> task)> parts = new();
     static readonly ConcurrentDictionary<string, byte> refreshing = new();
+    static readonly ConcurrentDictionary<long, long> animeWarmCooldown = new();
+    static readonly System.Threading.SemaphoreSlim animeBgGate = new(2, 2);
+
+    static readonly ConcurrentDictionary<string, long> liftNegUntil = new();
+    public static void InvalidateAnime(string media, long tmdb) => parts.TryRemove($"an:{media}:{tmdb}", out _);
+    public static void InvalidateLift(string media, long tmdb) { parts.TryRemove($"lf:{media}:{tmdb}", out _); liftNegUntil.TryRemove($"lf:{media}:{tmdb}", out _); }
+
+    public static HashSet<(int s, int e)> AnimeEpisodesCached(long tmdb)
+    {
+        if (tmdb <= 0) return null;
+        string key = $"an:tv:{tmdb}";
+        long now = HomeDb.Now();
+        if (parts.TryGetValue(key, out var e) && e.task.IsCompletedSuccessfully)
+        {
+            var res = e.task.Result;
+            long age = now - e.at;
+            if (res?["_err"] == null && age < Stale)
+            {
+                if (age >= Fresh) TryScheduleAnimeWarm(tmdb);
+                return ExtractAnimeEpisodes(res);
+            }
+        }
+        var dbHit = AnimeCatalog.Cached($"tv:{tmdb}", allowStale: true, out bool stale);
+        if (dbHit != null)
+        {
+            var payload = BuildAnimePayload("tv", dbHit);
+            parts[key] = (stale ? now - Fresh : now, Task.FromResult(payload));
+            if (stale) TryScheduleAnimeWarm(tmdb);
+            return ExtractAnimeEpisodes(payload);
+        }
+        TryScheduleAnimeWarm(tmdb);
+        return null;
+    }
+
+    static HashSet<(int s, int e)> ExtractAnimeEpisodes(JObject res)
+    {
+        var set = new HashSet<(int s, int e)>();
+        if (res?["anime"] is JArray arr)
+        {
+            foreach (var a in arr.Children<JObject>())
+            {
+                int sn = (int?)a["season"] ?? 0;
+                if (sn <= 0 || a["eps"] is not JArray eps) continue;
+                foreach (var n in eps) { int en = (int?)n ?? 0; if (en > 0) set.Add((sn, en)); }
+            }
+        }
+        return set;
+    }
+
+    static void TryScheduleAnimeWarm(long tmdb)
+    {
+        long now = HomeDb.Now();
+        if (animeWarmCooldown.TryGetValue(tmdb, out long last) && now - last < 300_000) return;
+        string key = $"an:tv:{tmdb}";
+        if (!animeBgGate.Wait(0)) return;
+        if (!refreshing.TryAdd(key, 0)) { animeBgGate.Release(); return; }
+        animeWarmCooldown[tmdb] = now;
+        if (animeWarmCooldown.Count > 512)
+            foreach (var kv in animeWarmCooldown.ToArray())
+                if (now - kv.Value >= 300_000) animeWarmCooldown.TryRemove(kv.Key, out _);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var r = await Safe(() => FetchAnime("tv", tmdb));
+                if (r["_err"] == null) parts[key] = (HomeDb.Now(), Task.FromResult(r));
+            }
+            finally { refreshing.TryRemove(key, out _); animeBgGate.Release(); }
+        });
+    }
 
     static async Task<JObject> Safe(Func<Task<JObject>> make)
     {
@@ -73,22 +143,76 @@ public class AltsController : BaseController
         return t;
     }
 
+    public static void InvalidateKp()
+    {
+        foreach (var k in parts.Keys)
+            if (k.StartsWith("kp:")) parts.TryRemove(k, out _);
+    }
+
     // фоновый прогрев при открытии карточки
-    public static void Prefetch(string media, long tmdb, string prof = null) { _ = Collect(media, tmdb, prof ?? KpStore.DefaultProfile); }
+    public static void Prefetch(string media, long tmdb, string prof = null)
+    {
+        string who = prof ?? KpStore.DefaultProfile;
+        Availability.Open(media, tmdb, who);
+        _ = Collect(media, tmdb, who);
+    }
 
     // ------------------------------------------------------------------ части
     static Task<JObject> PartKp(string media, long tmdb, string prof) => Part($"kp:{prof}:{media}:{tmdb}", async () =>
     {
         var o = new JObject { ["kinopub_eps"] = new JArray() };
+        if (KpBrowser.CaptureEnabled)
+        {
+            long capKp = KpMap.CachedKp(media, tmdb);
+            if (capKp <= 0) return new JObject { ["kinopub_eps"] = new JArray(), ["_err"] = true };
+            var capItem = KpItemStore.Get(capKp);
+            if (capItem == null) return new JObject { ["kinopub_eps"] = new JArray(), ["_err"] = true };
+            o["kp"] = capKp;
+            int maxH = (int?)capItem["max_height"] ?? 0;
+            int tier = maxH >= 2160 ? 3 : maxH >= 1080 ? 2 : maxH >= 720 ? 1 : maxH >= 480 ? 0 : -1;
+            var capVoices = (capItem["voices"] as JArray)?.Children<JObject>()
+                .Select(v => ((string)v["name"])?.Trim())
+                .Where(n => !string.IsNullOrEmpty(n) && !AnimeCatalog.BadVoice(n))
+                .Distinct().Take(14).ToList() ?? new List<string>();
+            var capArr = (JArray)o["kinopub_eps"];
+            if (capItem["seasons"] is JArray capSeasons && capSeasons.Count > 0)
+            {
+                foreach (var s in capSeasons.Children<JObject>())
+                {
+                    int sNum = (int?)s["number"] ?? 1;
+                    var eps = s["episodes"] as JArray;
+                    if (eps != null && eps.Count > 0)
+                    {
+                        foreach (var e in eps.Children<JObject>())
+                            capArr.Add(new JObject { ["s"] = sNum, ["e"] = (int?)e["number"] ?? 1, ["tier"] = tier, ["voices"] = new JArray(capVoices) });
+                    }
+                    else if (tier >= 0 || capVoices.Count > 0)
+                    {
+                        capArr.Add(new JObject { ["s"] = sNum, ["e"] = 1, ["tier"] = tier, ["voices"] = new JArray(capVoices) });
+                    }
+                }
+            }
+            else if (tier >= 0 || capVoices.Count > 0)
+            {
+                capArr.Add(new JObject { ["s"] = 0, ["e"] = 1, ["tier"] = tier, ["voices"] = new JArray(capVoices) });
+            }
+            return o;
+        }
         string tok = await KpStore.Token(prof);
         if (tok == null) return o;
         long kp = KpMap.CachedKp(media, tmdb);
         if (kp == 0 && !KpMap.IsKnown(media, tmdb)) kp = await KpMap.LookupKp(media, tmdb, prof);
         if (kp <= 0) return o;
-        var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/items/{kp}", tok);
-        if (code != 200) return new JObject { ["_err"] = true };
+        var item = KpItemStore.Get(kp);
+        if (item == null || await KpItemStore.BehindTmdb(item, kp))
+        {
+            var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/items/{kp}", tok, null, prof);
+            if (code != 200) return new JObject { ["_err"] = true };
+            KpItemStore.Remember(body);
+            await KpItemStore.MarkAsked(kp);
+            item = JObject.Parse(body)["item"] as JObject;
+        }
         o["kp"] = kp;
-        var item = JObject.Parse(body)["item"] as JObject;
         var arr = (JArray)o["kinopub_eps"];
         if (item?["seasons"] is JArray seasons && seasons.Count > 0)
         {
@@ -104,11 +228,18 @@ public class AltsController : BaseController
         return o;
     });
 
-    static Task<JObject> PartAnime(string media, long tmdb) => Part($"an:{media}:{tmdb}", async () =>
+    static Task<JObject> PartAnime(string media, long tmdb) => Part($"an:{media}:{tmdb}", () => FetchAnime(media, tmdb));
+
+    static async Task<JObject> FetchAnime(string media, long tmdb)
+    {
+        var r = await AnimeCatalog.Resolve(media, tmdb);
+        return BuildAnimePayload(media, r);
+    }
+
+    static JObject BuildAnimePayload(string media, JObject r)
     {
         var o = new JObject { ["anime"] = new JArray() };
         bool tv = media == "tv";
-        var r = await AnimeCatalog.Resolve(media, tmdb);
         if (r != null && (bool?)r["ok"] == true)
             // украинские варианты убираем, только если для этого сезона есть другие (русские); единственный остаётся
             foreach (var s in AnimeCatalog.WithoutBadVoices(((JArray)r["sources"]).Children<JObject>().ToList()))
@@ -118,7 +249,7 @@ public class AltsController : BaseController
                     ["tier"] = QT((string)s["quality"]), ["eps"] = new JArray(((JArray)s["episodes"]).Children<JObject>().Select(e => (int)e["n"]))
                 });
         return o;
-    });
+    }
 
     static Task<JObject> PartTorrent(string media, long tmdb, string profileId) => Part($"tr:{profileId}:{media}:{tmdb}", async () =>
     {
@@ -165,13 +296,94 @@ public class AltsController : BaseController
         return o;
     });
 
+    static Task<JObject> PartLift(string media, long tmdb)
+    {
+        string key = $"lf:{media}:{tmdb}";
+        if (!LiftRuntime.IsConfigured || HomeDb.Get("module_lift") != "1" || !ProfilePolicy.SourceEnabled("lift") || Profiles.Current?.Child == true)
+            return Task.FromResult(new JObject { ["voices"] = new JArray(), ["seasons"] = new JArray() });
+        long now = HomeDb.Now();
+        if (liftNegUntil.TryGetValue(key, out long until) && now < until)
+            return Task.FromResult(new JObject { ["voices"] = new JArray(), ["seasons"] = new JArray() });
+        return Part(key, async () =>
+        {
+            try
+            {
+                using var cts = new System.Threading.CancellationTokenSource(5000);
+                var b = await LiftMatcher.EnsureMatchedAsync(LiftRuntime.Client, media, tmdb, cts.Token);
+                long itemId = (long?)b?["item"] ?? 0;
+                if (itemId <= 0)
+                    return new JObject { ["voices"] = new JArray(), ["seasons"] = new JArray() };
+                var meta = LiftPlaylistCache.Get(itemId, allowStale: false);
+                if (meta == null)
+                {
+                    var pl = await LiftRuntime.Client.Playlist(itemId, cts.Token);
+                    if (pl == null)
+                    {
+                        liftNegUntil[key] = HomeDb.Now() + 600_000;
+                        return new JObject { ["voices"] = new JArray(), ["seasons"] = new JArray(), ["_err"] = true };
+                    }
+                    LiftPlaylistCache.Put(itemId, pl);
+                    meta = LiftPlaylistCache.Get(itemId, allowStale: true);
+                }
+                var eps = new JArray();
+                foreach (var s in (meta?["seasons"] as JArray ?? new JArray()).Children<JObject>())
+                {
+                    int sn = (int?)s["season"] ?? 0;
+                    foreach (var e in (s["episodes"] as JArray ?? new JArray()).Children<JObject>())
+                    {
+                        int en = (int?)e["episode"] ?? 0;
+                        if (en > 0) eps.Add(new JObject { ["s"] = sn, ["e"] = en });
+                    }
+                }
+                liftNegUntil.TryRemove(key, out _);
+                return new JObject
+                {
+                    ["item"] = itemId,
+                    ["quality"] = (string)b["quality"] ?? "",
+                    ["max_quality_height"] = (int?)meta?["max_quality_height"] ?? 0,
+                    ["has_vp9"] = (bool?)meta?["has_vp9"] ?? false,
+                    ["has_hls"] = (bool?)meta?["has_hls"] ?? false,
+                    ["voices"] = meta?["voices"] as JArray ?? new JArray(),
+                    ["seasons"] = eps
+                };
+            }
+            catch
+            {
+                liftNegUntil[key] = HomeDb.Now() + 600_000;
+                return new JObject { ["voices"] = new JArray(), ["seasons"] = new JArray(), ["_err"] = true };
+            }
+        });
+    }
+
+    static int LiftTier(JObject lf, int maxHeight)
+    {
+        if (lf == null || ((long?)lf["item"] ?? 0) <= 0) return -1;
+        int cap = maxHeight <= 0 ? 2160 : maxHeight;
+        int rec = (int?)lf["max_quality_height"] ?? 0;
+        int rawH;
+        if (rec > 0) rawH = rec;
+        else
+        {
+            string q = ((string)lf["quality"] ?? "").ToUpperInvariant();
+            bool hasVp9 = (bool?)lf["has_vp9"] ?? false;
+            bool hasHls = (bool?)lf["has_hls"] ?? false;
+            rawH = (q.Contains("4K") || q.Contains("2160")) ? 2160
+                : (q.Contains("FHD") || q.Contains("1080")) ? 1080
+                : (q.Contains("HD") || q.Contains("720")) ? 720
+                : (hasVp9 ? 1080 : hasHls ? 720 : -1);
+        }
+        if (rawH <= 0) return -1;
+        int h = Math.Min(rawH, cap);
+        return h >= 2160 ? 3 : h >= 1080 ? 2 : h >= 720 ? 1 : 0;
+    }
+
     // все части вместе (для «Продолжить»)
     static async Task<JObject> Collect(string media, long tmdb, string prof)
     {
         string profileId = Profiles.CurrentId;
-        var tk = PartKp(media, tmdb, prof); var ta = PartAnime(media, tmdb); var tt = PartTorrent(media, tmdb, profileId);
-        await Task.WhenAll(tk, ta, tt);
-        var o = new JObject { ["kinopub_eps"] = tk.Result["kinopub_eps"] ?? new JArray(), ["anime"] = ta.Result["anime"] ?? new JArray(), ["torrent"] = tt.Result["torrent"], ["tvoices"] = tt.Result["tvoices"] ?? new JArray() };
+        var tk = PartKp(media, tmdb, prof); var ta = PartAnime(media, tmdb); var tt = PartTorrent(media, tmdb, profileId); var tl = PartLift(media, tmdb);
+        await Task.WhenAll(tk, ta, tt, tl);
+        var o = new JObject { ["kinopub_eps"] = tk.Result["kinopub_eps"] ?? new JArray(), ["anime"] = ta.Result["anime"] ?? new JArray(), ["torrent"] = tt.Result["torrent"], ["tvoices"] = tt.Result["tvoices"] ?? new JArray(), ["lift"] = tl.Result };
         if (tk.Result["kp"] != null) o["kp"] = tk.Result["kp"];
         return o;
     }
@@ -180,7 +392,7 @@ public class AltsController : BaseController
     // media=tv|movie, tmdb, season/ep — где остановились; next=true — серия досмотрена, нужна следующая
     [HttpGet, AllowAnonymous]
     [Route("home/alts")]
-    public async Task<ActionResult> Alts(string media = "tv", long tmdb = 0, int season = 0, int ep = 0, bool next = false)
+    public async Task<ActionResult> Alts(string media = "tv", long tmdb = 0, int season = 0, int ep = 0, bool next = false, int max_height = 0)
     {
         if ((media != "tv" && media != "movie") || tmdb <= 0) return Json(new { error = "bad_args" }, 400);
         var data = await Collect(media, tmdb, KpStore.ResolveProfile(Request.Query["profile"].FirstOrDefault()));
@@ -191,6 +403,8 @@ public class AltsController : BaseController
         foreach (var x in ((JArray)data["kinopub_eps"]).Children<JObject>()) all.Add(((int)x["s"], (int)x["e"]));
         foreach (var x in ((JArray)data["anime"]).Children<JObject>())
             foreach (var n in (JArray)x["eps"]) all.Add(((int?)x["season"] ?? 0, (int)n));
+        foreach (var x in ((JArray)(data["lift"]?["seasons"] ?? new JArray())).Children<JObject>())
+            all.Add(((int)x["s"], (int)x["e"]));
 
         int ts = season, te = ep; bool exists = true;
         if (tv)
@@ -222,29 +436,61 @@ public class AltsController : BaseController
                 ["tier"] = (int)a["tier"], ["season"] = a["season"]
             });
         }
+        var lf = data["lift"] as JObject;
+        long lfItem = (long?)lf?["item"] ?? 0;
+        if (lfItem > 0 && (!tv || ((JArray)(lf["seasons"] ?? new JArray())).Children<JObject>().Any(x => (int)x["s"] == ts && (int)x["e"] == te)))
+        {
+            int lfTier = LiftTier(lf, max_height);
+            if (lfTier >= 0)
+                alts.Add(new JObject { ["src"] = "lift", ["name"] = "Lift", ["tier"] = lfTier, ["item"] = lfItem, ["voices"] = lf["voices"] ?? new JArray() });
+        }
         return Json(new { target = new { season = ts, ep = te, exists }, alts, torrent = data["torrent"] });
+    }
+
+    // Максимальное качество одного источника. Части не ждут друг друга: торренты не висят, пока отвечает Кинопаб.
+    async Task<JObject> SourceQuality(string part, string media, long tmdb, int maxHeight = 0)
+    {
+        int[] px = { 480, 720, 1080, 2160 };
+        string F(int t) => t < 0 ? null : CardQuality.Labels[t] + " · " + px[t] + "p";
+        if (part == "kinopub")
+        {
+            var kp = await PartKp(media, tmdb, KpStore.ResolveProfile(Request.Query["profile"].FirstOrDefault()));
+            int tier = ((JArray)(kp["kinopub_eps"] ?? new JArray())).Children<JObject>().Select(e => (int)e["tier"]).DefaultIfEmpty(-1).Max();
+            return new JObject { ["kinopub"] = F(tier) };
+        }
+        if (part == "anime")
+        {
+            var an = await PartAnime(media, tmdb);
+            int tier = ((JArray)(an["anime"] ?? new JArray())).Children<JObject>().Select(a => (int)a["tier"]).DefaultIfEmpty(-1).Max();
+            return new JObject { ["anime"] = F(tier) };
+        }
+        if (part == "lift")
+        {
+            var lf = await PartLift(media, tmdb);
+            return new JObject { ["lift"] = F(LiftTier(lf, maxHeight)) };
+        }
+        var tr = await PartTorrent(media, tmdb, Profiles.CurrentId);
+        string label = (string)tr["torrent"]?["label"];
+        string text = null;
+        if (!string.IsNullOrEmpty(label))
+        {
+            bool hasTier = label.Split(' ').Any(x => Array.IndexOf(CardQuality.Labels, x) >= 0);
+            text = hasTier ? label + " · " + px[CardQuality.TierOfLabel(label)] + "p" : label;
+        }
+        return new JObject { ["torrents"] = text };
     }
 
     // Максимальное качество по источникам для меню «Источник»: «4K · 2160p», «WEBDL 4K · 2160p», «TS»
     [HttpGet, AllowAnonymous]
     [Route("home/srcq")]
-    public async Task<ActionResult> SrcQ(string media = "tv", long tmdb = 0)
+    public async Task<ActionResult> SrcQ(string media = "tv", long tmdb = 0, string part = null, int max_height = 0)
     {
         if ((media != "tv" && media != "movie") || tmdb <= 0) return Json(new { error = "bad_args" }, 400);
-        var tk = PartKp(media, tmdb, KpStore.ResolveProfile(Request.Query["profile"].FirstOrDefault())); var ta = PartAnime(media, tmdb); var tt = PartTorrent(media, tmdb, Profiles.CurrentId);
-        await Task.WhenAll(tk, ta, tt);
-        int[] px = { 480, 720, 1080, 2160 };
-        string F(int t) => t < 0 ? null : CardQuality.Labels[t] + " · " + px[t] + "p";
-        int kpT = ((JArray)(tk.Result["kinopub_eps"] ?? new JArray())).Children<JObject>().Select(e => (int)e["tier"]).DefaultIfEmpty(-1).Max();
-        int anT = ((JArray)(ta.Result["anime"] ?? new JArray())).Children<JObject>().Select(a => (int)a["tier"]).DefaultIfEmpty(-1).Max();
-        string trLabel = (string)tt.Result["torrent"]?["label"];
-        string tr = null;
-        if (!string.IsNullOrEmpty(trLabel))
-        {
-            bool hasTier = trLabel.Split(' ').Any(x => Array.IndexOf(CardQuality.Labels, x) >= 0);
-            tr = hasTier ? trLabel + " · " + px[CardQuality.TierOfLabel(trLabel)] + "p" : trLabel;
-        }
-        return Json(new { kinopub = F(kpT), anime = F(anT), torrents = tr });
+        if (part == "kinopub" || part == "anime" || part == "torrents" || part == "lift") return Json(await SourceQuality(part, media, tmdb, max_height));
+        var parts = await Task.WhenAll(SourceQuality("kinopub", media, tmdb, max_height), SourceQuality("anime", media, tmdb, max_height), SourceQuality("torrents", media, tmdb, max_height), SourceQuality("lift", media, tmdb, max_height));
+        var all = new JObject();
+        foreach (var one in parts) all.Merge(one);
+        return Json(all);
     }
 
     // «FHD WEB-DL», «4K BDRip», «TS»: метка CardQuality в виде «разрешение тип»
@@ -261,7 +507,7 @@ public class AltsController : BaseController
     // Озвучки тайтла для карточки; part=kinopub|anime|torrents отдаёт одну часть (клиент запрашивает три параллельно и показывает по мере готовности)
     [HttpGet, AllowAnonymous]
     [Route("home/voices")]
-    public async Task<ActionResult> VoicesRoute(string media = "tv", long tmdb = 0, string part = null)
+    public async Task<ActionResult> VoicesRoute(string media = "tv", long tmdb = 0, string part = null, int max_height = 0)
     {
         if ((media != "tv" && media != "movie") || tmdb <= 0) return Json(new { error = "bad_args" }, 400);
         var res = new JObject();
@@ -270,7 +516,14 @@ public class AltsController : BaseController
             var kp = await PartKp(media, tmdb, KpStore.ResolveProfile(Request.Query["profile"].FirstOrDefault()));
             var cnt = new Dictionary<string, int>();
             foreach (var e in ((JArray)(kp["kinopub_eps"] ?? new JArray())).Children<JObject>())
-                foreach (var v in (JArray)e["voices"]) { string n = (string)v; cnt[n] = cnt.GetValueOrDefault(n) + 1; }
+                foreach (var v in (JArray)e["voices"])
+                {
+                    string n = ((string)v ?? "").Trim();
+                    if (string.IsNullOrEmpty(n) || AnimeCatalog.BadVoice(n)) continue;
+                    if (System.Text.RegularExpressions.Regex.IsMatch(n, @"(?i)\((?:KAZ|GEO|UZB|UKR|UA|ENG|ORIG|ORIGINAL)\)|(?:^|\W)Original(?:\W|$)")) continue;
+                    n = System.Text.RegularExpressions.Regex.Replace(n, @"(?i)\s*\(RUS\)\s*$", "").Trim();
+                    if (!string.IsNullOrEmpty(n)) cnt[n] = cnt.GetValueOrDefault(n) + 1;
+                }
             res["kinopub"] = new JArray(cnt.OrderByDescending(x => x.Value).Select(x => x.Key).Take(14));
             int kt = ((JArray)(kp["kinopub_eps"] ?? new JArray())).Children<JObject>().Select(e => (int)e["tier"]).DefaultIfEmpty(-1).Max();
             res["kinopub_q"] = kt >= 0 ? CardQuality.Labels[kt] : null;
@@ -295,6 +548,13 @@ public class AltsController : BaseController
             var tr = await PartTorrent(media, tmdb, Profiles.CurrentId);
             res["torrents"] = tr["tvoices"] ?? new JArray();
             res["torrents_q"] = PrettyQ((string)tr["torrent"]?["label"]);
+        }
+        if (part == null || part == "lift")
+        {
+            var lf = await PartLift(media, tmdb);
+            res["lift"] = lf["voices"] ?? new JArray();
+            int lt = LiftTier(lf, max_height);
+            res["lift_q"] = lt >= 0 ? CardQuality.Labels[lt] : null;
         }
         return Json(res);
     }

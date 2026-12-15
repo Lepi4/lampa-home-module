@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS content_refs(provider TEXT,ref_kind TEXT,scope TEXT N
 CREATE TABLE IF NOT EXISTS memberships(profile_id TEXT,content_id TEXT,collection TEXT,active INTEGER NOT NULL,origin TEXT,at INTEGER,event TEXT,revision INTEGER NOT NULL,PRIMARY KEY(profile_id,content_id,collection));
 CREATE TABLE IF NOT EXISTS profile_rules(profile_id TEXT,kind TEXT,subject TEXT,decision TEXT,at INTEGER,PRIMARY KEY(profile_id,kind,subject));
 CREATE TABLE IF NOT EXISTS progress_aliases(profile_id TEXT,hash TEXT,card TEXT,id TEXT,PRIMARY KEY(profile_id,hash,card));
+CREATE INDEX IF NOT EXISTS ix_progress_aliases_profile_id ON progress_aliases(profile_id,id);
 CREATE TABLE IF NOT EXISTS kp_mirror_state(account TEXT,destination TEXT,content_id TEXT,remote_id TEXT,desired INTEGER,observed INTEGER,revision INTEGER NOT NULL DEFAULT 1,confirmed_revision INTEGER NOT NULL DEFAULT 0,retry_at INTEGER,attempts INTEGER NOT NULL DEFAULT 0,managed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account,destination,content_id));
 CREATE TABLE IF NOT EXISTS release_events(profile_id TEXT NOT NULL,media TEXT NOT NULL,tmdb INTEGER NOT NULL,type TEXT NOT NULL,tier INTEGER NOT NULL,event_at INTEGER NOT NULL,PRIMARY KEY(profile_id,media,tmdb));
 CREATE TABLE IF NOT EXISTS release_torrent_fresh(profile_id TEXT NOT NULL,media TEXT NOT NULL,tmdb INTEGER NOT NULL,published_at INTEGER NOT NULL,PRIMARY KEY(profile_id,media,tmdb));
@@ -224,7 +225,7 @@ CREATE TABLE IF NOT EXISTS release_episodes(profile_id TEXT NOT NULL,media TEXT 
         var raw=HomeDb.With(c=>Rows(c,"SELECT identities FROM play_grants WHERE token_hash=@t",("@t",owner.TokenHash.Substring(9)))).FirstOrDefault()?[0] as string;
         if(raw==null)return false;var info=JObject.Parse(raw);var ids=((JArray)info["ids"]).Select(x=>(string)x).ToHashSet();string card=(string)info["card"];
         var rows=body as JArray??body["rows"] as JArray;
-        return rows!=null&&rows.Count<=50&&rows.Children<JObject>().Count()==rows.Count&&rows.Children<JObject>().All(r=>(string)r["c"]==card&&ids.Contains((string)r["id"])&&((string)r["op"]=="progress"||(string)r["op"]=="completed"));
+        return rows!=null&&rows.Count<=50&&rows.Children<JObject>().Count()==rows.Count&&rows.Children<JObject>().All(r=>(string)r["c"]==card&&ids.Contains((string)r["id"])&&((string)r["op"]=="progress"||(string)r["op"]=="completed"||(string)r["op"]=="reset"));
     }
     public static Scope FromRequest(HttpContext ctx)
     {

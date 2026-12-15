@@ -25,6 +25,7 @@ public static class ProfileCatalogPages
         public readonly DateTime Created=DateTime.UtcNow;
     }
     static readonly ConcurrentDictionary<string,Pool> Pools=new();
+    public static void InvalidatePools() => Pools.Clear();
     sealed class SourcePage
     {
         public readonly DateTime Created=DateTime.UtcNow;
@@ -58,7 +59,7 @@ public static class ProfileCatalogPages
         // A new first-page request can refresh a stale snapshot; open grids use
         // their own catalog_session, so another viewer cannot replace their pool.
         if(page==1&&DateTime.UtcNow-pool.Created>TimeSpan.FromMinutes(10)){
-            var next=new Pool();if(Pools.TryUpdate(key,next,pool))pool=next;else pool=Pools[key];
+            var next=new Pool();if(Pools.TryUpdate(key,next,pool))pool=next;else pool=Pools.GetOrAdd(key,_=>next);
         }
         using var budget=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         budget.CancelAfter(TimeSpan.FromSeconds(12));

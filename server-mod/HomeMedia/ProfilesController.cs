@@ -253,12 +253,14 @@ public class ProfilesController : BaseController
         if(!string.IsNullOrEmpty((string)b["youtube_id"])&&!ProfilePolicy.SourceEnabled("youtube"))return J(new{error="source_disabled",source="youtube"},403);
         if((string)b["source"]=="lift") {
             try {
-                var key=Regex.Match((string)b["card"]??"",@"^(\d+)_(tv|movie)$");
+                var key=Regex.Match((string)b["card"]??"",@"^(lf)?(\d+)_(tv|movie)$");
                 if(!key.Success)return J(new{error="lift_bad_target"},403);
-                var target=LiftTarget.Parse(key.Groups[2].Value,long.Parse(key.Groups[1].Value),(int?)b["season"]??0,(int?)b["episode"]??0);
+                bool isDirect=key.Groups[1].Success;
+                long num=long.Parse(key.Groups[2].Value);
+                var target=LiftTarget.Parse(key.Groups[3].Value,isDirect?0:num,(int?)b["season"]??0,(int?)b["episode"]??0,isDirect?num:0);
                 await LiftService.Require(target);
-                var binding=LiftBindings.Get(target);
-                if(binding==null || (string)binding["revision"]!=(string)b["binding_revision"])return J(new{error="lift_binding_changed"},403);
+                var binding=LiftBindings.ResolveBinding(target);
+                if(binding==null || (!target.IsDirect && (string)binding["revision"]!=(string)b["binding_revision"]))return J(new{error="lift_binding_changed"},403);
             } catch(UnauthorizedAccessException){return J(new{error="parental_blocked"},403);}
               catch(InvalidOperationException){return J(new{error="source_disabled"},403);}
               catch(ArgumentException){return J(new{error="lift_bad_target"},403);}
@@ -444,10 +446,18 @@ public class ProfilesController : BaseController
         if(!Admin())return J(new{error="admin_required"},403);
         if(Profiles.Enabled)return J(new{ok=true,enabled=true});
         try{
-            HomeDb.Set("user_cloud_import_complete","0");
-            await ProfileMirror.Run(false,true);
-            if(HomeDb.Get("user_cloud_import_complete")!="1")return J(new{error="complete_cloud_import_required",message=ProfileMirror.Last},503);
-            Profiles.Activate();return J(new{ok=true,enabled=true,restart_clients=true});
+            HomeDb.With(c=>{
+                using var tx=c.BeginTransaction();
+                ProfileLibrary.ImportLegacyDelta(c);
+                tx.Commit();
+            });
+            if(!KpBrowser.CaptureEnabled&&KpStore.HasToken(KpStore.DefaultProfile)){
+                HomeDb.Set("user_cloud_import_complete","0");
+                await ProfileMirror.Run(false,true);
+                if(HomeDb.Get("user_cloud_import_complete")!="1")return J(new{error="complete_cloud_import_required",message=ProfileMirror.Last},503);
+                Profiles.Activate();return J(new{ok=true,enabled=true,restart_clients=true,cloud_import="synced"});
+            }
+            Profiles.Activate();return J(new{ok=true,enabled=true,restart_clients=true,cloud_import="local_only"});
         }catch(Exception e){return J(new{error="profile_activation_failed",message=e.GetType().Name},503);}
     }
     [HttpGet,AllowAnonymous,Route("home/admin/mirror/preflight")]
@@ -508,7 +518,7 @@ ON CONFLICT(id) DO UPDATE SET name=@n,is_child=@c,max_age=@a,pin=@p,is_admin=@ad
         if(!Admin())return J(new {error="admin_required"},403);
         if(id==Profiles.MainId||id==Profiles.DefaultId||id==Profiles.ImportId)return J(new {error="profile_in_use"},409);
         HomeDb.With(c=>{using var tx=c.BeginTransaction();Profiles.Exec(c,"UPDATE user_profiles SET archived=1,policy_rev=policy_rev+1 WHERE id=@id",("@id",id));Profiles.Exec(c,"UPDATE user_sessions SET revoked=1 WHERE profile_id=@id",("@id",id));
-            foreach(var r in Profiles.Rows(c,"SELECT content_id,collection FROM memberships WHERE profile_id=@id",("@id",id))){var a=((string)r[0]).Split(':');if(a.Length==3){string d=ProfileLibrary.Destination(a[1],(string)r[1]);if(d!=null)ProfileLibrary.Recompute(c,(string)r[0],d,true);}}tx.Commit();});
+            foreach(var r in Profiles.Rows(c,"SELECT content_id,collection FROM memberships WHERE profile_id=@id",("@id",id))){if(!ProfileLibrary.TryParseTmdbKey((string)r[0],out string m,out _))continue;string d=ProfileLibrary.Destination(m,(string)r[1]);if(d!=null)ProfileLibrary.Recompute(c,(string)r[0],d,true);}tx.Commit();});
         return J(new {ok=true});
     }
     [HttpPut,HttpPost,AllowAnonymous,Route("home/admin/default-profile")]

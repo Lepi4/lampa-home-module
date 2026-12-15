@@ -94,7 +94,7 @@ public static class Ops
                 try { HomeDb.Set("backup_last_error", HomeDb.Now() + ": bridge pause timeout, set " + slot + " not published"); } catch { }
                 return;
             }
-            long maxS = 0; string mode = "legacy", epoch = "1";
+            long maxS = 0; string mode = "legacy", epoch = "1", rawEpoch = "1";
             string home = Path.Combine(tmp, "home.db"), tcDst = Path.Combine(tmp, "timecode.db");
             bool haveTc = false;
             try
@@ -110,6 +110,7 @@ public static class Ops
                     }
                     maxS = TlV2.MaxS(c);
                     mode = TlV2.Unified ? "unified" : "legacy"; epoch = TlV2.Epoch;
+                    rawEpoch = HomeDb.Query(c, "SELECT v FROM kv WHERE k='tl_epoch'").FirstOrDefault()?[0] as string ?? "1";
                 });
                 string tcSrc = Path.Combine(dbDir, "TimeCode.sql");
                 if (File.Exists(tcSrc))
@@ -154,7 +155,7 @@ public static class Ops
             File.WriteAllText(Path.Combine(tmp, "manifest.json"), new JObject
             {
                 ["version"] = 2, ["slot"] = slot, ["at"] = HomeDb.Now(), ["complete"] = true, ["required"] = required, ["optional"] = new JArray("localmedia.json"),
-                ["generation"] = new JObject { ["mode"] = mode, ["epoch"] = epoch, ["max_s"] = maxS, ["schema_columns"] = cols },
+                ["generation"] = new JObject { ["mode"] = mode, ["epoch"] = epoch, ["raw_epoch"] = rawEpoch, ["max_s"] = maxS, ["schema_columns"] = cols },
                 ["tables"] = tables, ["files"] = files
             }.ToString(Formatting.Indented));
             Directory.Move(tmp, fin);          // набор появляется целиком или не появляется
@@ -225,7 +226,10 @@ public static class Ops
                         {
                             using var q5 = c.CreateCommand(); q5.CommandText = "SELECT v FROM kv WHERE k='tl_epoch'";
                             string ep = q5.ExecuteScalar() as string ?? "1";
-                            Chk("generation (epoch) equals manifest", ep == (string)g["epoch"], ep);
+                            string expectedEp = (string)g["raw_epoch"] ?? (string)g["epoch"];
+                            if (g["raw_epoch"] == null && expectedEp != null && expectedEp.Contains(':'))
+                                expectedEp = expectedEp.Substring(expectedEp.IndexOf(':') + 1);
+                            Chk("generation (epoch) equals manifest", ep == expectedEp, ep);
                         }
                     }
                     else if ((long)f["rows"] >= 0)
@@ -443,7 +447,7 @@ public static class KpImport
         var res = new JArray();
         string tok = await KpStore.Token(prof);
         if (tok == null) return res;
-        var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/bookmarks", tok);
+        var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/bookmarks", tok, null, prof);
         if (code != 200) return res;
         var sel = Selected();
         foreach (var f in ((JArray)(JObject.Parse(body)["items"] ?? new JArray())).Children<JObject>())

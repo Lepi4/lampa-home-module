@@ -24,6 +24,9 @@ public static class NetworkProxy
 {
     public static readonly string[] Services = { "tmdb_api", "tmdb_images", "kinopub", "youtube", "jacred" };
     static readonly object gate = new();
+    static bool browserRouteOk;
+    static string browserRouteError;
+    static long browserRouteAt;
     const string Key = "network_proxy_config", Previous = "network_proxy_previous";
     static string InitPath => Path.Combine(Directory.GetCurrentDirectory(), "init.conf");
     static JObject Init() => JObject.Parse(File.ReadAllText(InitPath));
@@ -96,7 +99,10 @@ public static class NetworkProxy
                 ["connections"] = new JArray(((JArray)config["connections"]).Children<JObject>().Select(p => new JObject {
                     ["id"] = p["id"], ["name"] = p["name"], ["url"] = Display((string)p["url"]),
                     ["has_auth"] = !string.IsNullOrEmpty(new Uri((string)p["url"]).UserInfo)
-                })), ["can_rollback"] = !string.IsNullOrEmpty(HomeDb.Get(Previous))
+                })), ["can_rollback"] = !string.IsNullOrEmpty(HomeDb.Get(Previous)),
+                ["browser_route_ok"] = browserRouteOk,
+                ["browser_route_error"] = browserRouteError,
+                ["browser_route_at"] = browserRouteAt
             };
         }
     }
@@ -178,6 +184,7 @@ public static class NetworkProxy
             }};
             bool initChanged = !JToken.DeepEquals(init["tmdb"] ?? new JObject(), tmdb);
             if (!rollback && !initChanged && JToken.DeepEquals(old, next) && !string.IsNullOrEmpty(HomeDb.Get(Key))) {
+                PublishBrowser();
                 var unchanged = PublicState(); unchanged["ok"] = true; unchanged["tmdb_reload"] = false; return unchanged;
             }
             if (initChanged) { init["tmdb"] = tmdb; AtomicInit(init.ToString(Formatting.Indented)); }
@@ -189,7 +196,104 @@ public static class NetworkProxy
                     transaction.Commit();
                 });
             } catch { if (initChanged) AtomicInit(before); throw; }
-            var state = PublicState(); state["ok"] = true; state["tmdb_reload"] = initChanged; return state;
+            PublishBrowser();
+            var state = PublicState(); state["ok"] = true; state["tmdb_reload"] = initChanged;
+            return state;
+        }
+    }
+
+    static string KinopubFallback()
+    {
+        try
+        {
+            string file = Path.Combine(Directory.GetCurrentDirectory(), "database", "kinopub.json");
+            if (File.Exists(file))
+            {
+                string proxy = (string)JObject.Parse(File.ReadAllText(file))["proxy"];
+                if (!string.IsNullOrWhiteSpace(proxy)) return proxy;
+            }
+        }
+        catch { }
+        return Environment.GetEnvironmentVariable("HOME_KP_PROXY") ?? "";
+    }
+
+    // Браузер Кинопаба читает этот файл при каждом запуске. Адрес тот же, что у маршрута kinopub.
+    public static void PublishBrowser()
+    {
+        lock (gate)
+        {
+            long now = HomeDb.Now();
+            try
+            {
+                string url, mode, reason;
+                string raw = HomeDb.Get(Key);
+                if (string.IsNullOrEmpty(raw))
+                {
+                    url = KinopubFallback() ?? "";
+                    mode = string.IsNullOrWhiteSpace(url) ? "direct" : "proxy";
+                    reason = string.IsNullOrWhiteSpace(url) ? "legacy_direct" : "legacy_fallback";
+                }
+                else
+                {
+                    var config = JObject.Parse(raw);
+                    string routeId = (string)config["routes"]?["kinopub"];
+                    if (routeId == "direct")
+                    {
+                        url = "";
+                        mode = "direct";
+                        reason = "configured_direct";
+                    }
+                    else
+                    {
+                        string found = (string)(config["connections"] as JArray)?.Children<JObject>()
+                            .FirstOrDefault(p => (string)p["id"] == routeId)?["url"];
+                        if (string.IsNullOrWhiteSpace(found))
+                        {
+                            browserRouteOk = false;
+                            browserRouteError = "dangling_kinopub_route";
+                            browserRouteAt = now;
+                            return;
+                        }
+                        url = found;
+                        mode = "proxy";
+                        reason = "configured_proxy";
+                    }
+                }
+                string configured = Environment.GetEnvironmentVariable("HOME_KP_PROXY_ROUTE_DIR")?.Trim();
+                const string defaultDir = "/opt/kp-browser/routes";
+                string directory = string.IsNullOrEmpty(configured) ? defaultDir : configured;
+                if (OperatingSystem.IsWindows()) Directory.CreateDirectory(directory);
+                else Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                WriteBrowserRoute(Path.Combine(directory, "route.json"), url, mode, reason);
+                if (directory == defaultDir)
+                    WriteBrowserRoute("/opt/kp-browser/route.json", url, mode, reason);
+                browserRouteOk = true;
+                browserRouteError = null;
+                browserRouteAt = now;
+            }
+            catch (Exception ex)
+            {
+                browserRouteOk = false;
+                browserRouteError = ex.GetType().Name;
+                browserRouteAt = now;
+            }
+        }
+    }
+
+    static void WriteBrowserRoute(string file, string url, string mode, string reason)
+    {
+        string temporary = $"{file}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var writer = new StreamWriter(new FileStream(temporary, options)))
+                writer.Write(new JObject { ["url"] = url ?? "", ["mode"] = mode, ["reason"] = reason }.ToString(Formatting.None));
+            File.Move(temporary, file, overwrite: true);
+        }
+        finally
+        {
+            try { File.Delete(temporary); } catch { }
         }
     }
 }
@@ -232,12 +336,13 @@ public class NetworkProxyController : BaseController
             var body = await Body(); string service = (string)body["service"];
             if (!NetworkProxy.Services.Contains(service)) throw new ArgumentException("invalid_service");
             var config = NetworkProxy.Validate(body, NetworkProxy.Load());
+            if (service == "kinopub")
+                return J(new { ok = false, message = "Прокси KinoPub проверяется при открытии страницы в назначенном Chrome." });
             if (!await probes.WaitAsync(0, HttpContext.RequestAborted)) return J(new { error = "probe_busy" }, 429);
             held = true; string proxy = NetworkProxy.Resolve(config, service);
             string url = service switch {
                 "tmdb_api" => "https://api.themoviedb.org/3/configuration",
                 "tmdb_images" => "https://image.tmdb.org/t/p/w92/8Gxv8gSFCU0XGDykEGv7zR1n2ua.jpg",
-                "kinopub" => "https://api.srvkp.com/v1/user",
                 "youtube" => "https://www.youtube.com/generate_204",
                 _ => "https://jacred.su/api/v2.0/indexers/all/results?query=Matrix"
             };
@@ -265,7 +370,7 @@ public class NetworkProxyController : BaseController
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, HttpContext.RequestAborted);
             int code = (int)response.StatusCode;
             // API 401 proves connectivity without using an account token; it does not prove playback.
-            bool reachable = code is >= 200 and < 400 || code == 401 && service is "tmdb_api" or "kinopub";
+            bool reachable = code is >= 200 and < 400 || code == 401 && service == "tmdb_api";
             return J(new { ok = reachable, status = code, milliseconds = watch.ElapsedMilliseconds,
                 message = reachable ? "Соединение установлено. Проверен доступ к сервису, без запуска видео." : code == 429 ? "Сервис ограничивает запросы (429)." : code == 407 ? "Прокси отклонил логин или пароль (407)." : "Сервис вернул HTTP " + code + "." });
         }

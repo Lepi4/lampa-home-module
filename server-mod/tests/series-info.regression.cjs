@@ -1,0 +1,12 @@
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const s=fs.readFileSync(path.join(process.env.HOME_MEDIA_SOURCE||path.join(__dirname,'../HomeMedia'),'cardplus.js'),'utf8');
+const begin=s.indexOf('  function seriesFacts('),end=s.indexOf('\n  function hookSeriesInfo',begin),ctx={};vm.createContext(ctx);vm.runInContext(s.slice(begin,end),ctx);
+const movie=(seasons=1)=>({number_of_seasons:seasons,number_of_episodes:seasons*8,seasons:Array.from({length:seasons},(_,i)=>({season_number:i+1,episode_count:8,air_date:'2026-01-01'})),status:'Returning Series'});
+const detail=n=>({episodes:Array.from({length:8},(_,i)=>({episode_number:i+1,air_date:i<n?'2026-10-01':'2026-11-01'}))});
+test('one season: aired out of planned and total',()=>assert.equal(ctx.seriesFacts(movie(),detail(4),'2026-10-28').main,'Сезонов: 1 · Серии: 4 из 8 (8)'));
+test('two seasons: counts belong to the last season',()=>assert.equal(ctx.seriesFacts(movie(2),detail(7),'2026-10-28').main,'Сезонов: 2 · Серии: 7 из 8 (16)'));
+test('special episodes do not replace the latest ordinary season',()=>{const m=movie(2);m.seasons.push({season_number:0,episode_count:99});assert.equal(ctx.seriesFacts(m,detail(7),'2026-10-28').season,2);});
+test('future dates are not counted as already aired',()=>assert.match(ctx.seriesFacts(movie(),detail(0),'2026-10-28').main,/Серии: 0 из 8/));
+test('the next date and ongoing status are shown together',()=>{const m=movie();m.next_episode_to_air={air_date:'2026-11-05'};assert.equal(ctx.seriesFacts(m,detail(4),'2026-10-28').schedule,'Следующая серия: 05.11.2026 · Статус: В эфире');});
+test('ended show has its status without an invented next date',()=>{const m=movie();m.status='Ended';assert.equal(ctx.seriesFacts(m,detail(8),'2026-10-28').schedule,'Статус: Закончен');});
+test('unknown counts and date remain unknown',()=>assert.match(ctx.seriesFacts({name:'Unknown',status:'Returning Series'},null,'2026-10-28').main,/Серии: \? из \? \(\?\)/));

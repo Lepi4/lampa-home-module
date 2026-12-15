@@ -1,7 +1,8 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'../HomeMedia/ServiceUi.cs'),'utf8');
 const start=source.indexOf('string script = @"')+'string script = @"'.length;
-const end=source.indexOf('".Replace("__PREFIX__"',start);
+const end=source.indexOf('".Replace("__BASE__"',start);
+assert.ok(end > start, 'proxy script boundary is missing');
 const prefix='/home/services/channel-manager/';
 const html=source.slice(start,end).replace(/""/g,'"').replaceAll('__PREFIX__',prefix).replaceAll('__BASE__',JSON.stringify(prefix));
 const code=html.slice(html.indexOf('<script>')+8,html.lastIndexOf('</script>'));

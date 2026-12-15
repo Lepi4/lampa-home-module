@@ -4,6 +4,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Shared;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -56,19 +57,93 @@ public static class LastPlayStore
 
     // true — запись применена; false — отвергнута (запоздала относительно сброса просмотра или ручного удаления) либо старше уже сохранённой
     static string EventOf(JObject o) => o?["event"]?.Type == JTokenType.String ? (string)o["event"] : null;
+    static readonly System.Text.RegularExpressions.Regex TvIdRx = new(@"^tv-(\d+)-s(\d+)e(\d+)$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    static (int season, int ep) ParseTvSe(string id)
+    {
+        if (string.IsNullOrEmpty(id)) return (-1, -1);
+        var m = TvIdRx.Match(id);
+        return m.Success && int.TryParse(m.Groups[2].Value, out int s) && int.TryParse(m.Groups[3].Value, out int e) ? (s, e) : (-1, -1);
+    }
+
+    static void ApplyRowToRec(JObject rec, TlV2.Row row, int season = -1, int ep = -1)
+    {
+        rec["hash"] = row.H; rec["pos"] = row.T; rec["dur"] = row.D; rec["at"] = row.U;
+        rec["event"] = row.Event; rec["id"] = row.Id; rec["s"] = row.S;
+        rec["done"] = row.Op == "completed" || (row.D > 0 && KpUnified.IsDone(row.T, row.D, row.P));
+        if (season >= 0 && ep >= 0) { rec["season"] = season; rec["ep"] = ep; }
+    }
+
+    static (TlV2.Row row, int season, int ep)? FindAdvancedTvEpisode(Microsoft.Data.Sqlite.SqliteConnection c, string card, JObject rec, TlV2.Row baseRow, bool strictNewer)
+    {
+        string src = (string)rec["src"];
+        if ((src != "kinopub" && src != "lift") || !card.EndsWith("_tv")) return null;
+        if (!long.TryParse(card.Substring(0, card.Length - 3), out long tmdb) || tmdb <= 0) return null;
+        var (recS, recE) = ParseTvSe((string)rec["id"] ?? baseRow?.Id);
+        long baseU = baseRow?.U ?? ((long?)rec["at"] ?? 0);
+        string baseEv = baseRow?.Event ?? EventOf(rec);
+        var q = HomeDb.Query(c,
+            "SELECT h,c,t,d,p,u,s,id,event,session,op FROM timeline WHERE profile_id=@profile AND id GLOB @glob AND op IS NOT 'reset' AND (event IS NULL OR event NOT LIKE '9:%') ORDER BY u DESC, s DESC, h ASC",
+            ("@glob", $"tv-{tmdb}-s*e*"));
+        var cands = new List<(TlV2.Row row, int season, int ep)>();
+        foreach (var raw in q)
+        {
+            var r = TlV2.Read(raw);
+            int cmp = TlV2.CmpPair(r.U, r.Event, baseU, baseEv);
+            if (strictNewer ? cmp <= 0 : cmp < 0) continue;
+            var (cs, ce) = ParseTvSe(r.Id);
+            if (cs < 0) continue;
+            if ((r.Event ?? "").StartsWith("manual:") && (cs < recS || (cs == recS && ce <= recE))) continue;
+            cands.Add((r, cs, ce));
+        }
+        if (cands.Count == 0) return null;
+        long maxU = cands.Max(x => x.row.U);
+        return cands
+            .Where(x => maxU - x.row.U <= 5000)
+            .OrderByDescending(x => x.season)
+            .ThenByDescending(x => x.ep)
+            .ThenByDescending(x => x.row.U)
+            .ThenByDescending(x => x.row.S)
+            .ThenBy(x => x.row.H, StringComparer.Ordinal)
+            .First();
+    }
+
+    public static void TryAdvanceStored(Microsoft.Data.Sqlite.SqliteConnection c, TlV2.Row n)
+    {
+        if (string.IsNullOrEmpty(n.C) || !n.C.EndsWith("_tv") || string.IsNullOrEmpty(n.Id)) return;
+        if ((n.Event ?? "").StartsWith("9:")) return;
+        var q = HomeDb.Query(c, "SELECT j FROM lastplay WHERE profile_id=@profile AND card=@k", ("@k", n.C));
+        if (q.Count == 0) return;
+        JObject rec;
+        try { rec = JObject.Parse((string)q[0][0]); } catch { return; }
+        if ((string)rec["src"] is not ("kinopub" or "lift")) return;
+        var (recS, recE) = ParseTvSe((string)rec["id"]);
+        var (ns, ne) = ParseTvSe(n.Id);
+        if (ns < 0) return;
+        if ((n.Event ?? "").StartsWith("manual:") && (ns < recS || (ns == recS && ne <= recE))) return;
+        long recAt = (long?)rec["at"] ?? 0;
+        if (TlV2.CmpPair(n.U, n.Event, recAt, EventOf(rec)) < 0) return;
+        if (n.U - recAt <= 5000 && (ns < recS || (ns == recS && ne < recE))) return;
+        if (n.H == (string)rec["hash"] && n.Id == (string)rec["id"]) return;
+        ApplyRowToRec(rec, n, ns, ne);
+        HomeDb.Exec(c, "UPDATE lastplay SET j=@j,at=@a WHERE profile_id=@profile AND card=@k",
+            ("@k", n.C), ("@j", rec.ToString(Formatting.None)), ("@a", n.U));
+    }
 
     public static JObject GetForRead(string card)
     {
         return HomeDb.With(c => {
             var rec=Get(card);
             if(rec==null)return null;
-            var row=TlV2.Get(c,(string)rec["hash"]??"");
-            if(row==null || (row.C!=card && TlV2.CardFromIdentity(row.Id)!=card))return rec;
-            if(TlV2.CmpPair(row.U,row.Event,(long?)rec["at"]??0,EventOf(rec))<0)return rec;
-            if(row.Op=="reset")return null;
-            rec["pos"]=row.T;rec["dur"]=row.D;rec["at"]=row.U;
-            rec["event"]=row.Event;rec["id"]=row.Id;rec["s"]=row.S;
-            rec["done"]=row.Op=="completed" || (row.D>0 && KpUnified.IsDone(row.T,row.D,row.P));
+            string recId=(string)rec["id"];
+            var row=!string.IsNullOrEmpty(recId)?TlV2.Resolve(c,recId,(string)rec["hash"]??"",card):TlV2.Get(c,(string)rec["hash"]??"");
+            bool validCur=row!=null&&(row.C==card||TlV2.CardFromIdentity(row.Id)==card)&&TlV2.CmpPair(row.U,row.Event,(long?)rec["at"]??0,EventOf(rec))>=0;
+            var curRow=validCur?row:null;
+            bool curWasReset=curRow?.Op=="reset";
+            if(curRow!=null&&!curWasReset) ApplyRowToRec(rec,curRow);
+            var adv=FindAdvancedTvEpisode(c,card,rec,curRow,curWasReset);
+            if(adv!=null) ApplyRowToRec(rec,adv.Value.row,adv.Value.season,adv.Value.ep);
+            else if(curWasReset) return null;
             return rec;
         });
     }
@@ -115,7 +190,11 @@ public static class LastPlayStore
     {
         Ensure();
         return HomeDb.With(c => {
-            var rows = HomeDb.Query(c,"SELECT card,j FROM lastplay WHERE profile_id=@profile AND json_extract(j,'$.hash')=@h",("@h",n.H));
+            var rows = HomeDb.Query(c,
+                "SELECT card,j FROM lastplay WHERE profile_id=@profile AND (@c='' OR card=@c) " +
+                "AND (json_extract(j,'$.hash')=@h OR (@id IS NOT NULL AND json_extract(j,'$.id')=@id) " +
+                "OR (@profiles=1 AND @id IS NOT NULL AND json_extract(j,'$.hash') IN (SELECT hash FROM progress_aliases WHERE profile_id=@profile AND id=@id)))",
+                ("@h",n.H),("@c",n.C ?? ""),("@id",n.Id),("@profiles",Profiles.Enabled ? 1 : 0));
             int deleted = 0;
             foreach(var row in rows) {
                 var old = JObject.Parse((string)row[1]);
@@ -123,6 +202,19 @@ public static class LastPlayStore
                     deleted += HomeDb.Exec(c,"DELETE FROM lastplay WHERE profile_id=@profile AND card=@k",("@k",row[0]));
             }
             return deleted;
+        });
+    }
+
+    public static void ResetMovieAccepted(TlV2.Row reset)
+    {
+        Ensure();
+        HomeDb.With(c =>
+        {
+            var old = Get(reset.C);
+            if (old != null && TlV2.CmpPair(reset.U, reset.Event, (long?)old["at"] ?? 0, EventOf(old)) >= 0)
+                HomeDb.Exec(c, "DELETE FROM lastplay WHERE profile_id=@profile AND card=@k", ("@k", reset.C));
+            HomeDb.Exec(c, @"INSERT INTO lastplay_gone(profile_id,card,at) VALUES(@profile,@k,@a)
+                ON CONFLICT(profile_id,card) DO UPDATE SET at=MAX(at,@a)", ("@k", reset.C), ("@a", reset.U));
         });
     }
 
@@ -243,8 +335,8 @@ public class LastPlayController : BaseController
     [Route("home/lastplay/delete")]
     public ActionResult Delete(string card = null, string sbx = null)
     {
+        if (!Guard.Ok(Request)) return Json(new { error = "forbidden" }, 403);
         if (string.IsNullOrEmpty(card) || !keyRx.IsMatch(card)) return Json(new { error = "bad_card" }, 400);
-        if (!string.IsNullOrEmpty(sbx) && !Guard.Ok(Request)) return Json(new { error = "forbidden" }, 403);
         IDisposable sb;
         try { sb = HomeDb.Enter(sbx); } catch { return Json(new { error = "no sandbox" }, 404); }
         using var _sb = sb;

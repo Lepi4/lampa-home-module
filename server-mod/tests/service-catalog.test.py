@@ -1,6 +1,6 @@
 import importlib.util,pathlib,tempfile,unittest,hashlib,json,io,types,sys,zipfile,tarfile
 from unittest.mock import patch
-ROOT=pathlib.Path(__file__).resolve().parents[2];sys.path.insert(0,str(ROOT/'deploy'));import service_catalog as catalog
+ROOT=pathlib.Path(__file__).resolve().parents[2];sys.path.insert(0,str(ROOT/'scripts'));import service_catalog as catalog
 
 class Catalog(unittest.TestCase):
  def setUp(self):

@@ -586,6 +586,18 @@ class ShellHost(private val a: MainActivity) : McHostApi {
 
         @JavascriptInterface fun deviceName(): String = Build.MODEL ?: "Android"
 
+        // То, что watch.kino кладёт в профиль: модель, выпуск Android, Build ID и ANDROID_ID.
+        @JavascriptInterface fun deviceFacts(): String {
+            val id = Settings.Secure.getString(a.contentResolver, Settings.Secure.ANDROID_ID) ?: ""
+            val model = (Build.MODEL ?: "").replace("\n", "").replace("\r", "").replace("\u00a0", "")
+            return JSONObject()
+                .put("model", model)
+                .put("release", Build.VERSION.RELEASE ?: "")
+                .put("build", Build.ID ?: "")
+                .put("android_id", id.uppercase())
+                .toString()
+        }
+
         // Префиксы /24 всех текущих IPv4, не только активной сети: на первом запуске activeNetwork часто ещё пуст.
         private fun lanPrefixes(): LinkedHashSet<String> {
             val prefixes = LinkedHashSet<String>()

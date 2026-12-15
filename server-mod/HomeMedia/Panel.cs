@@ -63,7 +63,8 @@ public static class DeviceStore
     {
         return HomeDb.With(c =>
         {
-            var q = HomeDb.Query(c, "SELECT cfg FROM devices WHERE id=@i", ("@i", dev));
+            var q = HomeDb.Query(c, "SELECT cfg, seen FROM devices WHERE id=@i", ("@i", dev));
+            long prevSeen = q.Count > 0 ? Convert.ToInt64(q[0][1] is DBNull ? 0 : q[0][1]) : 0;
             JObject cfg = q.Count > 0 ? JObject.Parse((string)q[0][0] ?? "{}") : new JObject();
             JObject initObj = null;
             if (!string.IsNullOrEmpty(init)) try { initObj = JObject.Parse(init); } catch { }
@@ -82,7 +83,14 @@ public static class DeviceStore
                                       ELSE json_set(COALESCE(devices.cfg,'{}'),'$.version',@ver) END",
                 ("@i", dev), ("@n", name ?? ""), ("@s", HomeDb.Now()), ("@c", cfg.ToString(Formatting.None)), ("@ver", string.IsNullOrEmpty(ver) ? null : ver));
             var q2 = HomeDb.Query(c, "SELECT cfg FROM devices WHERE id=@i", ("@i", dev));
-            return q2.Count > 0 ? JObject.Parse((string)q2[0][0] ?? "{}") : cfg;
+            var ready = q2.Count > 0 ? JObject.Parse((string)q2[0][0] ?? "{}") : cfg;
+            bool woke = prevSeen <= 0 || HomeDb.Now() - prevSeen > 15 * 60 * 1000;
+            if (woke && !KpBrowser.ManagedCapture)
+            {
+                string prof = (string)ready["kpprof"];
+                if (!string.IsNullOrEmpty(prof)) KpBridge.BoxOn(prof);
+            }
+            return ready;
         });
     }
 
@@ -119,6 +127,24 @@ public static class DeviceStore
                 HomeDb.Exec(c, "UPDATE devices SET cfg=json_set(COALESCE(cfg,'{}'), '$.display_name', @v) WHERE id=@i",
                     ("@v", name.Length > 200 ? name.Substring(0, 200) : name), ("@i", dev));
             return true;
+        });
+    }
+
+    // Приставка шлёт hello раз в минуту, пока Лампа открыта. Четверть часа без hello — устройство выключено.
+    public static List<string> AwakeKpProfiles(long withinMs = 15 * 60 * 1000)
+    {
+        long now = HomeDb.Now();
+        return HomeDb.With(c =>
+        {
+            var names = new HashSet<string>();
+            foreach (var r in HomeDb.Query(c, "SELECT seen, cfg FROM devices"))
+            {
+                long seen = Convert.ToInt64(r[0] is DBNull ? 0 : r[0]);
+                if (seen <= 0 || now - seen > withinMs) continue;
+                string prof = (string)JObject.Parse((string)r[1] ?? "{}")["kpprof"];
+                if (!string.IsNullOrEmpty(prof)) names.Add(prof);
+            }
+            return names.ToList();
         });
     }
 
@@ -234,7 +260,7 @@ public class PanelController : BaseController
         {
             id = pr.Name,
             label = (string)pr.Value["label"],
-            authorized = !string.IsNullOrEmpty((string)pr.Value["access_token"]),
+            authorized = KpStore.HasToken(pr.Name),
             maxh = pr.Name == "uhd" ? 2160 : 1080
         });
         string name = HomeDb.Get("server_name");
@@ -320,6 +346,7 @@ public class PanelController : BaseController
                 }
         }
         catch (Exception ex) { return Json(new { results = all, error = ex.GetType().Name + ": " + ex.Message }); }
+        await Availability.Filter(all, "movie", null, KpStore.ResolveProfile(Request.Headers["X-KP-Profile"].FirstOrDefault() ?? Request.Query["profile"].FirstOrDefault()), 800, strict: false);
         return Json(new { results = all });
     }
 
@@ -359,7 +386,21 @@ public class PanelController : BaseController
         if (q.Length < 2 || q.Length > 100) return Json(new { results = new JArray(), next_page = (int?)null });
         var results = new JArray();
         var seen = new HashSet<string>();
+        var profile = KpStore.ResolveProfile(Request.Headers["X-KP-Profile"].FirstOrDefault() ?? Request.Query["profile"].FirstOrDefault());
         int cursor = page, maxPage = 500, scanned = 0;
+        bool wantLift = page == 1 && (category == "movie" || category == "tv") && ProfileLibrary.LiftOnlyAllowed()
+            && HomeDb.Get("module_lift") == "1" && ProfilePolicy.SourceEnabled("lift") && LiftRuntime.IsConfigured
+            && minr <= 0 && (string.IsNullOrEmpty(country) || country == "all" || country == "any");
+        Task<JObject> liftTask = wantLift ? Task.Run(async () =>
+        {
+            try
+            {
+                using var lcts = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted);
+                lcts.CancelAfter(3500);
+                return await LiftRuntime.Client.Search(q, lcts.Token);
+            }
+            catch { return null; }
+        }) : Task.FromResult<JObject>(null);
         try
         {
             while (scanned < 3 && cursor <= maxPage && results.Count < 24)
@@ -388,6 +429,46 @@ public class PanelController : BaseController
                     results.Add(item);
                 }
                 cursor++; scanned++;
+            }
+            if (media != "person") await Availability.Filter(results, media, null, profile, 800, strict: false);
+            if (wantLift)
+            {
+                try
+                {
+                    var rawLift = await liftTask;
+                    if (rawLift?["items"] is JArray liftItems && liftItems.Count > 0)
+                    {
+                        var matchedIds = LiftBindings.GetMatchedItemIds();
+                        var tmdbInfos = results.OfType<JObject>().Select(c =>
+                        {
+                            string ru = ((string)(media == "tv" ? c["name"] : c["title"]) ?? "").Trim();
+                            string orig = ((string)(media == "tv" ? c["original_name"] : c["original_title"]) ?? "").Trim();
+                            string d = (string)(media == "tv" ? c["first_air_date"] : c["release_date"]) ?? "";
+                            int yr = d.Length >= 4 && int.TryParse(d.Substring(0, 4), out int py) ? py : 0;
+                            return (ru, orig, yr);
+                        }).ToList();
+                        var freshLift = new List<JObject>();
+                        int added = 0;
+                        foreach (var rawItem in liftItems.OfType<JObject>())
+                        {
+                            if (added >= 5) break;
+                            long lid = (long?)rawItem["id"] ?? 0;
+                            if (lid <= 0 || matchedIds.Contains(lid) || !seen.Add("lf:" + lid)) continue;
+                            string lname = ((string)rawItem["name"] ?? "").Trim();
+                            int lyr = (int?)rawItem["year"] ?? 0;
+                            if ((from > 0 || to > 0) && (lyr <= 0 || (from > 0 && lyr < from) || (to > 0 && lyr > to))) continue;
+                            if (string.IsNullOrEmpty(lname) || LiftMatcher.ScoreCandidate(new[] { lname }, lyr, media, rawItem) < 0) continue;
+                            if (tmdbInfos.Any(t => LiftMatcher.ScoreCandidate(new[] { t.ru, t.orig }, t.yr, media, rawItem) >= 60)) continue;
+                            var card = LiftMatcher.LiftOnlyCard(rawItem, media);
+                            if (card == null || !Availability.HasRu(card)) continue;
+                            if (lyr >= DateTime.UtcNow.Year - 1) freshLift.Add(card);
+                            results.Add(card);
+                            added++;
+                        }
+                        if (freshLift.Count > 0) LiftOnlyStore.PutRange(freshLift);
+                    }
+                }
+                catch { }
             }
             return Json(new { results, next_page = cursor <= maxPage ? (int?)cursor : null, scanned_pages = scanned });
         }
@@ -460,35 +541,20 @@ public class PanelController : BaseController
         catch (Exception ex) { return Json(new { url = cur, ok = false, error = ex.GetType().Name }); }
     }
 
-    // Остаток подписки kino.pub профиля: {has:false} — аккаунта нет (ничего не показываем); {has:true, days:N, expired:bool}
-    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime at, JObject val)> subCache = new();
-
-    [HttpGet, AllowAnonymous]
-    [Route("home/kp/sub")]
-    public async Task<ActionResult> KpSub(string profile = "main")
+    [HttpGet, AllowAnonymous, Route("home/kp/sub")]
+    public ActionResult KpSub()
     {
-        profile = string.IsNullOrEmpty(profile) ? "main" : profile;
-        if (!KpStore.HasToken(profile)) return Json(new { has = false });
-        if (subCache.TryGetValue(profile, out var c) && DateTime.UtcNow - c.at < TimeSpan.FromMinutes(30)) return Json(c.val);
-        try
-        {
-            string tok = await KpStore.Token(profile);
-            if (tok == null) return Json(new { has = false });
-            var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/user", tok);
-            if (code != 200) return Json(new { has = false });
-            var sub = JObject.Parse(body)["user"]?["subscription"];
-            if (sub == null) return Json(new { has = false });
-            double d = (double?)sub["days"] ?? 0;
-            long end = (long?)sub["end_time"] ?? 0;
-            if (end > 0) d = (end - DateTimeOffset.UtcNow.ToUnixTimeSeconds()) / 86400.0;
-            bool active = (bool?)sub["active"] ?? d > 0;
-            var val = new JObject { ["has"] = true, ["days"] = active ? Math.Max(0, (int)Math.Ceiling(d)) : 0, ["expired"] = !active || d <= 0 };
-            subCache[profile] = (DateTime.UtcNow, val);
-            return Json(val);
-        }
-        catch { return Json(new { has = false }); }
+        Response.Headers["Cache-Control"] = "no-store";
+        var owner = Profiles.Current;
+        if (!KpBrowser.ManagedCapture || owner == null || owner.Child || !DeviceStore.ValidId(owner.Device))
+            return Json(new { has = false });
+        var binding = KpBrowser.CaptureBinding(owner.Device);
+        if (binding == null) return Json(new { has = false, state = "unassigned" });
+        string state = KpBrowser.CaptureState(binding);
+        int? days = state == "active" ? binding.SubscriptionDays : null;
+        long freshForMs = state == "active" ? Math.Max(0, binding.Observed + KpBrowser.CaptureFreshMs - HomeDb.Now()) : 0;
+        return Json(new { has = days.HasValue, state, days, expired = days == 0, fresh_for_ms = freshForMs });
     }
-
     // состав главного экрана оболочки: ряды (порядок и адреса данных), переключаемые ряды по настройкам устройства
     [HttpGet, AllowAnonymous]
     [Route("home/shell/config")]
@@ -545,13 +611,17 @@ public class PanelController : BaseController
             profile = prof,
             toggles = new { youtube = On("mc_yt", true) && ProfilePolicy.SourceEnabled("youtube"), wrestling = On("mc_wr", true), music = On("mc_ym", false), sources = On("mc_src", true) },
             dev = cfg,
-            server = new { id = ServerId(), time = DateTime.UtcNow }
+            server = new { id = ServerId(), time = DateTime.UtcNow, lists = KpBridge.ListsAt() }
         });
     }
 
     static JObject Row(string id, string title, string url, string style) => new JObject { ["id"] = id, ["title"] = title, ["url"] = url, ["style"] = style };
 
     // ----- устройства -----
+    [HttpGet, AllowAnonymous]
+    [Route("home/kp/lists")]
+    public ActionResult KpLists() => Json(new { at = KpBridge.ListsAt() });
+
     [HttpGet, AllowAnonymous]
     [Route("home/dev/hello")]
     public ActionResult DevHello(string dev = null, string name = null, string init = null)
@@ -585,6 +655,7 @@ public class PanelController : BaseController
         if(!Guard.Ok(Request))return Json(new{error="forbidden"},403);
         if(Profiles.Enabled&&Profiles.Current?.Admin!=true&&(Profiles.Current?.Device!=dev||k=="viewer"))return Json(new{error="device_forbidden"},403);
         if (!DeviceStore.ValidId(dev) || k == null || !DeviceStore.Keys.Contains(k)) return Json(new { error = "bad" }, 400);
+        if (k == "kpprof" && !string.IsNullOrEmpty(v) && !KpStore.CanUse(v, dev)) return Json(new { error = "locked" }, 409);
         DeviceStore.Set(dev, k, v);
         return Json(new { ok = true });
     }
@@ -721,12 +792,19 @@ public class PanelController : BaseController
         var profiles = (JObject)(o["profiles"] ??= new JObject());
         string id;
         do { id = "p" + Guid.NewGuid().ToString("N").Substring(0, 6); } while (profiles[id] != null);
-        profiles[id] = new JObject
-        {
-            ["label"] = label, ["device_title"] = "Kodi " + label, ["device_hardware"] = "x86_64", ["device_software"] = "Kodi 21.2", ["preset"] = preset
-        };
+        var created = new JObject { ["label"] = label, ["preset"] = preset };
+        profiles[id] = created;
         KpStore.Write(o);
         return Json(new { ok = true, id, label });
+    }
+
+    [HttpGet, HttpPost, AllowAnonymous]
+    [Route("home/kp/profile/model")]
+    public ActionResult KpProfileModel(string profile = null, string model = null)
+    {
+        if (!Guard.Ok(Request)) return Json(new { error = "forbidden" }, 403);
+        if (KpStore.Profile(KpStore.Load(), profile) == null) return Json(new { error = "unknown" }, 404);
+        return Json(new { error = "device_locked" }, 409);
     }
 
     [HttpGet, HttpPost, AllowAnonymous]

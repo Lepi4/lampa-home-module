@@ -20,10 +20,12 @@ object LiftVp9Support {
         return format.id in ids && hardwareDecoderSupports(format.codecs.orEmpty(),format.width,format.height,format.frameRate)
     }
     fun videoOverride(tracks: Tracks, descriptor: String, maxHeight: Int = 0): TrackSelectionOverride? {
-        return tracks.groups.filter { it.type==C.TRACK_TYPE_VIDEO }.mapNotNull { group ->
-            val indices=(0 until group.length).filter { group.isTrackSupported(it) && allowed(group.getTrackFormat(it),descriptor,maxHeight) }
-            if(indices.isEmpty())null else TrackSelectionOverride(group.mediaTrackGroup,indices)
-        }.maxByOrNull { o -> o.trackIndices.maxOf { o.mediaTrackGroup.getFormat(it).width } }
+        return tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }.mapNotNull { group ->
+            val best = (0 until group.length)
+                .filter { group.isTrackSupported(it) && allowed(group.getTrackFormat(it), descriptor, maxHeight) }
+                .maxByOrNull { group.getTrackFormat(it).width }
+            if (best == null) null else TrackSelectionOverride(group.mediaTrackGroup, listOf(best))
+        }.maxByOrNull { o -> o.mediaTrackGroup.getFormat(o.trackIndices[0]).width }
     }
     fun hardwareVp9Selector(): MediaCodecSelector = MediaCodecSelector { mime, secure, tunnel ->
         if(mime.startsWith("video/") && mime!=MimeTypes.VIDEO_VP9) emptyList()

@@ -12,6 +12,7 @@ const controller = read('ProfilesController.cs');
 
 assert.ok(modInit.includes('requestedPath == "/home/admin/session"'), 'session route is not public');
 assert.ok(!modInit.includes('requestedPath.StartsWith("/home/admin/") && !publicProfileRoute'), 'broad admin route leaked');
+assert.ok(modInit.includes('adminWriteRoute'), 'admin write middleware layer missing');
 assert.ok(panel.includes('Profiles.BrowserDevice(HttpContext)'), 'browser session does not use the stable browser device');
 assert.ok(panel.includes('var current = Profiles.FromRequest(HttpContext);'), 'browser session does not validate the current session');
 assert.ok(panel.includes('current != null) return current.Admin'), 'non-admin sessions are not rejected');

@@ -66,6 +66,16 @@ WHERE profile_id=@profile AND rev>hidden_rev ORDER BY at DESC,identity DESC"))
                 value=new JObject{["id"]=id,["video_id"]=id,["provider"]="youtube",["title"]=meta?["title"]??(string)row[3],
                     ["channel_id"]=meta?["channel_id"],["age_limit"]=meta?["age_limit"],["thumb"]="https://i.ytimg.com/vi/"+id+"/hqdefault.jpg"};
             }
+            else if(Regex.Match(card,@"^lf(\d+)_(tv|movie)$") is{Success:true}lfMatch)
+            {
+                if(Profiles.Current?.Child!=true)
+                {
+                    long lid=long.Parse(lfMatch.Groups[1].Value);
+                    string lfMedia=lfMatch.Groups[2].Value;
+                    value=LiftOnlyStore.List(lfMedia).FirstOrDefault(x=>(long?)x["lift_id"]==lid)
+                        ??new JObject{["id"]="lf_"+lid,["lift_only"]=true,["lift_id"]=lid,["lf_has"]=true,["source"]="lift",["media_type"]=lfMedia,[lfMedia=="tv"?"name":"title"]=string.IsNullOrEmpty((string)row[3])?$"Lift #{lid}":(string)row[3],["img"]=""};
+                }
+            }
             else
             {
                 var match=Regex.Match(card,@"^(\d+)_(tv|movie)$");
@@ -76,7 +86,7 @@ WHERE profile_id=@profile AND rev>hidden_rev ORDER BY at DESC,identity DESC"))
             if(kept<=skip)continue;
             if(cards.Count>=limit){more=true;break;}
             value=(JObject)value.DeepClone();value["history_card"]=card;value["history_identity"]=identity;value["watch_at"]=Convert.ToInt64(row[4]);
-            var episode=Regex.Match(identity??"",@"^tv-\d+-s(\d+)e(\d+)$");
+            var episode=Regex.Match(identity??"",@"^tv-(?:lf)?\d+-s(\d+)e(\d+)$");
             if(episode.Success)value["history_episode"]=$"Сезон {episode.Groups[1].Value} · серия {episode.Groups[2].Value}";
             cards.Add(value);
         }
@@ -107,7 +117,7 @@ public class HistoryController:BaseController
         using var reader=new System.IO.StreamReader(Request.Body);string body=await reader.ReadToEndAsync();
         if(body.Length>1000)return Json(new{error="too_big"},413);
         string card;try{card=(string)JObject.Parse(body)["card"];}catch{return Json(new{error="bad_json"},400);}
-        if(!Regex.IsMatch(card??"",@"^(\d+_(movie|tv)|yt_[A-Za-z0-9_-]{11})$"))return Json(new{error="bad_card"},400);
+        if(!Regex.IsMatch(card??"",@"^((?:lf)?\d+_(movie|tv)|yt_[A-Za-z0-9_-]{11})$"))return Json(new{error="bad_card"},400);
         HistoryStore.Hide(card);return Json(new{ok=true});
     }
     [HttpPost,AllowAnonymous,Route("home/history/clear")]

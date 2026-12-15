@@ -9,3 +9,27 @@ function fixture(files){
 }
 test('restored URL uses current TorrServer and original file ID',()=>{const x=fixture([{id:7,path:'Episode1.mkv'}]);x.run();assert.match(x.played.url,/^http:\/\/new-torrserver:8090\/stream\?/);assert.equal(new URL(x.played.url).searchParams.get('index'),'7');assert.equal(JSON.parse(x.played.tl_meta)[0].r.url,x.played.url)});
 test('missing file cannot silently switch to index zero',()=>{const x=fixture([{id:0,path:'Other.mkv'}]);x.run();assert.equal(x.played,undefined);assert.ok(x.failed)});
+
+test('both Android bridges route a TorrServer URL with link as its first query parameter', () => {
+ const source = fs.readFileSync(root + '/kinopub.js', 'utf8');
+ const start = source.indexOf('    function isTorrServerStream(');
+ const end = source.indexOf('    } catch (eW) {}', start) + '    } catch (eW) {}'.length;
+ const preferences = [];
+ const AndroidJS = { openPlayer() {} };
+ const Lampa = { Android: { openPlayer() {} }, Storage: {
+  field() {}, get(name) { preferences.push(name); return 'inner'; }
+ } };
+ vm.runInNewContext(source.slice(start, end), {
+  AndroidJS, window: { AndroidJS }, Lampa, androidBridge: () => true, setInterval() {}
+ });
+ preferences.length = 0;
+ for (const [url, expected] of [
+  ['http://fixture/stream?link=abc&index=1', 'player_torrent'],
+  ['http://fixture/stream/file.mp4?index=1&link=abc', 'player_torrent'],
+  ['http://fixture/stream?index=1#fragment&link=abc', 'player']
+ ]) {
+  Lampa.Android.openPlayer(url, {});
+  AndroidJS.openPlayer(url, '{}');
+  assert.deepEqual(preferences.splice(0), [expected, expected]);
+ }
+});

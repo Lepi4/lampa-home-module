@@ -10,8 +10,8 @@
 
   // ---------- настройки на стороне плагина (качество) ----------
   function prefs() {
-    try { return $.extend({ quality: 'auto', profile: 'main', viaServer: true }, JSON.parse(localStorage.getItem(PREF_KEY) || '{}')); }
-    catch (e) { return { quality: 'auto', profile: 'main', viaServer: true }; }
+    try { return $.extend({ quality: 'auto', profile: 'main', viaServer: true, ac3: false }, JSON.parse(localStorage.getItem(PREF_KEY) || '{}')); }
+    catch (e) { return { quality: 'auto', profile: 'main', viaServer: true, ac3: false }; }
   }
   function setPref(k, v) {
     var p = prefs();
@@ -39,13 +39,48 @@
   // ---------- сеть ----------
   function hdr() { return { 'X-KP-Profile': prefs().profile }; }
 
-  function get(path, ok, fail) {
-    if(window.HomeUser&&/^watching\/(toggle|marktime)\?/.test(path)){if(ok)setTimeout(function(){ok({local:true});},0);return;}
-    if(window.HomeUser&&/^watching\/togglewatchlist\?/.test(path)){
-      var c=currentCard;if(!c||!c.id){if(fail)fail();return;}
-      var media=cardMedia(c);$.ajax({url:BASE+'/kp/watchlist/toggle?type='+media+'&tmdb='+c.id,dataType:'json',success:ok,error:fail});return;
+  function get(path, ok, fail, timeout, stillNeeded, waitBudget, cancelToken) {
+    var started = Date.now();
+    var catalogue = /^items\/\d+(?:\?|$)/.test(path);
+    var activity = catalogue && Lampa.Activity && Lampa.Activity.active();
+    var owner = catalogue && (window.HomeUser && window.HomeUser.owner);
+    var activeXhr = null;
+    var pollTimer = null;
+    if (cancelToken && typeof cancelToken.onCancel === 'function') {
+      cancelToken.onCancel(function () {
+        if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
+        if (activeXhr) { try { activeXhr.abort(); } catch (e) {} activeXhr = null; }
+      });
     }
-    $.ajax({ url: API + path, dataType: 'json', timeout: 30000, cache: false, headers: hdr(), success: ok, error: function (x) { if (fail) fail(x); } });
+    function needed() {
+      if (cancelToken && cancelToken.cancelled) return false;
+      if (stillNeeded && !stillNeeded()) return false;
+      if (catalogue && owner !== (window.HomeUser && window.HomeUser.owner)) return false;
+      if (stillNeeded) return true;
+      var now = activity && Lampa.Activity.active();
+      return !activity || (now && now.activity === activity.activity);
+    }
+    var polls = 0;
+    function request() {
+      if (!needed()) return;
+      activeXhr = $.ajax({
+        url: API + path, dataType: 'json', timeout: timeout || 60000, cache: false, headers: hdr(),
+        success: function (data, status, xhr) {
+          activeXhr = null;
+          if (!needed()) return;
+          if (catalogue && ((xhr && xhr.status === 202 && data && data.pending) || (data && data.pending === true && !data.item))) {
+            polls++;
+            if (polls < 35 && Date.now() - started < (waitBudget || 105000)) pollTimer = setTimeout(request, 3000);
+            else if (fail) fail({ status: 504, responseJSON: { error: 'chrome_catalog_busy' } });
+            return;
+          }
+          if (ok) ok(data, status, xhr);
+        },
+        error: function (xhr) { activeXhr = null; if (fail && needed()) fail(xhr); }
+      });
+      return activeXhr;
+    }
+    return request();
   }
   function post(path, data, ok, fail) {
     $.ajax({
@@ -72,10 +107,33 @@
     });
   }
 
+  function deviceFacts() {
+    try { return JSON.parse(AndroidJS.deviceFacts()); } catch (e) { return {}; }
+  }
+  function thisDev() {
+    try { return AndroidJS.mcDeviceId() || ''; } catch (e) { return ''; }
+  }
+  function adoptDevice(profileId, done) {
+    var facts = deviceFacts(), dev = thisDev();
+    if (!facts.model || !dev) { done(true); return; }
+    $.ajax({
+      url: BASE + '/kp/device/adopt?profile=' + encodeURIComponent(profileId || prefs().profile)
+        + '&dev=' + encodeURIComponent(dev)
+        + '&model=' + encodeURIComponent(facts.model || '')
+        + '&release=' + encodeURIComponent(facts.release || '')
+        + '&android_id=' + encodeURIComponent(facts.android_id || '')
+        + '&build=' + encodeURIComponent(facts.build || ''),
+      dataType: 'json', timeout: 15000, cache: false, headers: hdr(),
+      complete: function (x) { done(x.status === 200); }
+    });
+  }
+
   function showAuth(ok, profileId) {
     var H = profileId ? { 'X-KP-Profile': profileId } : hdr();
     var prev = baseCtrl();
-    $.ajax({
+    adoptDevice(profileId, function (ready) {
+      if (!ready) { Lampa.Noty.show('Кинопаб: профиль закреплён за другой приставкой'); return; }
+      $.ajax({
       url: BASE + '/kp/auth/start', dataType: 'json', timeout: 30000, cache: false, headers: H,
       success: function (d) {
         var html = $('<div style="text-align:center;padding:1em 0;line-height:1.6">' +
@@ -110,24 +168,16 @@
           onBack: function () { stop(); Lampa.Modal.close(); Lampa.Controller.toggle(prev); }
         });
       },
-      error: function () { Lampa.Noty.show('Кинопаб: сервер недоступен'); }
-    });
+      error: function (x) { Lampa.Noty.show(x.responseJSON?.error === 'managed_chrome_session'
+        ? 'Кинопаб: используется закреплённая сессия Chrome' : 'Кинопаб: сервер недоступен'); }
+    }); });
   }
 
   // ---------- настройки устройства kino.pub (HEVC, HDR, 4K, сервер, тип потока) ----------
   var dev = null;
   var devProfile = null;
 
-  function devLoad(cb) {
-    var pr = prefs().profile;
-    if (dev && devProfile === pr) return cb(dev);
-    dev = null;
-    get('device/info', function (d) {
-      dev = { id: d.device.id, settings: d.device.settings };
-      devProfile = pr;
-      cb(dev);
-    }, function () { cb(null); });
-  }
+  function devLoad(cb) { cb(null); }
 
   function listSel(s) {
     var r = null;
@@ -135,31 +185,9 @@
     return r;
   }
 
-  var STREAM = { 1: 'http', 2: 'hls', 3: 'hls2', 4: 'hls4' };
-  var LOC = { 1: 'nl', 3: 'ru' };
-
-  function streamType() {
-    if (!dev || !dev.settings.streamingType) return 'hls4';
-    var x = listSel(dev.settings.streamingType);
-    return x ? (STREAM[x.id] || 'hls4') : 'hls4';
-  }
-  function serverLoc() {
-    if (!dev || !dev.settings.serverLocation) return 'nl';
-    var x = listSel(dev.settings.serverLocation);
-    return x ? (LOC[x.id] || 'nl') : 'nl';
-  }
-
-  function applySetting(patch, done, label) {
-    devLoad(function (d) {
-      if (!d) return Lampa.Noty.show('Кинопаб: нет связи');
-      Lampa.Noty.show('Кинопаб: сохраняю…');
-      post('device/' + d.id + '/settings', patch, function (r) {
-        if (r && r.settings) dev.settings = r.settings;
-        Lampa.Noty.show('Кинопаб: ' + (label || 'настройка') + ' сохранена');
-        // пересоздаём список чуть позже: предыдущее окно выбора успевает закрыться
-        setTimeout(done, 350);
-      }, function () { Lampa.Noty.show('Кинопаб: не удалось сохранить настройку'); setTimeout(done, 350); });
-    });
+  function applySetting(patch, done) {
+    Lampa.Noty.show('Кинопаб: серверные настройки устройства отключены');
+    if (done) setTimeout(done, 250);
   }
 
   // ---------- устройства (профили) kino.pub: подключение по коду, необязательное ----------
@@ -246,7 +274,7 @@
       var cur = prefs().profile;
       Lampa.Select.show({
         title: 'Профиль',
-        items: list.map(function (p) {
+        items: list.filter(function (p) { return !p.bound || p.bound === thisDev(); }).map(function (p) {
           return { title: p.label, subtitle: p.authorized ? '' : 'нужен вход по коду', v: p.id, selected: p.id === cur };
         }),
         onBack: function () { done(); },
@@ -257,35 +285,6 @@
           setTimeout(function () { ensureAuth(done); }, 350);
         }
       });
-    });
-  }
-
-  // Тест серверов: сервер скачивает несколько сегментов с каждой площадки и меряет скорость
-  function runSpeedTest(s) {
-    Lampa.Noty.show('Кинопаб: тест серверов, около 15 секунд…');
-    $.ajax({
-      url: BASE + '/kp/test/servers', dataType: 'json', timeout: 120000, cache: false, headers: hdr(),
-      success: function (d) {
-        var cur = (listSel(s.serverLocation) || {}).id;
-        var items = (d.results || []).map(function (r) {
-          return {
-            title: r.label + (r.loc === d.recommended ? '  ★ быстрее' : '') + (r.id === cur ? '  (выбран)' : ''),
-            subtitle: r.ok ? (r.mbit + ' Мбит/с · задержка ' + r.latency_ms + ' мс') : ('недоступен: ' + (r.error || '')),
-            v: r.id, ok: r.ok
-          };
-        });
-        items.push({ title: 'Назад', back: true });
-        Lampa.Select.show({
-          title: 'Тест серверов — выберите сервер',
-          items: items,
-          onBack: function () { openSettings(); },
-          onSelect: function (b) {
-            if (b.back || !b.ok) return openSettings();
-            applySetting({ serverLocation: b.v }, openSettings, 'Сервер');
-          }
-        });
-      },
-      error: function () { Lampa.Noty.show('Кинопаб: тест серверов не удался'); }
     });
   }
 
@@ -305,10 +304,10 @@
         { title: 'Устройства Кинопаб', subtitle: 'подключение по коду: 1080p и 4K (необязательно)', key: 'devices' },
         { title: 'Локальная библиотека', subtitle: 'Plex и папка Wrestling: адрес вручную, включение', key: 'local' },
         { title: 'Качество', subtitle: q === 'auto' ? 'авто (максимальное)' : q, key: 'quality' },
-        { title: 'Видео через сервер', subtitle: prefs().viaServer ? 'включено (рекомендуется)' : 'выключено', key: 'viaServer' },
+        { title: 'Видео через сервер', subtitle: prefs().viaServer ? 'включено для внешнего плеера' : 'выключено', key: 'viaServer' },
+        { title: 'AC3 по умолчанию', subtitle: prefs().ac3 ? 'включено' : 'выключено', key: 'ac3' },
         { title: 'Сервер', subtitle: (listSel(s.serverLocation) || {}).label || '', key: 'serverLocation' },
-        { title: 'Тип потока', subtitle: (listSel(s.streamingType) || {}).label || '', key: 'streamingType' },
-        { title: 'Тест серверов', subtitle: 'скорость и задержка: Нидерланды / Россия', key: 'speedtest' }
+        { title: 'Тип потока', subtitle: (listSel(s.streamingType) || {}).label || '', key: 'streamingType' }
       ];
       [['mixedPlaylist', 'Смешанный плейлист']].forEach(function (t) {
         if (s[t[0]]) items.push({ title: t[1], subtitle: s[t[0]].value ? 'включено' : 'выключено', key: t[0], toggle: true });
@@ -329,6 +328,9 @@
           } else if (a.key === 'viaServer') {
             setPref('viaServer', !prefs().viaServer);
             setTimeout(openSettings, 350);
+          } else if (a.key === 'ac3') {
+            setPref('ac3', !prefs().ac3);
+            setTimeout(openSettings, 350);
           } else if (a.key === 'quality') {
             var qs = ['auto', '2160p', '1080p', '720p', '480p'];
             Lampa.Select.show({
@@ -344,8 +346,6 @@
               onBack: function () { openSettings(); },
               onSelect: function (b) { var p = {}; p[a.key] = b.v; applySetting(p, openSettings, a.title); }
             });
-          } else if (a.key === 'speedtest') {
-            runSpeedTest(s);
           } else if (a.toggle) {
             var p = {};
             p[a.key] = s[a.key].value ? 0 : 1;
@@ -436,15 +436,6 @@
   }
 
   // ---------- воспроизведение ----------
-  var RANK = ['2160p', '1080p', '720p', '480p', '360p'];
-
-  function b64url(str) {
-    var b = btoa(unescape(encodeURIComponent(str)));
-    return b.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
-
-  // Через сервер: плеер Lampa/Android общается только с Lampac, у kino.pub сложная цепочка сертификатов
-  // Внешний плеер (Vimu и др.) не выбирает лучший вариант из мастер-плейлиста сам — отдаём ему только максимальный
   function externalPlayer() {
     try {
       var p = Lampa.Storage.get('player', 'inner');
@@ -452,33 +443,6 @@
     } catch (e) { return false; }
   }
 
-  function withLoc(url) {
-    var u = url.split('?')[0] + '?loc=' + serverLoc();
-    if (!prefs().viaServer) return u;
-    return BASE + '/kp/stream/' + b64url(u) + '.m3u8' + (externalPlayer() ? '?q=max' : '?codec=h264');
-  }
-
-  var lastPickQ = '';
-  function pickUrl(files) {
-    lastPickQ = '';
-    if (!files || !files.length) return null;
-    var by = {};
-    files.forEach(function (f) { by[f.quality] = f; });
-    var pref = prefs().quality;
-    var f = null;
-    if (pref !== 'auto' && by[pref]) f = by[pref];
-    if (!f) {
-      for (var i = 0; i < RANK.length && !f; i++) if (by[RANK[i]]) f = by[RANK[i]];
-    }
-    f = f || files[0];
-    lastPickQ = String(f.quality || '');
-    var u = f.url || {};
-    var url = u[streamType()] || u.hls4 || u.hls2 || u.hls || u.http;
-    return url ? withLoc(url) : null;
-  }
-
-  // Единое правило просмотра: просмотрено — досмотрено до конца или до конца осталось не больше 10 минут (и пройдена половина);
-  // начато — от 30 секунд или 2%.
   if (!window.__home_state) window.__home_state = function (tl) {
     var time = (tl && tl.time) || 0, dur = (tl && tl.duration) || 0;
     var p = (tl && tl.percent) || (dur ? time / dur * 100 : 0);
@@ -492,35 +456,28 @@
     try { return $.trim($(card).closest('.items-line').find('.items-line__title').first().text()) === 'Продолжить просмотр'; } catch (e) { return false; }
   };
 
-  // Нативный плеер получает список только внутри данных запуска: без него играет один файл и закрывается,
-  // следующая серия сама не включается. Копия нужна, чтобы не было циклической ссылки (элемент внутри собственного списка).
-  function startPlay(playlist, index) {
+  function androidBridge() {
+    return typeof AndroidJS !== 'undefined' && typeof AndroidJS.openPlayer === 'function' && Lampa.Android && typeof Lampa.Android.openPlayer === 'function';
+  }
+
+  function startPlay(playlist, index, options) {
     var cur = $.extend({}, playlist[index]);
     cur.playlist = playlist;
-    // ключи строк timecode по сериям: плеер сам отправляет прогресс на сервер (см. HomePlayerActivity.tlSend)
-    try {
-      var tm = currentCard && parseInt(currentCard.id, 10);
-      cur.tl_meta = JSON.stringify(playlist.map(function (p) {
-        var k = p.kp;
-        if (!tm || !k || !k.native) return null;
-        return { id: k.season ? 'tv-' + tm + '-s' + k.season + 'e' + k.video : 'movie-' + tm, h: k.hash, c: tm + '_' + (k.season ? 'tv' : 'movie') };
-      }));
-    } catch (e) {}
+    if (options) $.extend(cur, options);
     Lampa.Player.play(cur);
-    Lampa.Player.playlist(playlist);
+    if (cur.home_source === 'kinopub' && cur.home_player && (cur.home_capture_pilot || androidBridge())) return;
+    // Плеер сбрасывает список в момент открытия. Повторяем, пока «следующая» не начнёт его видеть.
+    var tries = 0;
+    var timer = setInterval(function () {
+      tries++;
+      try { Lampa.Player.playlist(playlist); } catch (e) {}
+      var ready = false;
+      try { ready = playlist.length < 2 || Lampa.PlayerPlaylist.canNext() || Lampa.PlayerPlaylist.position() > 0; } catch (e) {}
+      if (ready || tries > 10) clearInterval(timer);
+    }, 400);
   }
 
   function seasonParam(season) { return season ? '&season=' + season : ''; }
-
-  function report(itemId, season, video, hash) {
-    try {
-      var tl = Lampa.Timeline.view(hash);
-      var t = Math.round(tl.time || 0);
-      var pct = tl.percent || 0;
-      if (window.__home_state(tl).s === 'watched') get('watching/toggle?id=' + itemId + '&video=' + video + '&status=1' + seasonParam(season));
-      else if (t > 60) get('watching/marktime?id=' + itemId + '&video=' + video + '&time=' + t + seasonParam(season));
-    } catch (e) {}
-  }
 
   // ---------- позиция просмотра -> сервер (общая для всех клиентов и для kino.pub) ----------
   // Штатный плагин TimeCode шлёт позицию, только если сам опознал ключ по странице/закладкам. Мы знаем
@@ -554,11 +511,12 @@
       if (r.pushed === r.time) return;
       r.pushed = r.time;
       var pct = r.percent || (r.duration ? r.time / r.duration * 100 : 0);
-      var sn = r.kp && r.kp.season ? r.kp.season : 0;
+      var sn = r.kp.season || 0;
+      var serial = r.kp.serial || sn > 0;
       rows.push({
-        id: sn ? 'tv-' + posState.tmdb + '-s' + sn + 'e' + r.kp.video : 'movie-' + posState.tmdb,
+        id: serial ? 'tv-' + posState.tmdb + '-s' + sn + 'e' + r.kp.video : 'movie-' + posState.tmdb,
         hash: h,
-        card: posState.tmdb + '_' + (sn ? 'tv' : 'movie'),
+        card: posState.tmdb + '_' + (serial ? 'tv' : 'movie'),
         position: r.time,
         duration: r.duration,
         percent: Math.round(pct * 10) / 10,
@@ -660,10 +618,11 @@
   window.__homeClearEpisodeMarks=clearEpisodeMarkWaiters;
 
   function nativeOwnsProgress() { return !!(window.AndroidJS && AndroidJS.tlEnqueue); }
-  function startPositionPush(item, season, playlist) {
+  function startPositionPush(item, season, playlist, card) {
     if (nativeOwnsProgress()) { posState = null; return; }
     stopPositionPush(false);
-    var tmdb = currentCard && parseInt(currentCard.id, 10);
+    var tmdbStr = validTmdbId(card);
+    var tmdb = tmdbStr ? parseInt(tmdbStr, 10) : 0;
     // многосерийные «фильмы» имеют свой ключ и в общую схему не входят
     var native = playlist.length && playlist[0].kp && playlist[0].kp.native;
     posState = { tmdb: tmdb || 0, season: season, seen: {}, timer: null, sampler: null, enabled: !!(tmdb && native) };
@@ -679,24 +638,13 @@
     if (final && posState.enabled) {
       samplePosition();
       pushPositions();
-      kickSync(4000);
     }
     posState = null;
   }
 
-  // Название, из которого Lampa считает ключ позиции: оригинальное название карточки TMDB
-  var currentCard = null;
-
-  function hasNativeKey(item, season, count) {
+  function nativeHash(item, season, v, count, card) {
     var orig = '';
-    if (currentCard) orig = (season ? currentCard.original_name : currentCard.original_title) || currentCard.original_name || currentCard.original_title || '';
-    if (!orig) orig = splitTitle(item.title).orig || '';
-    return !!orig && (!!season || count <= 1);
-  }
-
-  function nativeHash(item, season, v, count) {
-    var orig = '';
-    if (currentCard) orig = (season ? currentCard.original_name : currentCard.original_title) || currentCard.original_name || currentCard.original_title || '';
+    if (card) orig = (season ? card.original_name : card.original_title) || card.original_name || card.original_title || '';
     if (!orig) orig = splitTitle(item.title).orig || '';
     // многосерийные «фильмы» (части) оставляем со своим ключом
     if (!season && count > 1) return Lampa.Utils.hash('kp' + v.id);
@@ -704,144 +652,557 @@
     return Lampa.Utils.hash(season ? [season, season > 10 ? ':' : '', v.number, orig].join('') : orig);
   }
 
-  // Окно запуска: 10 серий назад и 89 вперёд, не больше 100. Плеер получает уже обрезанный список.
-  function aroundPlay(list, index) {
-    if (index < 0 || !list || !list.length) return { items: [], index: 0 };
-    var from = Math.max(0, index - 10), to = Math.min(list.length, index + 90);
-    return { items: list.slice(from, to), index: index - from };
+  function kinoWebUrl(item, season, video) {
+    var id = String((item && item.id) || '');
+    var episode = String((video && video.number) || '');
+    if (!/^[1-9]\d*$/.test(id) || !/^[1-9]\d*$/.test(episode) || !/^\d+$/.test(String(season))) return null;
+    return 'https://kino.watch/item/view/' + id + '/s' + season + 'e' + episode;
   }
 
-  // Обычные сезоны по порядку. Сезон 0 сюда не входит: спецвыпуски не встают между сезонами.
-  function seriesRows(item) {
-    var rows = [];
-    (item.seasons || []).slice().sort(function (a, b) { return a.number - b.number; }).forEach(function (s) {
-      if (!(s.number > 0)) return;
-      var count = (s.episodes || []).length;
-      (s.episodes || []).slice().sort(function (a, b) { return a.number - b.number; }).forEach(function (e) {
-        rows.push({ season: s.number, episode: e, count: count });
-      });
-    });
-    return rows;
+  function validTmdbId(card) {
+    return card && !card.kp_legacy && !card.provider && (!card.source || card.source === 'tmdb')
+      && /^[1-9]\d{0,11}$/.test(String(card.id || '')) ? String(card.id) : '';
   }
 
-  function playRows(item, rows, wanted, restart) {
-    var prev = baseCtrl();
-    var seasonKey = wanted && wanted.season;
-    try { window.__apKey = (currentCard && currentCard.id) ? currentCard.id + '_' + (seasonKey ? 'tv' : 'movie') : 'kp' + item.id; window.__apKeyAt = Date.now(); } catch (x) {}
-    devLoad(function () {
-      var title = splitTitle(item.title).ru;
-      var playlist = [], start = -1;
-      rows.forEach(function (row) {
-        var v = row.episode, season = row.season;
-        var url = pickUrl(v.files);
-        if (!url) return;
-        var qLab = /2160|4k/i.test(lastPickQ) ? '4K' : /1080/.test(lastPickQ) ? 'FHD' : /720/.test(lastPickQ) ? 'HD' : /\d/.test(lastPickQ) ? 'SD' : '';
-        var hash = nativeHash(item, season, v, row.count);
-        var tl = Lampa.Timeline.view(hash);
-        var w = v.watching || {};
-        if (!window.HomeUser && !tl.time && w.time && w.status !== 1 && v.duration) {
-          tl.time = w.time;
-          tl.duration = v.duration;
-          tl.percent = Math.round(w.time / v.duration * 100);
-          try { Lampa.Timeline.update(tl); } catch (e) {}
-        }
-        var name = season ? title + ' · S' + season + 'E' + v.number + (v.title ? ' · ' + splitTitle(v.title).ru : '') : (v.title ? title + ' · ' + v.title : title);
-        var entry = { title: name, url: url, timeline: tl, hls_type: 'hlsjs', kp: { item: item.id, season: season, video: v.number, hash: hash, native: hasNativeKey(item, season, row.count) }, hs: { src: 'kinopub', item: item.id, season: season || 0, ep: v.number, q: qLab } };
-        if (restart && row === wanted) {
-          entry.home_start_mode = 'restart';
-          entry.timeline = $.extend({}, entry.timeline, { time: 0, percent: 0 });
-        }
-        playlist.push(entry);
-        if (row === wanted) start = playlist.length - 1;
-      });
-      if (start < 0) return Lampa.Noty.show('Кинопаб: нет доступного потока');
-      hookHls();
-      startPlay(playlist, start);
-      startPositionPush(item, playlist[start].kp.season, playlist);
-      Lampa.Player.callback(function () {
-        stopPositionPush(!nativeOwnsProgress());
-        if (!nativeOwnsProgress()) { var cur = playlist[start]; if (cur) report(cur.kp.item, cur.kp.season, cur.kp.video, cur.kp.hash); }
-        Lampa.Controller.toggle(prev);
-      });
-    });
+  function kinoAudioTracks(video) {
+    var audios = video && Array.isArray(video.audios) ? video.audios : [];
+    var allowAc3 = typeof prefs === 'function' && !!prefs().ac3;
+    var mapped = audios.filter(function (audio) {
+      if (!audio) return false;
+      if (!allowAc3 && /^(?:ac3|eac3|ec3|a52)$/i.test(String(audio.codec || '').replace(/[ ._-]/g, ''))) return false;
+      return true;
+    }).map(function (audio) {
+      var lang = String(audio.lang || '').trim().toLowerCase().split(/[-_]/)[0] || 'und';
+      var isRu = lang === 'ru' || lang === 'rus';
+      var fallback = isRu ? 'Русская дорожка' : (lang === 'en' || lang === 'eng' ? 'English' : lang.toUpperCase());
+      var type = String((audio.type && audio.type.title) || fallback);
+      var author = String((audio.author && audio.author.title) || '');
+      var index = parseInt(audio.index, 10);
+      return { index: index, key: type + '|' + author, lang: lang, isRu: isRu };
+    }).filter(function (track) { return track.index > 0 && track.index <= 1000; });
+    mapped.sort(function (a, b) { return (a.isRu === b.isRu) ? 0 : (a.isRu ? -1 : 1); });
+    return mapped;
   }
 
-  function playList(item, season, list, index, restart) {
-    var rows = (list || []).map(function (v) { return { season: season, episode: v, count: list.length }; });
-    var at = rows.length ? Math.max(0, Math.min(index || 0, rows.length - 1)) : -1;
-    var win = aroundPlay(rows, at);
-    playRows(item, win.items, at < 0 ? null : rows[at], restart);
-  }
+  var playbackAttempt = 0;
+  var playbackTicket = '';
+  var lastAttempt = '';
+  var playbackPreparation;
 
-  // Сериалы и мультсериалы Кинопаба: один порядок через границу сезона, в плеер уходит окно вокруг выбранной серии.
-  function playSeries(item, seasonNumber, episodeNumber, restart) {
-    var rows = seriesRows(item);
-    var at = -1;
-    rows.forEach(function (r, i) { if (at < 0 && r.season === seasonNumber && r.episode.number === episodeNumber) at = i; });
-    if (at < 0) {
-      var season = null;
-      (item.seasons || []).forEach(function (s) { if (s.number === seasonNumber) season = s; });
-      if (!season) return Lampa.Noty.show('Кинопаб: серия не найдена');
-      var idx = 0;
-      (season.episodes || []).forEach(function (e, i) { if (e.number === episodeNumber) idx = i; });
-      return playList(item, seasonNumber, season.episodes || [], idx, restart);
+  function showKinoPreparation(message, cancel, onClose) {
+    if (playbackPreparation) playbackPreparation();
+    if (!Lampa.Modal || !Lampa.Modal.render) {
+      Lampa.Noty.show(message);
+      return function () {};
     }
-    var win = aroundPlay(rows, at);
-    playRows(item, win.items, rows[at], restart);
+    var wrap = $('<div class="kp-preparation-box"></div>');
+    var status = $('<p class="kp-preparation" role="status" aria-live="polite" style="margin:0 0 .8em"></p>').text(message);
+    var barBg = $('<div style="width:100%;height:6px;background:rgba(255,255,255,.16);border-radius:3px;overflow:hidden;margin-bottom:.55em"></div>');
+    var barFill = $('<div style="width:0%;height:100%;background:#f9a825;transition:width 1s linear"></div>');
+    var countdown = $('<div style="font-size:.9em;opacity:.75">Осталось примерно: 90 с</div>');
+    if (barBg.append) barBg.append(barFill);
+    if (wrap.append) { wrap.append(status); wrap.append(barBg); wrap.append(countdown); }
+    var startedAt = Date.now();
+    var prepTimer = typeof setInterval === 'function' ? setInterval(function () {
+      var elapsed = Math.min(90, Math.floor((Date.now() - startedAt) / 1000));
+      var left = Math.max(0, 90 - elapsed);
+      if (barFill.css) barFill.css('width', Math.min(100, Math.round((elapsed / 90) * 100)) + '%');
+      countdown.text(left > 0 ? ('Осталось примерно: ' + left + ' с') : 'Ещё немного, завершается загрузка…');
+    }, 1000) : null;
+    function close() {
+      if (playbackPreparation !== close) return;
+      playbackPreparation = null;
+      if (prepTimer && typeof clearInterval === 'function') clearInterval(prepTimer);
+      if (onClose) onClose();
+      var modal = Lampa.Modal.render();
+      if (modal && modal.find('.kp-preparation')[0] === status[0]) Lampa.Modal.close();
+    }
+    function abort() { close(); cancel(); }
+    close.update = function (message) {
+      if (playbackPreparation === close && status.text() !== message) status.text(message);
+    };
+    playbackPreparation = close;
+    Lampa.Modal.open({ title:'Кинопаб', size:'medium', html:wrap,
+      buttons:[{name:'Отмена', onSelect:abort}], onBack:abort });
+    return close;
+  }
+
+  function closeKinoPlayback(ticket) {
+    if (!ticket) return;
+    if (playbackTicket === ticket) { playbackTicket = ''; lastAttempt = ''; }
+    $.ajax({ url: BASE + '/kp/playback/stop?ticket=' + encodeURIComponent(ticket), type: 'POST', headers: hdr(), timeout: 5000 });
+  }
+
+  window.__kp_release = function () {
+    playbackAttempt++;
+    if (playbackPreparation) playbackPreparation();
+    closeKinoPlayback(playbackTicket);
+  };
+  window.__kp_playback_failed = function (data) {
+    var match = data && String(data.url || '').match(/\/kp\/stream\/([0-9a-f]{64})\//);
+    if (match && match[1] === playbackTicket) closeKinoPlayback(playbackTicket);
+  };
+  window.__kp_native_exit = function (ticket) {
+    if (ticket === playbackTicket) closeKinoPlayback(ticket);
+  };
+
+  function chromeSignInFromCard(current, resume, back) {
+    var session, challenge = '', closed = false, busy = false, opened = false;
+    var controller = baseCtrl(), html, status;
+    function valid() { return !closed && current(); }
+    function request(body, done) {
+      body.revision = session.revision;
+      $.ajax({ url: BASE + '/kp/chrome/session', type: 'POST', contentType: 'application/json',
+        data: JSON.stringify(body), dataType: 'json', timeout: body.applyNow ? 55000 : 45000,
+        success: done, error: function (xhr) { done(xhr.responseJSON || {error:'browser_unavailable'}); } });
+    }
+    function cancel(ticket) {
+      if (ticket) request({action:'cancel', challenge:ticket}, function () {});
+    }
+    function close() {
+      closed = true;
+      if (opened) { Lampa.Modal.close(); opened = false; }
+      if (current()) Lampa.Controller.toggle(controller);
+    }
+    function abort() {
+      close(); cancel(challenge);
+      if (current()) back();
+    }
+    function button(label, action) {
+      return $('<button type="button" class="selector full-start__button"></button>').text(label)
+        .on('click hover:enter', function (event) { event.preventDefault(); action(); });
+    }
+    function done(answer) {
+      busy = false;
+      if (!valid()) { if (answer.state === 'code_required') cancel(answer.challenge); return; }
+      if (answer.state === 'active') { challenge = ''; return paintQuality(); }
+      if (answer.state === 'code_required') { challenge = answer.challenge; return paint(); }
+      var messages = { login_rejected:'Проверьте логин и пароль', credentials_required:'Введите логин и пароль',
+        code_rejected:'Кинопаб не принял код', challenge_expired:'Код истёк. Войдите заново',
+        chrome_busy:'Chrome занят. Повторите', login_limit:'Повторите через минуту', binding_conflict:'Привязка изменилась' };
+      if (challenge && !answer.can_retry && answer.error !== 'chrome_busy') { challenge = ''; paint(); }
+      status.text(messages[answer.error] || 'Кинопаб недоступен');
+    }
+    function submit(body) {
+      if (busy || !valid()) return;
+      busy = true; status.text('Ожидаем ответ Кинопаба…'); request(body, done);
+    }
+    function refreshFocus() {
+      Lampa.Controller.collectionSet(html);
+      var first = html.find('.selector').first();
+      if (first.length) Lampa.Controller.collectionFocus(first[0], html);
+    }
+    function paint() {
+      html.empty();
+      var first = $('<input class="selector" type="text" autocomplete="off">')
+        .attr('aria-label', challenge ? 'Шестизначный код' : 'Логин').attr('placeholder', challenge ? 'Шестизначный код' : 'Логин');
+      var password = $('<input class="selector" type="password" autocomplete="off" placeholder="Пароль" aria-label="Пароль">');
+      var remember = false;
+      function enter() {
+        if (busy) return;
+        var value = String(first.val() || '').trim();
+        if (challenge) {
+          if (!/^\d{6}$/.test(value)) return status.text('Введите шесть цифр');
+          submit({action:'code', challenge:challenge, code:value});
+        } else {
+          var secret = password.val();
+          if (!value || !secret) return status.text('Введите логин и пароль');
+          password.val(''); submit({action:'start', login:value, password:secret, remember:remember});
+        }
+      }
+      if (challenge) first.attr({inputmode:'numeric', maxlength:6});
+      first.add(password).on('hover:enter', function () { this.focus(); });
+      html.append(first);
+      if (!challenge) {
+        var save = button('Запомнить пароль · нет', function () {
+          remember = !remember; save.text(remember ? 'Запомнить пароль · да' : 'Запомнить пароль · нет');
+        });
+        html.append(password, save);
+      }
+      status = $('<p role="status"></p>');
+      html.append(status, button(challenge ? 'Подтвердить' : 'Войти', enter), button('Отмена', abort));
+      if (opened) refreshFocus();
+    }
+    function paintQuality() {
+      html.empty();
+      var limit = session.max_height === 2160 ? 'до 4K' : session.max_height === 1080 ? 'до 1080p' : 'по настройке Chrome';
+      status = $('<p role="status"></p>').text('Качество ' + limit);
+      function proceed() { close(); if (current()) resume(); }
+      html.append(status);
+      [1080, 2160].forEach(function (height) {
+        html.append(button(height === 2160 ? 'До 4K' : 'До 1080p', function () {
+          if (busy || !valid()) return;
+          busy = true;
+          if (height === 2160) status.text('Включаем 4K в Chrome…');
+          request({action:'quality', maxHeight:height, applyNow:height === 2160}, function (answer) {
+            busy = false;
+            if (!valid()) return;
+            if (answer.max_height === height && (height !== 2160 || answer.quality_4k === 'confirmed')) proceed();
+            else status.text(height === 2160 ? '4K пока не подтверждён. Повторите или выберите 1080p' : 'Не удалось сохранить качество');
+          });
+        }));
+      });
+      html.append(button('Отмена', abort)); refreshFocus();
+    }
+    $.ajax({ url: BASE + '/kp/chrome/session', dataType: 'json', timeout: 5000, cache: false,
+      success: function (data) {
+        if (!valid()) return;
+        if (!data || !data.assigned || !data.sign_in) {
+          Lampa.Noty.show('Кинопаб: вход для этой приставки недоступен'); return back();
+        }
+        session = data;
+        html = $('<div class="kp-chrome-login" style="display:grid;gap:.65em"></div>'); paint();
+        Lampa.Modal.open({title:'Вход в Кинопаб', html:html, size:'medium', onBack:abort}); opened = true;
+        request({action:'pending'}, function (answer) {
+          if (!valid() || busy) return;
+          if (answer.state === 'code_required') done(answer);
+          else if (data.can_recover && data.state === 'login_required' && answer.state === 'no_challenge') submit({action:'recover'});
+        });
+      }, error: function () { if (valid()) { Lampa.Noty.show('Кинопаб недоступен'); back(); } }
+    });
+  }
+
+  function resolveKinoRowTimeline(item, row, current, serial, cardKey, tmdb, restart, checkpoint, track, card) {
+    var v = row.video, tracks = kinoAudioTracks(v);
+    var matching = current ? track : track && tracks.find(function (t) { return t.key === track.key; });
+    var choice = (matching || tracks[0] || {}).index || 0;
+    var hash = String(nativeHash(item, row.season, v, row.count, card));
+    var timeline = Lampa.Timeline.view(hash);
+    var resume = { src: 'kinopub', item: item.id, season: row.season, ep: serial || row.count > 1 ? v.number : undefined, voice: choice || undefined };
+    var identity = 'tl-' + hash;
+    var validSe = row.season >= 0 && row.season <= 999 && Number(v.number) >= 0 && Number(v.number) <= 9999;
+    if (tmdb && serial && validSe) identity = 'tv-' + tmdb + '-s' + row.season + 'e' + v.number;
+    if (tmdb && !serial && row.count === 1) identity = 'movie-' + tmdb;
+    if (current && !restart && checkpoint && !checkpoint.done
+        && (!checkpoint.id || checkpoint.id === identity)
+        && ((!serial && row.count === 1) || Number(checkpoint.ep) === Number(v.number))
+        && (!serial || Number(checkpoint.season) === row.season)
+        && Number(timeline && timeline.time || 0) === 0 && !Number(timeline && timeline.updated || 0)) {
+      var checkpointTime = Number(checkpoint.pos);
+      var checkpointDuration = Number(checkpoint.dur);
+      if (checkpointTime >= 1 && checkpointDuration <= 86400 && checkpointTime < checkpointDuration * .9) {
+        timeline = $.extend({}, timeline, { hash: hash, time: checkpointTime, duration: checkpointDuration,
+          percent: checkpointTime / checkpointDuration * 100 });
+      }
+    }
+    var timelineTime = Number(timeline && timeline.time);
+    var timelinePercent = Number(timeline && timeline.percent) || 0;
+    var savedPosition = !restart && timelineTime >= 1 && timelineTime <= 86400 && timelinePercent < 90
+      ? Math.round(timelineTime * 1000) : 0;
+    var timelineDuration = Number(timeline && timeline.duration);
+    var rawDuration = timelineDuration >= 1 && timelineDuration <= 86400 ? timelineDuration
+      : (v && Number(v.duration) >= 1 && Number(v.duration) <= 86400 ? Number(v.duration) : 0);
+    return {
+      choice: choice, hash: hash, identity: identity, resume: resume, timeline: timeline,
+      savedPosition: savedPosition, expectedDurationMs: rawDuration > 0 ? Math.round(rawDuration * 1000) : 0
+    };
+  }
+
+  function playKinoEpisode(item, season, video, track, back, restart, checkpoint, afterSignIn, card) {
+    var mine = ++playbackAttempt;
+    var activity = Lampa.Activity.active();
+    var owner = window.HomeUser && HomeUser.owner;
+    function current() { return mine === playbackAttempt && activity === Lampa.Activity.active() && owner === (window.HomeUser && HomeUser.owner); }
+    var serial = !!(item.seasons && item.seasons.length);
+    var rows = [];
+    if (serial) {
+      item.seasons.slice().sort(function (a, b) { return a.number - b.number; }).forEach(function (s) {
+        if (Number(s.number) === 0 && Number(season) !== 0) return;
+        (Array.isArray(s.episodes) ? s.episodes : []).slice().sort(function (a, b) { return a.number - b.number; }).forEach(function (v) {
+          rows.push({ season: Number(s.number), video: v, count: (s.episodes || []).length });
+        });
+      });
+    } else {
+      (item.videos || [video]).forEach(function (v) { rows.push({ season: 0, video: v, count: (item.videos || [video]).length }); });
+    }
+    var startIdx = rows.findIndex(function (r) { return r.season === Number(season) && Number(r.video.number) === Number(video.number); });
+    if (startIdx < 0) { return Lampa.Noty.show('Кинопаб: серия не найдена'); }
+    var tmdb = validTmdbId(card);
+    var cardKey = tmdb ? tmdb + '_' + (serial ? 'tv' : 'movie') : '';
+    var frozenStart = resolveKinoRowTimeline(item, rows[startIdx], true, serial, cardKey, tmdb, restart, checkpoint, track, card);
+    var requestedPositionMs = restart ? 0 : frozenStart.savedPosition;
+    var voice = track ? track.index : 0;
+    var params = 'id=' + item.id + '&season=' + season + '&episode=' + video.number + '&voice=' + voice + '&serial=' + serial
+      + '&position_ms=' + requestedPositionMs + '&restart=' + (!!restart) + '&allow_ac3=' + (typeof prefs === 'function' && !!prefs().ac3);
+    if (frozenStart.expectedDurationMs > 0) params += '&expected_duration_ms=' + frozenStart.expectedDurationMs;
+    if (/^[0-9a-f]{64}$/.test(playbackTicket || '')) params += '&replace_ticket=' + encodeURIComponent(playbackTicket);
+    else if (/^[0-9a-f]{32}$/i.test(lastAttempt || '')) params += '&replace_attempt=' + encodeURIComponent(lastAttempt);
+    var catalogTmdb = kinoCatalogTmdb(card);
+    if (catalogTmdb) params += '&tmdb=' + catalogTmdb;
+    var title = item.title || (card && (card.original_title || card.original_name || card.title || card.name));
+    if (title) params += '&title=' + encodeURIComponent(Array.from(splitTitle(title).ru.trim()).slice(0, 160).join(''));
+    var pollTimer, pollRequest, startXhr = null;
+    var finishPreparation = showKinoPreparation(serial ? 'Подготавливаем сезон ' + season + ', серия ' + video.number + '…' : 'Подготавливаем фильм…', function () {
+      if (!current()) return;
+      playbackAttempt++;
+      back();
+    }, function () {
+      if (pollTimer !== undefined) clearTimeout(pollTimer);
+      if (pollRequest) pollRequest.abort();
+      if (startXhr) { try { startXhr.abort(); } catch (e) {} startXhr = null; }
+    });
+    if (finishPreparation.update && window.crypto && window.crypto.getRandomValues) {
+      var attempt = Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
+        function (byte) { return byte.toString(16).padStart(2, '0'); }).join('');
+      lastAttempt = attempt;
+      params += '&attempt=' + attempt;
+      var stages = { browser: 'Открываем Кинопаб…',
+        card: serial ? 'Открываем карточку сериала…' : 'Открываем карточку фильма…',
+        season: 'Открываем сезон ' + season + '…', episode: 'Открываем серию ' + video.number + '…',
+        video: 'Готовим видео…' };
+      function pollPreparation() {
+        if (!current() || playbackPreparation !== finishPreparation) return;
+        var videoStage = false;
+        pollRequest = $.ajax({
+          url: BASE + '/kp/playback/preparation?attempt=' + attempt, headers: hdr(), timeout: 1700,
+          success: function (answer) {
+            if (current() && answer && Object.prototype.hasOwnProperty.call(stages, answer.stage)) {
+              finishPreparation.update(stages[answer.stage]);
+              videoStage = answer.stage === 'video';
+            }
+          },
+          complete: function (xhr) {
+            pollRequest = null;
+            if (!videoStage && current() && playbackPreparation === finishPreparation
+                && xhr.status !== 400 && xhr.status !== 401 && xhr.status !== 403 && xhr.status !== 404)
+              pollTimer = setTimeout(pollPreparation, 1800);
+          }
+        });
+      }
+      pollTimer = setTimeout(pollPreparation, 1800);
+    }
+    startXhr = $.ajax({
+      url: BASE + '/kp/playback/start?' + params, type: 'POST', dataType: 'json', timeout: 125000, headers: hdr(),
+      success: function (answer) {
+        startXhr = null;
+        finishPreparation();
+        var ticket = answer && answer.ticket;
+        if (!current()) {
+          if (/^[0-9a-f]{64}$/.test(ticket || '')) closeKinoPlayback(ticket);
+          return;
+        }
+        if (!/^[0-9a-f]{64}$/.test(ticket || '')) return Lampa.Noty.show('Кинопаб: сервер не выдал поток');
+        playbackTicket = ticket;
+        lastAttempt = '';
+        var from = Math.max(0, startIdx - 10);
+        var selected = rows[startIdx];
+        var titleText = splitTitle(item.title || (card && (card.title || card.name))).ru;
+        var qh = Number(answer && answer.quality_height || 0);
+        var qLabel = qh >= 2160 ? '4K' : qh >= 1080 ? 'FHD' : qh >= 720 ? 'HD' : qh > 0 ? 'SD' : '';
+        var meta = [];
+        var playlist = rows.slice(from, startIdx + 90).map(function (row) {
+          var v = row.video, isCurrent = row === selected;
+          var info = isCurrent ? frozenStart : resolveKinoRowTimeline(item, row, false, serial, cardKey, tmdb, false, checkpoint, track, card);
+          if (qLabel && info && info.resume) info.resume.q = qLabel;
+          var name = serial ? titleText + ' · S' + row.season + 'E' + v.number : (v.title || titleText);
+          meta.push({ id: info.identity, h: info.hash, c: info.identity.indexOf('tl-') === 0 ? '' : cardKey, r: info.resume,
+            capture_resume_ms: serial && answer.capture_pilot === true ? info.savedPosition : undefined });
+          var entry = {
+            title: name, hls_type: 'hlsjs', season: row.season, episode: v.number,
+            url: BASE + '/kp/stream/' + ticket + '/' + row.season + '/' + v.number + '/' + info.choice + '/index.m3u8',
+            home_source: 'kinopub', home_player: true,
+            timeline: info.timeline, hs: info.resume,
+            kp: { item: item.id, season: row.season, video: v.number, hash: info.hash, serial: serial, native: !!cardKey && (serial || row.count === 1) }
+          };
+          if (isCurrent && restart) {
+            entry.home_start_mode = 'restart';
+            entry.timeline = $.extend({}, info.timeline, { time: 0, percent: 0 });
+          }
+          return entry;
+        });
+        if (cardKey) { window.__apKey = cardKey; window.__apKeyAt = Date.now(); }
+        var posMs = (answer.position_ms != null ? answer.position_ms : answer.capture_position_ms) || 0;
+        var startOffsetMs = answer.start_offset_ms || 0;
+        var durMs = (answer.duration_ms != null ? answer.duration_ms : answer.capture_duration_ms) || 0;
+        var voiceId = (answer.voice != null ? answer.voice : answer.capture_voice) || 0;
+        var voicesList = answer.voices || answer.capture_voices || [];
+        try {
+          startPlay(playlist, startIdx - from, { card: tmdb ? card : undefined, home_base: BASE, home_source: 'kinopub', home_player: true,
+            home_mime: 'application/x-mpegURL', home_capture_pilot: answer.capture_pilot === true,
+            home_capture_position_ms: posMs,
+            home_capture_start_offset_ms: startOffsetMs,
+            home_capture_duration_ms: durMs,
+            home_capture_voice: voiceId, home_capture_voices: JSON.stringify(voicesList),
+            home_start_mode: restart ? 'restart' : 'resume',
+            tl_meta: JSON.stringify(meta) });
+          if (answer.capture_pilot !== true) startPositionPush(item, season, playlist, card);
+          Lampa.Player.callback(function () {
+            stopPositionPush(true);
+            closeKinoPlayback(ticket);
+            back();
+          });
+        } catch (e) {
+          closeKinoPlayback(ticket);
+          Lampa.Noty.show('Кинопаб: не удалось открыть плеер');
+          back();
+        }
+      },
+      error: function (xhr) {
+        startXhr = null;
+        finishPreparation();
+        if (!current()) return;
+        var code = xhr && xhr.responseJSON && xhr.responseJSON.error;
+        if (code === 'browser_login' && !afterSignIn) return chromeSignInFromCard(current, function () {
+          playKinoEpisode(item, season, video, track, back, restart, checkpoint, true, card);
+        }, back);
+        var messages = { browser_capacity: 'все серверные браузеры заняты', browser_login: 'войдите в KinoPub на сервере',
+          browser_unavailable: 'браузер недоступен. Повторите запуск позже',
+          browser_timeout: 'браузер не ответил вовремя. Попробуйте снова',
+          capture_timeout: 'поток не подготовился вовремя. Попробуйте снова',
+          chrome_playback_unconfigured: 'на Lampac не настроено воспроизведение через Chrome',
+          chrome_slot_unassigned: 'этой приставке не назначен браузер KinoPub',
+          chrome_navigation_unavailable: 'не удалось найти ссылку на выбранное видео',
+          chrome_player_control_unavailable: 'не удалось запустить веб-плеер',
+          chrome_video_not_ready: 'веб-плеер не загрузил видео. Попробуйте снова',
+          capture_4k_unavailable: 'Chrome не получил исходное видео 4K',
+          capture_1080p_unavailable: 'Chrome не получил исходное видео Full HD',
+          audio_unavailable: 'нет подходящей озвучки', user_banned: 'аккаунт заблокирован',
+          device_limit: 'достигнут лимит одновременных устройств KinoPub',
+          no_access: 'нет доступа к видео (проверьте подписку или вход)',
+          rate_limited: 'слишком много запросов к KinoPub, повторите позже',
+          catalogue_queue_full: 'очередь каталога переполнена, повторите позже',
+          hls_unavailable: 'нет доступного потока HLS', profile_forbidden: 'воспроизведение недоступно в детском профиле' };
+        Lampa.Noty.show('Кинопаб: ' + (messages[code] || 'не удалось подготовить видео'));
+        if (activity === Lampa.Activity.active() && owner === (window.HomeUser && HomeUser.owner)) back();
+      }
+    });
+  }
+
+  function openKinoAudio(item, season, video, back, restart, savedVoice, checkpoint, card) {
+    if (!kinoWebUrl(item, season, video)) return Lampa.Noty.show('Кинопаб: видео недоступно');
+    if (window.HomeUser && HomeUser.owner.profile.is_child)
+      return Lampa.Noty.show('Кинопаб: воспроизведение недоступно в детском профиле');
+    var tracks = kinoAudioTracks(video);
+    var saved = tracks.find(function (t) { return String(t.index) === String(savedVoice); });
+    var track = item.capture_card === true && /^\d{1,4}$/.test(String(savedVoice)) && Number(savedVoice) <= 1000
+      ? { index: Number(savedVoice) } : saved || tracks[0];
+    if (item && item.voices_state === 'pending_playback' && !tracks.length && !savedVoice) {
+      Lampa.Noty.show('Кинопаб: озвучки уточняются при запуске');
+    }
+    function launch(loaded) { return playKinoEpisode(loaded, season, video, track, back, restart, checkpoint, false, card); }
+    var seasons = (item.seasons || []).slice().sort(function (a, b) { return a.number - b.number; });
+    var si = seasons.findIndex(function (s) { return s.number === season; });
+    var rawEps = si >= 0 && Array.isArray(seasons[si].episodes) ? seasons[si].episodes : [];
+    var episodes = rawEps.slice().sort(function (a, b) { return a.number - b.number; });
+    var neighbors = [];
+    if (item.capture_card === true && episodes.length) {
+      if (episodes[episodes.length - 1].number === video.number && seasons[si + 1]) neighbors.push(seasons[si + 1]);
+      if (episodes[0].number === video.number && seasons[si - 1]) neighbors.push(seasons[si - 1]);
+    }
+    neighbors = neighbors.filter(function (s) { return s && !(Array.isArray(s.episodes) && s.episodes.length); });
+    if (!neighbors.length) return launch(item);
+    var attempt = ++playbackAttempt, activity = Lampa.Activity.active(), owner = window.HomeUser && HomeUser.owner;
+    var deadline = Date.now() + 12000;
+    function current() { return attempt === playbackAttempt && activity === Lampa.Activity.active() && owner === (window.HomeUser && HomeUser.owner); }
+    var finishPreparation = showKinoPreparation('Загружаем соседний сезон…', function () {
+      if (!current()) return;
+      playbackAttempt++;
+      back();
+    });
+    function prepare(loaded) {
+      if (!current()) return finishPreparation();
+      var next = neighbors.shift();
+      var remaining = deadline - Date.now();
+      if (!next || remaining <= 0) { finishPreparation(); return launch(loaded); }
+      withKinoSeason(loaded, next, card, prepare, function () {
+        // The current episode remains playable when adjacent catalogue data is unavailable.
+        prepare(loaded);
+      }, remaining, current, null, Math.min(14000, remaining));
+    }
+    return prepare(item);
   }
 
   // «Продолжить» из карточки (continue.js): та же серия или следующая, если эта досмотрена
   window.HomeSrc = window.HomeSrc || {};
+  function kinoCatalogTmdb(card) {
+    return validTmdbId(card);
+  }
+
+  function kinoDetailsPath(id, season, card) {
+    var title = card && (card.title || card.name || card.original_title || card.original_name);
+    var query = ['catalog_season=' + season];
+    var tmdb = kinoCatalogTmdb(card);
+    if (tmdb) {
+      var media = season > 0 ? 'tv' : card.media_type || card.type;
+      if (media !== 'movie' && media !== 'tv') media = card.name || card.original_name ? 'tv' : 'movie';
+      query.push('catalog_tmdb=' + tmdb, 'catalog_media=' + media);
+    }
+    if (typeof title === 'string' && title.trim())
+      query.push('catalog_title=' + encodeURIComponent(Array.from(title.trim()).slice(0,160).join('')));
+    return 'items/' + id + '?' + query.join('&');
+  }
+
+  function withKinoSeason(item, season, card, ok, fail, waitBudget, current, cancelToken, reqTimeout) {
+    if (!season) return fail();
+    var eps = Array.isArray(season.episodes) ? season.episodes : [];
+    if (eps.length) return ok(item, season);
+    get(kinoDetailsPath(item.id, season.number, card), function (d) {
+      var loaded = d && d.item && d.item.seasons && d.item.seasons.find(function (s) { return s.number === season.number; });
+      var loadedEps = Array.isArray(loaded && loaded.episodes) ? loaded.episodes : [];
+      if (!loaded || !loadedEps.length) return fail();
+      season.episodes = loadedEps;
+      var merged = (item.seasons || []).map(function (s) { return s.number === loaded.number ? loaded : s; });
+      ok($.extend({}, item, { seasons: merged }), loaded);
+    }, fail, reqTimeout || 14000, current, waitBudget, cancelToken);
+  }
+
+  function nextKinoEpisode(seasons, season, episode) {
+    var si = seasons.findIndex(function (s) { return s.number === season; });
+    if (si < 0) return undefined;
+    var eps = (Array.isArray(seasons[si].episodes) ? seasons[si].episodes : []).slice().sort(function (a, b) { return a.number - b.number; });
+    var ei = eps.findIndex(function (e) { return e.number === episode; });
+    if (ei < 0) return undefined;
+    if (ei + 1 < eps.length) return { season: seasons[si].number, ep: eps[ei + 1].number };
+    var next = seasons[si + 1];
+    if (!next) return null;
+    var nextEps = (Array.isArray(next.episodes) ? next.episodes : []).slice().sort(function (a, b) { return a.number - b.number; });
+    var first = (nextEps[0] && nextEps[0].number) || next.first_episode;
+    return first ? {season:next.number, ep:first} : undefined;
+  }
+
   window.HomeSrc.kinopub = {
     // Какая серия идёт после rec (досмотренной) по данным Кинопаба: cb({season, ep}) или cb(null), если дальше ничего нет; cb(undefined) — не удалось узнать
-    next: function (rec, cb) {
-      get('items/' + rec.item, function (d) {
+    next: function (rec, cb, movie) {
+      get(kinoDetailsPath(rec.item, rec.season || 0, movie), function (d) {
         var item = d && d.item;
         if (!item || !item.seasons || !item.seasons.length) return cb(undefined);
         var seasons = item.seasons.slice().sort(function (a, b) { return a.number - b.number; });
-        var si = -1, ei = -1;
-        seasons.forEach(function (s, i) { if (s.number === rec.season) si = i; });
-        if (si < 0) return cb(undefined);
-        seasons[si].episodes.forEach(function (e, i) { if (e.number === rec.ep) ei = i; });
-        if (ei < 0) return cb(undefined);
-        ei++;
-        if (ei >= seasons[si].episodes.length) { si++; ei = 0; }
-        if (si >= seasons.length || !seasons[si].episodes[ei]) return cb(null);
-        cb({ season: seasons[si].number, ep: seasons[si].episodes[ei].number });
+        cb(nextKinoEpisode(seasons, rec.season, rec.ep));
       }, function () { cb(undefined); });
     },
-    resume: function (rec, movie, media, ok, fail) {
-      currentCard = movie;
-      get('items/' + rec.item, function (d) {
+    resume: function (rec, movie, media, ok, fail, cancelToken) {
+      var activity = Lampa.Activity && Lampa.Activity.active();
+      var owner = window.HomeUser && window.HomeUser.owner;
+      function stillNeeded() {
+        var now = activity && Lampa.Activity.active();
+        return !(cancelToken && cancelToken.cancelled)
+          && owner === (window.HomeUser && window.HomeUser.owner)
+          && (!activity || (now && now.activity === activity.activity));
+      }
+      get(kinoDetailsPath(rec.item, rec.season || 0, movie), function (d) {
         var item = d && d.item;
         if (!item) return fail('Кинопаб не вернул тайтл');
         var list, season = 0, idx = 0;
         if (item.seasons && item.seasons.length) {
           var seasons = item.seasons.slice().sort(function (a, b) { return a.number - b.number; });
-          var si = -1, ei = -1;
-          seasons.forEach(function (s, i) { if (s.number === rec.season) si = i; });
-          if (si < 0) return fail('сезон ' + rec.season + ' не найден');
-          seasons[si].episodes.forEach(function (e, i) { if (e.number === rec.ep) ei = i; });
-          if (ei < 0) return fail('серия ' + rec.ep + ' не найдена');
-          if (rec.done) {
-            ei++;
-            if (ei >= seasons[si].episodes.length) {
-              si++; ei = 0;
-              if (si >= seasons.length) return fail('следующей серии нет');
-            }
-          }
-          var ep = seasons[si].episodes[ei];
-          if (!ep || !pickUrl(ep.files)) return fail('нет доступного потока');
-          playSeries(item, seasons[si].number, ep.number, false);
-          return ok();
+          var target = rec.done ? nextKinoEpisode(seasons, rec.season, rec.ep) : {season:rec.season, ep:rec.ep};
+          if (!target) return fail(target === null ? 'следующей серии нет' : 'серия не найдена');
+          var seasonData = seasons.find(function (s) { return s.number === target.season; });
+          if (!seasonData) return fail('сезон не найден');
+          return withKinoSeason(item, seasonData, movie, function (loaded, selected) {
+            var ep = (Array.isArray(selected.episodes) ? selected.episodes : []).find(function (e) { return e.number === target.ep; });
+            if (!ep || !kinoWebUrl(loaded, selected.number, ep)) return fail('серия не найдена');
+            openKinoAudio(loaded, selected.number, ep, function () { Lampa.Controller.toggle(baseCtrl()); }, false, rec.voice, rec, movie);
+            ok();
+          }, function () { fail('Кинопаб не загрузил сезон'); }, undefined, stillNeeded, cancelToken);
         } else {
           list = item.videos || [];
           if (rec.ep != null) list.forEach(function (v, i) { if (v.number === rec.ep) idx = i; });
         }
-        if (!list[idx] || !pickUrl(list[idx].files)) return fail('нет доступного потока');
-        playList(item, season, list, idx);
+        if (!list[idx] || !kinoWebUrl(item, season, list[idx])) return fail('видео не найдено');
+        openKinoAudio(item, season, list[idx], function () { Lampa.Controller.toggle(baseCtrl()); }, false, rec.voice, rec, movie);
         ok();
-      }, function () { fail('Кинопаб не отвечает'); });
+      }, function () { fail('Кинопаб не отвечает'); }, undefined, stillNeeded, undefined, cancelToken);
     }
   };
 
@@ -849,114 +1210,163 @@
   // Lampa Media Center: «Смотреть все» из ленты лаунчера — страница раздела со своей бесконечной прокруткой (kp_list подгружает следующие страницы сам)
   window.__kp_section = function (title, mode) { try { openSection(title, mode, true); } catch (e) {} };
 
+  var pendingItemOpen;
   function openItem(card) {
     var id = card.kp_id || (card.kp && card.kp.id);
     if (!id) return;
-    // Going back from episodes supplies only kp_id; keep the canonical TMDB identity.
-    if (!card.id && currentCard && (currentCard.kp_id || (currentCard.kp && currentCard.kp.id)) == id) card = currentCard;
-    currentCard = card;
     var prev = baseCtrl();
-    Lampa.Noty.show('Кинопаб: загрузка…');
-    get('items/' + id, function (d) {
-      var item = d.item;
+    var active = Lampa.Activity.active();
+    var activity = active && active.activity;
+    var owner = window.HomeUser && HomeUser.owner;
+    if (pendingItemOpen && pendingItemOpen.id === id && pendingItemOpen.activity === activity
+        && pendingItemOpen.owner === owner) return;
+    if (pendingItemOpen) pendingItemOpen.finish();
+    var opening = {id:id, activity:activity, owner:owner, finish:finish};
+    pendingItemOpen = opening;
+    var close = function () {};
+    var prepTimer = typeof setTimeout === 'function' ? setTimeout(function () {
+      prepTimer = null;
+      if (pendingItemOpen !== opening) return;
+      close = showKinoPreparation('Загружаем карточку Кинопаба…', finish, finish);
+    }, 900) : null;
+    if (!prepTimer) close = showKinoPreparation('Загружаем карточку Кинопаба…', finish, finish);
+    function stillOpening() {
+      var now = Lampa.Activity.active();
+      var valid = pendingItemOpen === opening && owner === (window.HomeUser && HomeUser.owner)
+        && (!activity || (now && now.activity === activity));
+      if (!valid) finish();
+      return valid;
+    }
+    function finish() {
+      if (pendingItemOpen !== opening) return;
+      pendingItemOpen = null;
+      if (prepTimer && typeof clearTimeout === 'function') { clearTimeout(prepTimer); prepTimer = null; }
+      close();
+      try { if (activity && activity.loader) activity.loader(false); } catch (e) {}
+    }
+    var details = kinoDetailsPath(id, 0, card);
+    get(details, function (d) {
+      if (!stillOpening()) return;
+      finish();
+      var item = d && d.item;
+      if (!item) { Lampa.Noty.show('Кинопаб: пустой ответ'); return; }
+      showLoaded(item, card, prev);
+    }, function (xhr) {
+      if (!stillOpening()) return;
+      finish();
+      var error = xhr && xhr.responseJSON && xhr.responseJSON.error;
+      if (error === 'user_banned') { Lampa.Noty.show('Кинопаб: аккаунт заблокирован'); return; }
+      if (error === 'browser_login') { Lampa.Noty.show('Кинопаб: требуется вход в Chrome'); return; }
+      if (error === 'chrome_catalog_rate_limited') { Lampa.Noty.show('Кинопаб: каталог временно ограничил запросы'); return; }
+      if (error === 'chrome_catalog_busy') { Lampa.Noty.show('Кинопаб: каталог занят. Повторите позже'); return; }
+      if (card.kp && card.kp.id && (!xhr || xhr.status === 0 || xhr.status >= 500)) {
+        Lampa.Noty.show('Кинопаб: показаны сохранённые данные');
+        showLoaded(card.kp, card, prev);
+        return;
+      }
+      Lampa.Noty.show('Кинопаб: не удалось открыть карточку');
+    }, 14000, stillOpening);
+  }
+
+  function showLoaded(item, card, prev) {
       if (item.seasons && item.seasons.length) {
         Lampa.Select.show({
-          title: splitTitle(item.title).ru,
+          title: $('<span>').text(splitTitle(item.title).ru).html(),
           items: item.seasons.map(function (s) {
-            var w = s.episodes.filter(function (e) { return epDone(item, s, e); }).length;
-            return { title: 'Сезон ' + s.number, subtitle: 'просмотрено ' + w + ' из ' + s.episodes.length, season: s };
+            var episodes = Array.isArray(s.episodes) ? s.episodes : [];
+            var total = episodes.length ? episodes.length : (Number(s.episode_count) || 0);
+            var w = episodes.length
+              ? episodes.filter(function (e) { return epDone(item, s, e, card); }).length
+              : (Number(s.watched_count) || 0);
+            return { title: 'Сезон ' + s.number, subtitle: total ? 'просмотрено ' + w + ' из ' + total : '', season: s };
           }),
           onBack: function () { Lampa.Controller.toggle(prev); },
-          onSelect: function (a) { openEpisodes(item, a.season, prev); },
-          onLong: function (a) { seasonMenu(item, a.season, prev, card); }
+          onSelect: function (a) { withKinoSeason(item, a.season, card, function (loaded, season) { openEpisodes(loaded, season, prev, card); },
+            function () { Lampa.Noty.show('Кинопаб: не удалось загрузить сезон'); }); },
+          onLong: function (a) { withKinoSeason(item, a.season, card, function (loaded, season) { seasonMenu(loaded, season, prev, card); },
+            function () { Lampa.Noty.show('Кинопаб: не удалось загрузить сезон'); }); }
         });
       } else if (item.videos && item.videos.length > 1) {
         Lampa.Select.show({
           title: splitTitle(item.title).ru,
           items: item.videos.map(function (v, i) { return { title: v.title || ('Часть ' + (i + 1)), idx: i }; }),
           onBack: function () { Lampa.Controller.toggle(prev); },
-          onSelect: function (a) { playList(item, 0, item.videos, a.idx); }
+          onSelect: function (a) { openKinoAudio(item, 0, item.videos[a.idx], function () { showLoaded(item, card, prev); }, false, undefined, undefined, card); }
         });
       } else if (item.videos && item.videos.length) {
-        playList(item, 0, item.videos, 0);
+        openKinoAudio(item, 0, item.videos[0], function () { Lampa.Controller.toggle(prev); }, false, undefined, undefined, card);
       } else {
         Lampa.Noty.show('Кинопаб: видео не найдено');
       }
-    }, function () {
-      Lampa.Noty.show('Кинопаб: не удалось загрузить');
-    });
   }
 
   // ---------- отметки просмотра: серия и сезон (удержание «ОК» в списке) ----------
-  function epLocalHash(item, season, e) {
-    return nativeHash(item, season.number, { number: e.number, id: e.id }, season.episodes.length);
+  function epLocalHash(item, season, e, card) {
+    return nativeHash(item, season.number, { number: e.number, id: e.id }, season.episodes.length, card);
   }
 
-  function epDone(item, season, e) {
-    var local = '';
-    try { local = window.__home_state(Lampa.Timeline.view(epLocalHash(item, season, e))).s; } catch (x) {}
-    return (window.HomeUser ? false : e.watched === 1) || local === 'watched';
+  function epDone(item, season, e, card) {
+    var tl = null, local = '';
+    try {
+      tl = Lampa.Timeline.view(epLocalHash(item, season, e, card));
+      local = window.__home_state(tl).s;
+    } catch (x) {}
+    if (local === 'watched') return true;
+    if (local === 'started' || (tl && tl.op === 'reset')) return false;
+    if (item && item.profile_watched === true) return e.watched === 1;
+    return !window.HomeUser && e.watched === 1;
   }
 
   // status: 1 — просмотрено, 0 — снять. Сервер kino.pub (меняем только если состояние отличается) и локальный таймлайн (метка в списке)
-  function setEpisode(item, season, e, status, done) {
-    if (window.HomeUser && currentCard && currentCard.id) {
-      var duration = Lampa.Timeline.view(epLocalHash(item, season, e)).duration || e.duration || 3600;
-      return window.HomeEpisodeMark({ id:'tv-'+currentCard.id+'-s'+season.number+'e'+e.number,
-        hash:epLocalHash(item,season,e),card:currentCard.id+'_tv',position:status?duration:0,
-        duration:duration,percent:status?100:0,watched_at:Date.now(),op:status?'completed':'reset' }, done);
+  function setEpisode(item, season, e, status, done, card) {
+    var hash = epLocalHash(item, season, e, card);
+    var tmdb = validTmdbId(card);
+    var validSe = season.number >= 0 && season.number <= 999 && Number(e.number) >= 0 && Number(e.number) <= 9999;
+    var tlId = (tmdb && validSe) ? 'tv-' + tmdb + '-s' + season.number + 'e' + e.number : 'tl-' + hash;
+    var tlCard = (tmdb && validSe) ? tmdb + '_tv' : '';
+    if (window.HomeUser && tmdb) {
+      var duration = Lampa.Timeline.view(hash).duration || e.duration || 3600;
+      return window.HomeEpisodeMark({ id: tlId,
+        hash: hash, card: tlCard, position: status ? duration : 0,
+        duration: duration, percent: status ? 100 : 0, watched_at: Date.now(), op: status ? 'completed' : 'reset' }, done);
     }
     var finish = function () {
       try {
-        var tl = Lampa.Timeline.view(epLocalHash(item, season, e));
+        var tl = Lampa.Timeline.view(hash);
         if (status === 1) { tl.duration = tl.duration || e.duration || 3600; tl.time = tl.duration; tl.percent = 100; }
         else { tl.time = 0; tl.percent = 0; }
         Lampa.Timeline.update(tl);
-        if(window.HomeUser&&currentCard&&currentCard.id)postTl([{id:'tv-'+currentCard.id+'-s'+season.number+'e'+e.number,hash:epLocalHash(item,season,e),card:currentCard.id+'_tv',position:tl.time||0,duration:tl.duration||0,percent:tl.percent||0,watched_at:Date.now(),op:status===1?'completed':'reset'}]);
+        if (window.HomeUser) postTl([{ id: tlId, hash: hash, card: tlCard, position: tl.time || 0, duration: tl.duration || 0, percent: tl.percent || 0, watched_at: Date.now(), op: status === 1 ? 'completed' : 'reset' }]);
       } catch (x) {}
       if (done) done(true);
     };
-    var server = e.watched === 1;
-    var w = e.watching || {};
-    if ((status === 1 && !server) || (status === 0 && server))
-      get('watching/toggle?id=' + item.id + '&season=' + season.number + '&video=' + e.number, finish, finish);
-    else if (status === 0 && w.time > 0)
-      get('watching/marktime?id=' + item.id + '&season=' + season.number + '&video=' + e.number + '&time=0', finish, finish);
-    else finish();
+    finish();
   }
 
-  function episodeMenu(item, season, idx, prev) {
+  function episodeMenu(item, season, idx, prev, card) {
     var e = season.episodes[idx];
-    var done = epDone(item, season, e);
+    var done = epDone(item, season, e, card);
     var reopen = function () {
-      get('items/' + item.id, function (d) {
+      get(kinoDetailsPath(item.id, season.number, card), function (d) {
         var it = d.item;
         var s = (it.seasons || []).filter(function (x) { return x.number === season.number; })[0];
-        if (s) openEpisodes(it, s, prev); else openItem({ kp_id: item.id });
+        if (s) openEpisodes(it, s, prev, card); else openItem(card || { kp_id: item.id });
       }, function () { Lampa.Controller.toggle(prev); });
     };
     // hide не вызывает onBack списка серий, иначе загрузка сезонов затирает это меню.
     Lampa.Select.hide();
     Lampa.Select.show({
       title: e.number + '. ' + splitTitle(e.title).ru,
-      items: [{ title: done ? 'Снять отметку просмотра' : 'Отметить просмотренным', act: 'toggle' }],
+      items: [{ title: 'Смотреть с начала', act: 'restart' }, { title: done ? 'Снять отметку просмотра' : 'Отметить просмотренным', act: 'toggle' }],
       onBack: reopen,
-      onSelect: function () {
+      onSelect: function (action) {
+        if (action.act === 'restart') return openKinoAudio(item, season.number, e, reopen, true, undefined, undefined, card);
         setEpisode(item, season, e, done ? 0 : 1, function (confirmed) {
           if(!confirmed){Lampa.Noty.show('Отметка ожидает синхронизации');reopen();return;}
           Lampa.Noty.show(done ? 'Отметка снята' : 'Отмечено как просмотренное');
           setTimeout(reopen, 200);
-        });
+        }, card);
       }
-    });
-  }
-
-  function chooseStart(item, season, e, prev) {
-    Lampa.Select.show({
-      title: e.number + '. ' + splitTitle(e.title).ru,
-      items: [{ title: 'С начала', restart: true }, { title: 'С сохранённого места', restart: false }],
-      onBack: function () { openEpisodes(item, season, prev); },
-      onSelect: function (a) { playSeries(item, season.number, e.number, !!a.restart); }
     });
   }
 
@@ -973,37 +1383,46 @@
           if (!left) return reopen();
           Lampa.Noty.show(a.act ? 'Отмечаю сезон…' : 'Снимаю отметки…');
           list.forEach(function (e) {
-            setEpisode(item, season, e, a.act, function (confirmed) { pending = pending || !confirmed; if (--left === 0) { Lampa.Noty.show(pending ? 'Часть отметок ожидает синхронизации' : 'Готово'); reopen(); } });
+            setEpisode(item, season, e, a.act, function (confirmed) { pending = pending || !confirmed; if (--left === 0) { Lampa.Noty.show(pending ? 'Часть отметок ожидает синхронизации' : 'Готово'); reopen(); } }, card);
           });
         }
       });
     }, 200);
   }
 
-  function openEpisodes(item, season, prev) {
+  function openEpisodes(item, season, prev, card) {
+    if (item.capture_card === true && Array.isArray(item.seasons)) {
+      var sortedSeasons = item.seasons.slice().sort(function (a, b) { return a.number - b.number; });
+      var si = sortedSeasons.findIndex(function (s) { return s.number === season.number; });
+      var nextSeason = si >= 0 ? sortedSeasons[si + 1] : null;
+      if (nextSeason && !(Array.isArray(nextSeason.episodes) && nextSeason.episodes.length)) {
+        withKinoSeason(item, nextSeason, card, function () {}, function () {}, 12000);
+      }
+    }
     var first = 0;
-    season.episodes.forEach(function (e, i) { if (!first && !epDone(item, season, e)) first = i + 1; });
+    season.episodes.forEach(function (e, i) { if (!first && !epDone(item, season, e, card)) first = i + 1; });
     Lampa.Select.show({
       home_episodes: true,
-      title: splitTitle(item.title).ru + ' · сезон ' + season.number + ' (удержание ОК — отметка)',
+      title: $('<span>').text(splitTitle(item.title).ru).html() + ' · сезон ' + season.number + ' (удержание ОК — отметка)',
       items: season.episodes.map(function (e, i) {
         var w = e.watching || {};
         var local = { s: '' };
-        try { local = window.__home_state(Lampa.Timeline.view(nativeHash(item, season.number, { number: e.number, id: e.id }, season.episodes.length))); } catch (x) {}
-        var done = epDone(item, season, e);
+        try { local = window.__home_state(Lampa.Timeline.view(nativeHash(item, season.number, { number: e.number, id: e.id }, season.episodes.length, card))); } catch (x) {}
+        var done = epDone(item, season, e, card);
         if(window.HomeUser)w={};
         var part = !done && (w.time > 60 || local.s === 'started');
         var sub = done ? 'просмотрено' : (w.time > 60 ? 'остановлено на ' + Math.round(w.time / 60) + ' мин' : (part ? 'начато' : ''));
+        if (e.kp_status === 'missing') sub = sub ? sub + ' · нет на Кинопаб' : 'нет на Кинопаб';
+        else if (e.kp_status === 'unverified') sub = sub ? sub + ' · не проверено' : 'не проверено';
         var mk = done ? '<span style="color:#2ecc71;font-weight:700">✓</span> ' : (part ? '<span style="color:#f9a825;font-weight:700">▶</span> ' : '');
-        return { title: mk + e.number + '. ' + splitTitle(e.title).ru, subtitle: sub, idx: i, selected: (first ? i === first - 1 : i === 0) };
+        return { title: mk + e.number + '. ' + $('<span>').text(splitTitle(e.title).ru).html(), subtitle: sub, idx: i, selected: (first ? i === first - 1 : i === 0) };
       }),
-      onBack: function () { openItem({ kp_id: item.id }); },
+      onBack: function () { openItem(card || { kp_id: item.id }); },
       onSelect: function (a) {
         var e = season.episodes[a.idx];
-        if (epDone(item, season, e)) chooseStart(item, season, e, prev);
-        else playSeries(item, season.number, e.number, false);
+        openKinoAudio(item, season.number, e, function () { openEpisodes(item, season, prev, card); }, false, undefined, undefined, card);
       },
-      onLong: function (a) { episodeMenu(item, season, a.idx, prev); }
+      onLong: function (a) { episodeMenu(item, season, a.idx, prev, card); }
     });
   }
 
@@ -1031,7 +1450,6 @@
       if (isSerial(item)) {
         items.push({ title: item.subscribed ? 'Убрать из «Я смотрю»' : 'Добавить в «Я смотрю»', act: 'watchlist' });
       }
-      items.push({ title: 'Закладки kino.pub', subtitle: (item.bookmarks && item.bookmarks.length) ? item.bookmarks.map(function (f) { return f.title; }).join(', ') : 'не в закладках', act: 'bookmarks' });
       items.push({ title: 'Отметить просмотренным', act: 'seen', st: 1 });
       items.push({ title: 'Снять отметку просмотра', act: 'seen', st: 0 });
 
@@ -1041,84 +1459,92 @@
         onBack: function () { Lampa.Controller.toggle(prev); },
         onSelect: function (a) {
           if (a.act === 'watchlist') {
-            get('watching/togglewatchlist?id=' + id, function () {
+            var onWatchlistDone = function () {
               Lampa.Noty.show(item.subscribed ? 'Убрано из «Я смотрю»' : 'Добавлено в «Я смотрю»');
               Lampa.Controller.toggle(prev);
-            }, function () { Lampa.Noty.show('Кинопаб: не удалось изменить'); Lampa.Controller.toggle(prev); });
-          } else if (a.act === 'bookmarks') {
-            setTimeout(function () { openFolders(id, title, prev); }, 350);
+            };
+            var onWatchlistFail = function () { Lampa.Noty.show('Кинопаб: не удалось изменить'); Lampa.Controller.toggle(prev); };
+            if (!window.HomeUser) { Lampa.Noty.show('Кинопаб: требуется локальный профиль'); Lampa.Controller.toggle(prev); return; }
+            var wlTmdb = validTmdbId(card);
+            if (!wlTmdb) { Lampa.Noty.show('Кинопаб: карточка без TMDB'); Lampa.Controller.toggle(prev); return; }
+            $.ajax({ url: BASE + '/kp/watchlist/toggle?type=' + cardMedia(card) + '&tmdb=' + wlTmdb,
+              dataType: 'json', success: onWatchlistDone, error: onWatchlistFail });
           } else if (a.act === 'seen') {
-            markSeen(item, a.st, prev);
+            markSeen(item, a.st, prev, card);
           }
         }
       });
     }, function () { Lampa.Noty.show('Кинопаб: не удалось загрузить'); });
   }
 
-  function markSeen(item, status, prev) {
-    var calls = [];
+  function markSeen(item, status, prev, card) {
+    if (!window.HomeUser) {
+      Lampa.Noty.show('Кинопаб: требуется локальный профиль');
+      return Lampa.Controller.toggle(prev);
+    }
+    var tlTmdb = validTmdbId(card) || (card && card.id);
+    var media = cardMedia(card);
+    var rows = [];
     if (item.seasons && item.seasons.length) {
       item.seasons.forEach(function (s) {
-        s.episodes.forEach(function (e) {
+        (s.episodes || []).forEach(function (e) {
           var already = e.watched === 1;
-          if ((status === 1 && !already) || (status === 0 && already))
-            calls.push('watching/toggle?id=' + item.id + '&season=' + s.number + '&video=' + e.number);
+          if ((status === 1 && !already) || (status === 0 && already)) {
+            var h = tlHash(item, s.number, e, card);
+            var dur = e.duration || 3600;
+            rows.push({
+              id: tlTmdb ? ('tv-' + tlTmdb + '-s' + s.number + 'e' + e.number) : null,
+              hash: h,
+              card: tlTmdb ? (tlTmdb + '_tv') : '',
+              position: status === 1 ? dur : 0,
+              duration: dur,
+              percent: status === 1 ? 100 : 0,
+              watched_at: Date.now(),
+              op: status === 1 ? 'completed' : 'reset'
+            });
+            try {
+              var tl = Lampa.Timeline.view(h);
+              tl.duration = tl.duration || dur;
+              tl.time = status === 1 ? tl.duration : 0;
+              tl.percent = status === 1 ? 100 : 0;
+              Lampa.Timeline.update(tl);
+            } catch (x) {}
+          }
         });
       });
     } else if (item.videos && item.videos.length) {
       item.videos.forEach(function (v) {
         var already = v.watched === 1;
-        if ((status === 1 && !already) || (status === 0 && already))
-          calls.push('watching/toggle?id=' + item.id + '&video=' + v.number);
+        if ((status === 1 && !already) || (status === 0 && already)) {
+          var h = tlHash(item, 0, v, card);
+          var dur = v.duration || 3600;
+          rows.push({
+            id: tlTmdb ? ('movie-' + tlTmdb) : null,
+            hash: h,
+            card: tlTmdb ? (tlTmdb + '_' + media) : '',
+            position: status === 1 ? dur : 0,
+            duration: dur,
+            percent: status === 1 ? 100 : 0,
+            watched_at: Date.now(),
+            op: status === 1 ? 'completed' : 'reset'
+          });
+          try {
+            var tl = Lampa.Timeline.view(h);
+            tl.duration = tl.duration || dur;
+            tl.time = status === 1 ? tl.duration : 0;
+            tl.percent = status === 1 ? 100 : 0;
+            Lampa.Timeline.update(tl);
+          } catch (x) {}
+        }
       });
     }
-    if (!calls.length) {
+    if (!rows.length) {
       Lampa.Noty.show('Ничего менять не нужно');
       return Lampa.Controller.toggle(prev);
     }
-    var left = calls.length;
-    Lampa.Noty.show(status ? 'Отмечаю просмотренным…' : 'Снимаю отметки…');
-    calls.forEach(function (c) {
-      get(c, function () { if (--left === 0) { Lampa.Noty.show('Готово'); Lampa.Controller.toggle(prev); } },
-        function () { if (--left === 0) { Lampa.Noty.show('Готово, часть запросов не прошла'); Lampa.Controller.toggle(prev); } });
-    });
-  }
-
-  // Папки закладок kino.pub для элемента: нажатие переключает принадлежность папке
-  function openFolders(id, title, prev) {
-    get('bookmarks', function (all) {
-      get('bookmarks/get-item-folders?item=' + id, function (cur) {
-        var have = {};
-        (cur.folders || []).forEach(function (f) { have[f.id] = true; });
-        var items = (all.items || []).map(function (f) {
-          return { title: (have[f.id] ? '✓  ' : '·  ') + f.title, subtitle: f.count + ' шт.', folder: f, has: !!have[f.id] };
-        });
-        items.push({ title: '+  Создать папку', create: true });
-
-        Lampa.Select.show({
-          title: title + ' · закладки',
-          items: items,
-          onBack: function () { Lampa.Controller.toggle(prev); },
-          onSelect: function (a) {
-            if (a.create) {
-              Lampa.Input.edit({ title: 'Название папки', value: '', free: true, nosave: true }, function (val) {
-                if (!val) return openFolders(id, title, prev);
-                postForm('bookmarks/create', { title: val }, function () {
-                  Lampa.Noty.show('Папка создана');
-                  setTimeout(function () { openFolders(id, title, prev); }, 350);
-                }, function () { Lampa.Noty.show('Не удалось создать папку'); });
-              });
-              return;
-            }
-            // remove-item принимает только JSON, add — и форму, и JSON
-            (a.has ? post : postForm)(a.has ? 'bookmarks/remove-item' : 'bookmarks/add', { item: id, folder: a.folder.id }, function () {
-              Lampa.Noty.show(a.has ? 'Убрано из «' + a.folder.title + '»' : 'Добавлено в «' + a.folder.title + '»');
-              setTimeout(function () { openFolders(id, title, prev); }, 350);
-            }, function () { Lampa.Noty.show('Кинопаб: не удалось изменить закладки'); });
-          }
-        });
-      });
-    });
+    postTl(rows);
+    Lampa.Noty.show(status ? 'Отмечено просмотренным' : 'Отметка просмотра снята');
+    Lampa.Controller.toggle(prev);
   }
 
   // ---------- сетка раздела ----------
@@ -1225,7 +1651,11 @@
       if(element.history_card)card.onMenu=function(){rowMenu('history',card.render(),element);};
       if (element.source === 'kinopub') {
         card.onMenu = function () { openCardMenu(element); };
-        card.onEnter = function () { openItem(element); };
+        card.onEnter = function () {
+          var tmdb = parseInt(element.id, 10);
+          if (String(element.id) === String(tmdb) && tmdb > 0) nativeOpen(element);
+          else openItem(element);
+        };
       }
     };
 
@@ -1294,7 +1724,21 @@
   }
 
   function openKinopubMenu() {
-    ensureAuth(openSettings);
+    var activity = Lampa.Activity.active(), owner = window.HomeUser && HomeUser.owner;
+    function current() { return activity === Lampa.Activity.active() && owner === (window.HomeUser && HomeUser.owner); }
+    $.ajax({ url: BASE + '/kp/chrome/session', dataType: 'json', timeout: 5000, cache: false,
+      success: function (data) {
+        if (!current()) return;
+        var labels = { active: 'Сессия подтверждена', login_required: 'Кинопаб не активирован',
+          unavailable: 'Кинопаб недоступен', unassigned: 'Chrome не назначен', unknown: 'Сессия требует подтверждения' };
+        Lampa.Noty.show(labels[data && data.state] || labels.unavailable);
+      },
+      error: function (x) {
+        if (!current()) return;
+        if (x.status === 404) ensureAuth(openSettings);
+        else Lampa.Noty.show('Кинопаб недоступен');
+      }
+    });
   }
 
   // ---------- боковое меню ----------
@@ -1526,8 +1970,11 @@
       try {
         if (obj && obj.component === 'full') {
           var c = obj.card || {};
-          if (obj.source === 'kinopub' || c.source === 'kinopub') {
-            openItem(c.kp_id ? c : { kp_id: parseInt(String(obj.id || c.id).replace('kp', ''), 10) });
+          var cid = c.id || obj.id;
+          var tmdb = parseInt(cid, 10);
+          var movieCard = String(cid) === String(tmdb) && tmdb > 0 && !(c.name || obj.method === 'tv');
+          if ((obj.source === 'kinopub' || c.source === 'kinopub') && !movieCard) {
+            openItem(c.kp_id ? c : { kp_id: parseInt(String(cid).replace('kp', ''), 10) });
             return;
           }
         }
@@ -1599,6 +2046,11 @@
       construct: function (target, args) {
         var inst = new (Function.prototype.bind.apply(target, [null].concat(args)))();
         window.__kp_hls = inst;
+        try {
+          inst.on(Orig.Events.MANIFEST_PARSED, function () {
+            if (inst.levels && inst.levels.length > 1) inst.currentLevel = inst.levels.length - 1;
+          });
+        } catch (e) {}
         return inst;
       }
     });
@@ -1639,15 +2091,85 @@
   }
 
   // ---------- страница карточки: кнопка «Кинопаб» рядом с торрентами ----------
-  var lookupCache = {};
+  var lookupCache = new Map();
+  var lookupRequests = new Map();
+  var lookupOwner;
+  var lookupCardGeneration = 0;
+  var lastWarmAt = 0;
 
-  function lookupKp(media, tmdbId, cb) {
-    var key = media + ':' + tmdbId;
-    if (lookupCache[key] !== undefined) return cb(lookupCache[key]);
+  function warmKp() {
+    var now = Date.now();
+    if (now - lastWarmAt < 15000) return;
+    lastWarmAt = now;
+    try {
+      $.ajax({
+        url: BASE + '/kp/playback/warm',
+        type: 'POST',
+        dataType: 'json',
+        timeout: 3000,
+        cache: false,
+        headers: hdr(),
+        error: function () {}
+      });
+    } catch (e) {}
+  }
+
+  function lookupKp(media, tmdbId, cb, poll) {
+    var owner = window.HomeUser && HomeUser.owner;
+    if (lookupOwner !== owner) {
+      lookupOwner = owner;
+      lookupCache.clear();
+      lookupRequests.clear();
+    }
+    var headers = hdr();
+    var key = (headers['X-KP-Profile'] || '') + ':' + media + ':' + tmdbId;
+    var cached = lookupCache.get(key);
+    if (cached && cached.until > Date.now()) return cb(cached.kp, cached.pending, cached.checking);
+    var waiters = lookupRequests.get(key);
+    if (waiters) { waiters.push(cb); return; }
+    waiters = [cb];
+    lookupRequests.set(key, waiters);
+    function finish(kp, pending, checking, episodesChecking) {
+      if (lookupRequests.get(key) !== waiters) return;
+      lookupRequests.delete(key);
+      if (owner !== (window.HomeUser && HomeUser.owner)) return;
+      if (!pending) {
+        lookupCache.set(key, { kp: kp, until: Date.now() + (kp ? 10 * 60000 : 60000) });
+        if (kp) {
+          try {
+            if (typeof hasCache !== 'undefined') {
+              hasCache[media + ':' + tmdbId] = { kp: kp, t: Date.now() };
+              if (typeof saveHasCache === 'function') saveHasCache();
+            }
+            if (typeof document !== 'undefined' && typeof addBadge === 'function') {
+              var cards = document.querySelectorAll('.card');
+              for (var ci = 0; ci < cards.length; ci++) {
+                var cd = cards[ci].card_data;
+                if (!cd || String(cd.id) !== String(tmdbId)) continue;
+                var cm = cd.name || cd.original_name ? 'tv' : 'movie';
+                if (cm === media) setBadgeText(cards[ci], formatSourceBadge(cd, kp), true);
+              }
+            }
+          } catch (e) {}
+        }
+      } else {
+        kp = kp || (cached && cached.kp) || 0;
+        lookupCache.set(key, { kp: kp, pending: true, checking: checking,
+          until: Date.now() + (checking ? 3500 : 15000) });
+      }
+      if (lookupCache.size > 128) lookupCache.delete(lookupCache.keys().next().value);
+      waiters.forEach(function (done) {
+        if (episodesChecking) done(kp, pending, checking, true);
+        else done(kp, pending, checking);
+      });
+    }
     $.ajax({
-      url: BASE + '/kp/lookup?type=' + media + '&tmdb=' + tmdbId, dataType: 'json', timeout: 40000, cache: false, headers: hdr(),
-      success: function (d) { lookupCache[key] = d.kp || 0; cb(lookupCache[key]); },
-      error: function () { cb(0); }
+      url: BASE + '/kp/lookup?type=' + media + '&tmdb=' + tmdbId + '&discover=true' + (poll ? '&poll=true' : ''),
+      dataType: 'json', timeout: 10000, cache: false, headers: headers,
+      success: function (d) {
+        finish(d && d.kp || 0, !d || d.pending !== false, d && d.checking ? true : undefined, d && d.episodes_checking ? true : undefined);
+      },
+      error: function () { finish(0, true); }
     });
   }
 
@@ -1756,36 +2278,6 @@
     } catch (e) {}
   }
 
-  // Если в TMDB для тайтла нет русского названия или описания (бывает у свежих), берём их из Кинопаба: название, сюжет, «В ролях» и режиссёр
-  function enrichFromKp(render, movie, kp) {
-    var cyr = /[А-Яа-яЁё]/;
-    var title = movie.title || movie.name || '', ov = movie.overview || '';
-    var needTitle = !cyr.test(title), needOv = !ov || !cyr.test(ov);
-    if (!needTitle && !needOv) return;
-    get('items/' + kp, function (d) {
-      var it = d && d.item; if (!it) return;
-      try {
-        if (needTitle) {
-          var ru = splitTitle(it.title).ru;
-          if (ru && cyr.test(ru)) {
-            render.find('.full-start-new__title, .full-start__title').first().text(ru);
-            if (movie.title) movie.title = ru; else movie.name = ru;
-          }
-        }
-        if (needOv && it.plot) {
-          var box = render.find('.full-descr__text').first();
-          if (box.length) {
-            var extra = '';
-            if (it.director) extra += '<br><br><b>Режиссёр:</b> ' + $('<div>').text(it.director).html();
-            if (it.cast) extra += '<br><b>В ролях:</b> ' + $('<div>').text(it.cast).html();
-            box.html($('<div>').text(it.plot).html() + extra);
-          }
-          movie.overview = it.plot;
-        }
-      } catch (x) {}
-    });
-  }
-
   function hookFullPage() {
     Lampa.Listener.follow('full', function (e) {
       if (e.type !== 'complite' || !e.data || !e.data.movie) return;
@@ -1863,19 +2355,65 @@
         if (anchor.length) anchor.after(lb); else render.find('.full-start__buttons, .buttons--container').first().append(lb);
       });
 
-      lookupKp(media, movie.id, function (kp) {
+      var kpRender = e.object.activity.render();
+      var kpGeneration = ++lookupCardGeneration;
+      var kpActivity = e.object.activity;
+      var kpProfile = hdr()['X-KP-Profile'];
+      var kpOwner = window.HomeUser && HomeUser.owner;
+      function currentKinoCard() {
+        var active = Lampa.Activity.active();
+        return lookupCardGeneration === kpGeneration && kpOwner === (window.HomeUser && HomeUser.owner) &&
+          hdr()['X-KP-Profile'] === kpProfile &&
+          active && active.activity === kpActivity;
+      }
+      var kpStatus = kpRender.find('.home-kp-lookup-status').first();
+      if (!kpStatus.length) {
+        kpStatus = $('<div class="home-kp-lookup-status" role="status"></div>');
+        kpRender.find('.full-start__buttons, .full-start-new__buttons').first().after(kpStatus);
+      }
+      kpStatus.text('Кинопаб: проверка доступности…');
+      var kpPolls = 0;
+      var kpMetaRefreshed = false;
+      var kpWarmed = false;
+      function showKinoLookup(kp, pending, checking, episodesChecking) {
+        if (!currentKinoCard()) return;
+        if (checking && kpPolls < 5) {
+          kpPolls++;
+          setTimeout(function () {
+            if (currentKinoCard()) lookupKp(media, movie.id, showKinoLookup, true);
+          }, 4000);
+          return;
+        }
+        if (pending) kpStatus.text('Кинопаб: доступность пока не проверена');
+        else if (episodesChecking && kp) {
+          kpStatus.text('Кинопаб: проверка серий…');
+          setTimeout(function () { if (currentKinoCard()) kpStatus.remove(); }, 16000);
+        }
+        else kpStatus.remove();
         if (!kp) return;
-        var render = e.object.activity.render();
-        enrichFromKp(render, movie, kp);
-        if (render.find('.view--kinopub').length) return;
-        var btn = $('<div class="full-start__button selector view--kinopub">' +
-          '<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>' +
-          '<span>Кинопаб</span></div>');
-        btn.on('hover:enter', function () { setTimeout(function () { openItem($.extend({}, movie, { kp_id: kp })); }, 350); });
-        btn.on('hover:long', function () { setTimeout(function () { openCardMenu({ kp_id: kp }); }, 350); });
-        var after = render.find('.view--torrent').first();
-        if (after.length) after.after(btn); else render.find('.full-start__buttons, .buttons--container').first().append(btn);
-      });
+        if (!kpWarmed) {
+          kpWarmed = true;
+          warmKp();
+        }
+        var render = kpRender;
+        if (!render.find('.view--kinopub').length) {
+          var known = window.HomeKpQuality && window.HomeKpQuality[media + ':' + movie.id + ':kinopub'];
+          var caption = known === undefined ? 'Кинопаб' : (known ? 'Кинопаб · ' + known : 'Кинопаб · качество не указано');
+          var btn = $('<div class="full-start__button selector view--kinopub">' +
+            '<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>' +
+            '<span>' + caption + '</span></div>');
+          btn.on('hover:enter', function () { setTimeout(function () { if (currentKinoCard()) openItem($.extend({}, movie, { kp_id: kp })); }, 350); });
+          btn.on('hover:long', function () { setTimeout(function () { if (currentKinoCard()) openCardMenu($.extend({}, movie, { kp_id: kp })); }, 350); });
+          var after = render.find('.view--torrent').first();
+          if (after.length) after.after(btn); else render.find('.full-start__buttons, .buttons--container').first().append(btn);
+          try { Lampa.Controller.collectionAppend(btn); } catch (x) {}
+        }
+        if (kp > 0 && !kpMetaRefreshed && (kpPolls > 0 || !window.HomeKpQuality || !window.HomeKpQuality[media + ':' + movie.id + ':kinopub'])) {
+          kpMetaRefreshed = true;
+          if (typeof window.HomeKpRefreshCardMeta === 'function') window.HomeKpRefreshCardMeta(media, movie.id);
+        }
+      }
+      lookupKp(media, movie.id, showKinoLookup);
     });
   }
 
@@ -1885,7 +2423,8 @@
   }
 
   function toChannelItem(c) {
-    if (!c || c.kp_legacy || c.source === 'kinopub' || !c.id || String(c.id) !== String(parseInt(c.id, 10))) return null;
+    var tmdb = validTmdbId(c);
+    if (!tmdb) return null;
     var title = c.title || c.name;
     if (!title) return null;
     var tv = c.media_type ? c.media_type === 'tv' : !!(c.name || c.original_name);
@@ -1966,10 +2505,6 @@
 
   // Плеер для локальной библиотеки на этом устройстве: android — внешний Android-плеер (Vimu и др.) через мост приложения,
   // inner — встроенный (Plex транскодирует в HLS). В приложении «Lampa Home» по умолчанию внешний.
-  function androidBridge() {
-    return typeof AndroidJS !== 'undefined' && typeof AndroidJS.openPlayer === 'function' && Lampa.Android && typeof Lampa.Android.openPlayer === 'function';
-  }
-
   function localPlayerPref() {
     var p = prefs().localPlayer;
     if (!p) p = 'inner';   // по умолчанию штатный плеер Lampa; внешний (VIMU) — запасной, выбирается в настройках
@@ -1999,13 +2534,11 @@
         });
       });
       if (rows.length) postTl(rows);
-      kickSync(3000);
     }, 1500);
   });
 
   // episodes: [{ rk, season, episode, title, duration, viewOffset }]; для фильма — один элемент (season 0)
   function playLocal(movie, media, episodes, index) {
-    currentCard = movie;
     var prev = baseCtrl();
     localPlayback(function (cfg) {
       var season = media === 'tv' ? episodes[index].season : 0;
@@ -2043,7 +2576,7 @@
         return;
       }
 
-      startPositionPush(null, season, playlist);
+      startPositionPush(null, season, playlist, movie);
       startPlay(playlist, Math.max(0, startAt));
       Lampa.Player.callback(function () {
         stopPositionPush(true);
@@ -2198,13 +2731,51 @@
     try { localStorage.setItem('kp_has_v1', JSON.stringify(hasCache)); } catch (e) {}
   }
 
-  function addBadge(el, kp, extra) {
+  function formatSourceBadge(d, kpId) {
+    d = d || {};
+    var parts = [];
+    if (d.kp_new_kp > 0) parts.push('KP+' + d.kp_new_kp);
+    if (d.kp_new_tor > 0) parts.push('TOR+' + d.kp_new_tor);
+    if (d.kp_new_an > 0) parts.push('AN+' + d.kp_new_an);
+    if (d.kp_new_lf > 0) parts.push('LF+' + d.kp_new_lf);
+    if (parts.length) return parts.join(' ');
+    return (kpId || d.kp_id) ? 'KP' : '';
+  }
+
+  function ensureBadgeStack(view) {
+    var s = view.querySelector('.card__kstack');
+    if (s) return s;
+    s = document.createElement('div');
+    s.className = 'card__kstack';
+    view.appendChild(s);
+    return s;
+  }
+
+  function setBadgeText(el, text, preserveCounts) {
+    if (!text) return;
     var view = el.querySelector('.card__view');
-    if (!view || view.querySelector('.card__kp')) return;
-    var b = document.createElement('div');
+    if (!view) return;
+    var stack = ensureBadgeStack(view);
+    if (text.indexOf('+') >= 0) {
+      var lfb = stack.querySelector('.card__lf') || view.querySelector('.card__lf');
+      if (lfb) lfb.remove();
+    }
+    var b = stack.querySelector('.card__kp') || view.querySelector('.card__kp');
+    if (b) {
+      if (preserveCounts && b.textContent.indexOf('+') >= 0 && text === 'KP') return;
+      b.textContent = text;
+      if (b.parentNode !== stack) stack.insertBefore(b, stack.firstChild);
+      return;
+    }
+    b = document.createElement('div');
     b.className = 'card__kp';
-    b.textContent = extra ? 'KP ' + extra : 'KP';
-    view.appendChild(b);
+    b.textContent = text;
+    stack.insertBefore(b, stack.firstChild);
+  }
+
+  function addBadge(el, kp, extra) {
+    if (extra) { setBadgeText(el, 'KP ' + extra, false); return; }
+    setBadgeText(el, formatSourceBadge(el.card_data, kp), true);
   }
 
   function flushHas() {
@@ -2217,8 +2788,12 @@
       url: BASE + '/kp/has?keys=' + encodeURIComponent(keys.join(',')), dataType: 'json', timeout: 60000, cache: false, headers: hdr(),
       success: function (d) {
         keys.forEach(function (k) {
-          hasCache[k] = { kp: d[k] || 0, t: Date.now() };
-          (batch[k] || []).forEach(function (el) { if (hasCache[k].kp) addBadge(el, hasCache[k].kp); });
+          var kp = d[k] || 0;
+          if (!kp) return;
+          hasCache[k] = { kp: kp, t: Date.now() };
+          (batch[k] || []).forEach(function (el) {
+            setBadgeText(el, formatSourceBadge(el && el.card_data, kp), true);
+          });
         });
         saveHasCache();
         if (Object.keys(hasQueue).length) hasTimer = setTimeout(flushHas, 300);
@@ -2240,11 +2815,13 @@
       var d = el.card_data;
       if (!d) continue;
       el.setAttribute('data-kp-scanned', '1');
-      if (d.kp_id) { addBadge(el, d.kp_id, d.kp_new > 0 ? '+' + d.kp_new : ''); continue; }
+      var srcBadge = formatSourceBadge(d, d.kp_id || 0);
+      if (d.kp_id) { setBadgeText(el, srcBadge, false); continue; }
+      if (srcBadge) setBadgeText(el, srcBadge, false);
       var id = parseInt(d.id, 10);
       if (!id || String(d.id) !== String(id) || d.source === 'wrestling') continue;
       var key = (d.name || d.original_name ? 'tv' : 'movie') + ':' + id;
-      if (hasCache[key]) { if (hasCache[key].kp) addBadge(el, hasCache[key].kp); continue; }
+      if (hasCache[key]) { if (hasCache[key].kp) setBadgeText(el, formatSourceBadge(d, hasCache[key].kp), true); continue; }
       (hasQueue[key] = hasQueue[key] || []).push(el);
     }
     if (Object.keys(hasQueue).length && !hasTimer) hasTimer = setTimeout(flushHas, 400);
@@ -2252,8 +2829,8 @@
 
   function hookBadges() {
     var style = document.createElement('style');
-    style.textContent = '.card__kp{position:absolute;top:.45em;right:.45em;z-index:3;background:#f9a825;color:#111;' +
-      'font-weight:700;font-size:.75em;line-height:1;padding:.22em .45em;border-radius:.3em;box-shadow:0 0 .3em rgba(0,0,0,.5)}';
+    style.textContent = '.card__kstack{position:absolute;top:.45em;right:.45em;z-index:3;display:flex;flex-direction:row;flex-wrap:wrap;justify-content:flex-end;align-items:flex-start;gap:.22em;max-width:calc(100% - .9em)}' +
+      '.card__kp{background:#f9a825;color:#111;font-weight:700;font-size:.72em;line-height:1.15;padding:.22em .45em;border-radius:.3em;box-shadow:0 0 .3em rgba(0,0,0,.5);white-space:normal;text-align:right;max-width:100%}';
     document.head.appendChild(style);
     loadHasCache();
     var t = null;
@@ -2264,23 +2841,18 @@
     scanCards();
   }
 
-  // Мост на сервере переносит позиции между Lampa и kino.pub. Запускаем через 20 с после последнего обновления
-  // таймлайна (то есть после паузы или конца просмотра), а не во время воспроизведения.
-  var kickTimer = null;
-  function kickSync(delay) {
-    clearTimeout(kickTimer);
-    kickTimer = setTimeout(function () {
-      $.ajax({ url: BASE + '/kp/sync/run', timeout: 120000, cache: false });
-    }, delay);
-  }
-
-  function hookSyncKick() {
-    try {
-      if (Lampa.Timeline && Lampa.Timeline.listener && Lampa.Timeline.listener.follow) {
-        Lampa.Timeline.listener.follow('update', function () { kickSync(20000); });
-      }
-    } catch (e) {}
-    kickSync(12000);
+  // Конец воспроизведения: одна последняя позиция, как возврат из внешнего плеера. Экран не ждёт.
+  var screenAt = 0;
+  function hookWatchScreen() {
+    Lampa.Listener.follow('activity', function (e) {
+      if (!e || e.type !== 'start') return;
+      var kp = (e.object && e.object.kp) || (Lampa.Activity.active() && Lampa.Activity.active().kp);
+      if (kp !== 'watching' && kp !== 'watching_anime' && kp !== 'watching_cartoons') return;
+      var now = Date.now();
+      if (now - screenAt < 2000) return;
+      screenAt = now;
+      $.ajax({ url: BASE + '/kp/screen?kind=watching', timeout: 4000, cache: false, headers: hdr() });
+    });
   }
 
   // Свой логотип вместо штатного (шапка и приветственный экран): домик с «play»
@@ -2416,17 +2988,30 @@
     window.history.back();
   };
 
-  // остаток подписки Кинопаба в шапке главной Lampa: нет аккаунта — не показываем, 0 — «истекла»
+  // Остаток подписки берём из последнего подтверждения закреплённого Chrome.
   function dayWord(n) { var m = n % 10, h = n % 100; return (h > 10 && h < 20) ? 'дней' : m === 1 ? 'день' : (m >= 2 && m <= 4) ? 'дня' : 'дней'; }
+  var subExpiry;
+  function paintSub(d) {
+    clearTimeout(subExpiry);
+    $('#kp-sub').remove();
+    if (!d || !d.has && !d.state) return;
+    var days = d.state === 'active' && d.has && d.fresh_for_ms > 0 && Number.isInteger(d.days) ? d.days : null;
+    var text = days !== null ? 'Кинопаб · ' + (days === 0 ? 'подписка истекла' : days + ' ' + dayWord(days)) :
+      d.state === 'login_required' || d.state === 'unassigned' ? 'Кинопаб не активирован' :
+      d.state === 'unavailable' ? 'Кинопаб недоступен' : 'Кинопаб';
+    var el = $('<div id="kp-sub" style="font-size:1.1em;padding:.3em .8em;border-radius:1em;margin-right:1em;background:' +
+      (days !== null && days <= 5 ? '#c62828' : 'rgba(255,255,255,.15)') + ';color:#fff;white-space:nowrap"></div>').text(text);
+    var t = $('.head .head__time').first();
+    if (t.length) t.before(el); else $('.head__body').first().append(el);
+    if (days !== null && d.fresh_for_ms > 0) subExpiry = setTimeout(function () { paintSub({state:'unknown'}); }, d.fresh_for_ms);
+  }
   function showSub() {
-    $.ajax({ url: BASE + '/home/kp/sub?profile=' + encodeURIComponent(prefs().profile || 'main'), dataType: 'json', timeout: 10000, cache: false,
-      success: function (d) {
-        $('#kp-sub').remove();
-        if (!d || !d.has) return;
-        var low = d.expired || d.days <= 5;
-        var el = $('<div id="kp-sub" style="font-size:1.1em;padding:.3em .8em;border-radius:1em;margin-right:1em;background:' + (low ? '#c62828' : 'rgba(255,255,255,.15)') + ';color:#fff;white-space:nowrap">Кинопаб: ' + (d.expired || d.days <= 0 ? 'истекла' : d.days + ' ' + dayWord(d.days)) + '</div>');
-        var t = $('.head .head__time').first();
-        if (t.length) t.before(el); else $('.head__body').first().append(el);
+    var owner = window.HomeUser && HomeUser.owner;
+    $.ajax({ url: BASE + '/home/kp/sub', dataType: 'json', timeout: 5000, cache: false,
+      success: function (d) { if (owner === (window.HomeUser && HomeUser.owner)) paintSub(d); },
+      error: function (xhr) {
+        if (owner === (window.HomeUser && HomeUser.owner))
+          paintSub($('#kp-sub').length && xhr.status !== 401 && xhr.status !== 403 ? {state:'unavailable'} : null);
       }
     });
   }
@@ -2442,7 +3027,7 @@
 
   function start() {
     try { $('<style>.view--watchlist.wl-on svg{color:#F9A825}</style>').appendTo('head'); } catch (e) {}
-    setTimeout(showSub, 4000); setInterval(showSub, 30 * 60 * 1000);
+    setTimeout(showSub, 4000); setInterval(function () { if (!document.hidden) showSub(); }, 60000);
     hookCardMenu();
     trimSettings();
     hookRowLong();
@@ -2454,6 +3039,9 @@
     setTimeout(fixStack, 8000);
     brandLogo();
     scheduleChannels();
+    function isTorrServerStream(link) {
+      return /\/stream(?:\/[^?#]*)?\?(?:[^#]*&)?link=/.test(String(link));
+    }
     // один раз на устройстве: фильмы и серии по умолчанию играет штатный плеер Lampa (внешний — запасной, меняется в настройках)
     // «Штатный» плеер Lampa в приложении = наш нативный плеер; «Android» = внешний (VIMU)
     try {
@@ -2468,8 +3056,8 @@
         Lampa.Android.openPlayer = function (link, data) {
           data = data || {};
           // торренты (ссылка на TorrServer) выбирают плеер своей настройкой «player_torrent», остальное — «player»
-          var isTor = !!(data.torrent_hash || (data.timeline && data.timeline.hash && /\/stream[\/?]/.test(String(link))) || /\/stream[\/?].*[?&]link=/.test(String(link)));
-          if (Lampa.Storage.get(isTor ? 'player_torrent' : 'player', 'inner') !== 'android') data.home_player = true;
+          var isTor = !!(data.torrent_hash || (data.timeline && data.timeline.hash && /\/stream[\/?]/.test(String(link))) || isTorrServerStream(link));
+          if (data.home_player === undefined && Lampa.Storage.get(isTor ? 'player_torrent' : 'player', 'inner') !== 'android') data.home_player = true;
           return op.call(this, link, data);
         };
       }
@@ -2488,7 +3076,7 @@
           try {
             var d = JSON.parse(json || '{}');
             if (!d.live && !d.iptv && d.home_player === undefined) {
-              var tor = !!(d.torrent_hash || /\/stream[\/?].*[?&]link=/.test(String(link)));
+              var tor = !!(d.torrent_hash || isTorrServerStream(link));
               var pref = Lampa.Storage.get(tor ? 'player_torrent' : 'player', 'inner');
               if (pref !== 'android') d.home_player = true;
               json = JSON.stringify(d);
@@ -2524,7 +3112,7 @@
         Lampa.Storage.set('player', 'inner');
       }
     } catch (e) {}
-    hookSyncKick();
+    hookWatchScreen();
     hookFullPage();
     hookBadges();
     hookHls();
@@ -2553,10 +3141,9 @@
     addRow('kp_row_mycartoonseries','Мои мультсериалы','watching_cartoons',1.1,true);   // над Wrestling (индекс 8)
     window.__kp_rows_registered = true;
     if (window.__wr_registerRow) window.__wr_registerRow();
-    devLoad(function () {});
   }
 
-  window.kp_plugin = { fetchItems: fetchItems, openItem: openItem, pickUrl: pickUrl, publishChannels: publishChannels };
+  window.kp_plugin = { fetchItems: fetchItems, openItem: openItem, publishChannels: publishChannels };
 
   if (window.appready) start();
   else Lampa.Listener.follow('app', function (e) { if (e.type === 'ready') start(); });

@@ -27,5 +27,7 @@ for (const [name, body] of [['panel.html', text], ['profiles.html', profiles]]) 
   assert.ok(!body.includes('X-Home-Session'), `${name} still sends a JS session header`);
 }
 assert.ok(text.includes('/home/admin/session'), 'panel must check the browser session endpoint');
+assert.ok(text.includes('/kp/account'), 'panel must save the Kinopub mailbox login');
+assert.ok(text.includes('Логин Кинопаба') && text.includes('Адрес ящика') && text.includes('Код приложения'), 'Kinopub login form is missing');
 console.log('PASS panel.html is valid UTF-8 and exposes Channel Manager, TorrServer and Tvheadend');
 console.log('PASS panel/profiles use cookie sessions without shared device ids or JS tokens');

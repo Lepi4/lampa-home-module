@@ -27,9 +27,11 @@ public static partial class AnimeCatalog
     const string AnimeGoHost = "https://animego.me";
     // 720p допустим только когда для этого сезона нигде нет 1080p и выше (см. PruneLow); 4K и 1080p показываются всегда
     const int MinHeight = 720;
-    static readonly TimeSpan PosTtl = TimeSpan.FromHours(6), NegTtl = TimeSpan.FromHours(3);
+    static readonly TimeSpan PosTtl = TimeSpan.FromHours(6), NegTtl = TimeSpan.FromHours(3), StaleMax = TimeSpan.FromHours(72);
     static readonly SemaphoreSlim gate = new(2, 2);
     static readonly ConcurrentDictionary<string, Task<JObject>> inflight = new();
+    static readonly ConcurrentDictionary<string, (JObject j, long at)> memCache = new();
+    static readonly ConcurrentDictionary<string, long> hasCooldown = new();
 
     public static string Norm(string s)
     {
@@ -807,8 +809,12 @@ public static partial class AnimeCatalog
             try
             {
                 var r = await ResolveCore(media, tmdb);
+                long now = HomeDb.Now();
                 HomeDb.With(c => HomeDb.Exec(c, "INSERT INTO anime_map(k,j,at) VALUES(@k,@j,@a) ON CONFLICT(k) DO UPDATE SET j=@j,at=@a",
-                    ("@k", key), ("@j", r.ToString(Formatting.None)), ("@a", HomeDb.Now())));
+                    ("@k", key), ("@j", r.ToString(Formatting.None)), ("@a", now)));
+                if (memCache.Count > 2048) memCache.Clear();
+                memCache[key] = (r, now);
+                AltsController.InvalidateAnime(media, tmdb);
                 return r;
             }
             catch (Exception ex) { return new JObject { ["ok"] = false, ["error"] = ex.GetType().Name, ["sources"] = new JArray() }; }
@@ -830,24 +836,146 @@ public static partial class AnimeCatalog
         return best;
     }
 
-    public static JObject Cached(string key)
-        => HomeDb.With(c =>
+    public static JObject Cached(string key) => Cached(key, false, out _);
+
+    public static JObject Cached(string key, bool allowStale, out bool stale)
+    {
+        stale = false;
+        long now = HomeDb.Now();
+        JObject j = null;
+        long at = 0;
+        if (memCache.TryGetValue(key, out var mc))
         {
-            var q = HomeDb.Query(c, "SELECT j,at FROM anime_map WHERE k=@k", ("@k", key));
-            if (q.Count == 0) return null;
-            var j = JObject.Parse((string)q[0][0]);
-            long at = Convert.ToInt64(q[0][1]);
-            var ttl = (bool?)j["ok"] == true ? PosTtl : (j["reason"] != null && (string)j["reason"] == "не аниме" ? TimeSpan.FromHours(24) : NegTtl);
-            return HomeDb.Now() - at < (long)ttl.TotalMilliseconds ? j : null;
-        });
+            j = mc.j;
+            at = mc.at;
+        }
+        else
+        {
+            var row = HomeDb.With(c => HomeDb.Query(c, "SELECT j,at FROM anime_map WHERE k=@k", ("@k", key)));
+            if (row.Count == 0) return null;
+            j = JObject.Parse((string)row[0][0]);
+            at = Convert.ToInt64(row[0][1]);
+            if (memCache.Count > 2048) memCache.Clear();
+            memCache[key] = (j, at);
+        }
+        long age = now - at;
+        var ttl = (bool?)j["ok"] == true ? PosTtl : (j["reason"] != null && (string)j["reason"] == "не аниме" ? TimeSpan.FromHours(24) : NegTtl);
+        if (age < (long)ttl.TotalMilliseconds) return j;
+        if (allowStale && (bool?)j["ok"] == true && age < (long)StaleMax.TotalMilliseconds)
+        {
+            stale = true;
+            return j;
+        }
+        return null;
+    }
+
+    static bool TryTakeCooldown(string key, long cooldownMs = 300_000)
+    {
+        long now = HomeDb.Now();
+        if (hasCooldown.TryGetValue(key, out long prev) && now - prev < cooldownMs) return false;
+        if (hasCooldown.Count > 2048)
+            foreach (var kv in hasCooldown.ToArray())
+                if (now - kv.Value >= cooldownMs) hasCooldown.TryRemove(kv.Key, out _);
+        hasCooldown[key] = now;
+        return true;
+    }
 
     // Есть ли тайтл в источниках: 1 — да, 0 — нет, null — ещё не проверено (проверка поставлена в фон).
     public static int? Has(string media, long tmdb)
     {
-        var hit = Cached(media + ":" + tmdb);
-        if (hit != null) return (bool?)hit["ok"] == true ? 1 : 0;
-        _ = Resolve(media, tmdb);
+        int b = 1;
+        return Has(media, tmdb, ref b);
+    }
+
+    public static int? Has(string media, long tmdb, ref int bgBudget)
+    {
+        string key = media + ":" + tmdb;
+        var hit = Cached(key, allowStale: true, out bool stale);
+        if (hit != null)
+        {
+            if (stale && bgBudget > 0 && !inflight.ContainsKey(key) && TryTakeCooldown(key))
+            {
+                bgBudget--;
+                _ = Resolve(media, tmdb, force: true);
+            }
+            return (bool?)hit["ok"] == true ? 1 : 0;
+        }
+        if (bgBudget > 0 && !inflight.ContainsKey(key) && TryTakeCooldown(key))
+        {
+            bgBudget--;
+            _ = Resolve(media, tmdb);
+        }
         return null;
+    }
+
+    // Батч-проверка наличия аниме из anime_map (без сети, с ограниченным фоновым прогревом).
+    public static Dictionary<string, bool> HasBatch(IEnumerable<string> keys, int maxBgWarm = 4)
+    {
+        var result = new Dictionary<string, bool>();
+        var list = (keys ?? Enumerable.Empty<string>()).Where(k => !string.IsNullOrEmpty(k)).Distinct().ToList();
+        if (list.Count == 0) return result;
+        long now = HomeDb.Now();
+        var missing = new List<string>();
+        foreach (var k in list)
+        {
+            if (memCache.TryGetValue(k, out var mc))
+            {
+                long age = now - mc.at;
+                var ttl = (bool?)mc.j["ok"] == true ? PosTtl : (mc.j["reason"] != null && (string)mc.j["reason"] == "не аниме" ? TimeSpan.FromHours(24) : NegTtl);
+                bool ok = (bool?)mc.j["ok"] == true;
+                if (age < (long)ttl.TotalMilliseconds) result[k] = ok;
+                else if (ok && age < (long)StaleMax.TotalMilliseconds)
+                {
+                    result[k] = true;
+                    if (maxBgWarm > 0 && TryScheduleWarm(k)) maxBgWarm--;
+                }
+                else if (maxBgWarm > 0 && TryScheduleWarm(k)) maxBgWarm--;
+            }
+            else missing.Add(k);
+        }
+        if (missing.Count > 0)
+        {
+            HomeDb.With(c =>
+            {
+                for (int off = 0; off < missing.Count; off += 500)
+                {
+                    var chunk = missing.Skip(off).Take(500).ToList();
+                    var pars = new List<(string, object)>(chunk.Count);
+                    var ph = new string[chunk.Count];
+                    for (int i = 0; i < chunk.Count; i++) { ph[i] = "@k" + i; pars.Add((ph[i], chunk[i])); }
+                    foreach (var r in HomeDb.Query(c, $"SELECT k,j,at FROM anime_map WHERE k IN ({string.Join(",", ph)})", pars.ToArray()))
+                    {
+                        string k = r[0] as string;
+                        var j = JObject.Parse((string)r[1]);
+                        long at = Convert.ToInt64(r[2]);
+                        if (memCache.Count > 2048) memCache.Clear();
+                        memCache[k] = (j, at);
+                        long age = now - at;
+                        var ttl = (bool?)j["ok"] == true ? PosTtl : (j["reason"] != null && (string)j["reason"] == "не аниме" ? TimeSpan.FromHours(24) : NegTtl);
+                        bool ok = (bool?)j["ok"] == true;
+                        if (age < (long)ttl.TotalMilliseconds) result[k] = ok;
+                        else if (ok && age < (long)StaleMax.TotalMilliseconds)
+                        {
+                            result[k] = true;
+                            if (maxBgWarm > 0 && TryScheduleWarm(k)) maxBgWarm--;
+                        }
+                        else if (maxBgWarm > 0 && TryScheduleWarm(k)) maxBgWarm--;
+                    }
+                }
+            });
+            foreach (var k in missing)
+                if (!memCache.ContainsKey(k) && maxBgWarm > 0 && TryScheduleWarm(k)) maxBgWarm--;
+        }
+        return result;
+    }
+
+    static bool TryScheduleWarm(string key)
+    {
+        var p = key.Split(':');
+        if (p.Length != 2 || (p[0] != "tv" && p[0] != "movie") || !long.TryParse(p[1], out long id) || id <= 0) return false;
+        if (inflight.ContainsKey(key) || !TryTakeCooldown(key)) return false;
+        _ = Resolve(p[0], id, force: true);
+        return true;
     }
 
     // Состояние серий по общей базе просмотра и «продолжить»
@@ -944,11 +1072,12 @@ public class AnimeController : BaseController
     public ActionResult HasMany(string keys = null)
     {
         var o = new JObject();
+        int bgBudget = 4;
         foreach (var k in (keys ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Take(60))
         {
             var p = k.Split(':');
             if (p.Length != 2 || (p[0] != "tv" && p[0] != "movie") || !long.TryParse(p[1], out long id) || id <= 0) continue;
-            int? v = AnimeCatalog.Has(p[0], id);
+            int? v = AnimeCatalog.Has(p[0], id, ref bgBudget);
             o[k] = v.HasValue ? (JToken)v.Value : JValue.CreateNull();
         }
         return Json(o);

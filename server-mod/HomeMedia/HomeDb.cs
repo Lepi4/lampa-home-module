@@ -126,7 +126,10 @@ public static class HomeDb
                   CREATE TABLE IF NOT EXISTS anime_map (k TEXT PRIMARY KEY, j TEXT, at INTEGER);
                   CREATE TABLE IF NOT EXISTS anime_last (card TEXT PRIMARY KEY, source TEXT, voice TEXT, season INTEGER, ep INTEGER, at INTEGER);
                   CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT, seen INTEGER, cfg TEXT);
+                  CREATE TABLE IF NOT EXISTS kp_sync_log (entity TEXT PRIMARY KEY, seq INTEGER NOT NULL, changed_at INTEGER NOT NULL);
+                  CREATE INDEX IF NOT EXISTS ix_kp_sync_log_seq ON kp_sync_log(seq);
                   CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)");
+        KpChromeBindings.EnsureSchema(c);
         Profiles.EnsureSchema(c);
         conn = c;
         try {
@@ -214,6 +217,54 @@ public static class HomeDb
 
     public static Dictionary<string, string> All()
         => With(c => Query(c, "SELECT k,v FROM kv").ToDictionary(r => (string)r[0], r => (string)r[1]));
+
+    static long NextSyncSeqInTx(SqliteConnection c)
+    {
+        string raw = Query(c, "SELECT v FROM kv WHERE k='kp_sync_local_seq'").FirstOrDefault()?[0] as string;
+        long next = (long.TryParse(raw, out long prev) ? prev : 0) + 1;
+        Exec(c, "INSERT INTO kv(k,v) VALUES('kp_sync_local_seq',@v) ON CONFLICT(k) DO UPDATE SET v=@v", ("@v", next.ToString()));
+        return next;
+    }
+
+    public static void RecordSyncEntity(string entity)
+    {
+        if (string.IsNullOrEmpty(entity)) return;
+        With(c =>
+        {
+            using var tx = c.BeginTransaction();
+            long seq = NextSyncSeqInTx(c);
+            Exec(c, "INSERT INTO kp_sync_log(entity,seq,changed_at) VALUES(@e,@s,@n) ON CONFLICT(entity) DO UPDATE SET seq=@s,changed_at=@n",
+                ("@e", entity), ("@s", seq), ("@n", Now()));
+            tx.Commit();
+        });
+    }
+
+    public static int BackfillSyncLog(IEnumerable<string> entities)
+    {
+        if (entities == null) return 0;
+        return With(c =>
+        {
+            int added = 0;
+            using var tx = c.BeginTransaction();
+            long seq = long.TryParse(Query(c, "SELECT v FROM kv WHERE k='kp_sync_local_seq'").FirstOrDefault()?[0] as string, out long prev) ? prev : 0;
+            long now = Now();
+            foreach (var e in entities)
+            {
+                if (string.IsNullOrEmpty(e)) continue;
+                int n = Exec(c, "INSERT OR IGNORE INTO kp_sync_log(entity,seq,changed_at) VALUES(@e,@s,@n)",
+                    ("@e", e), ("@s", seq + 1), ("@n", now));
+                if (n > 0) { seq++; added++; }
+            }
+            if (added > 0)
+                Exec(c, "INSERT INTO kv(k,v) VALUES('kp_sync_local_seq',@v) ON CONFLICT(k) DO UPDATE SET v=@v", ("@v", seq.ToString()));
+            tx.Commit();
+            return added;
+        });
+    }
+
+    public static List<(string entity, long seq)> GetSyncChanges(long sinceSeq, int limit = 300)
+        => With(c => Query(c, "SELECT entity,seq FROM kp_sync_log WHERE seq>@s ORDER BY seq LIMIT @l", ("@s", sinceSeq), ("@l", limit))
+            .Select(r => ((string)r[0], Convert.ToInt64(r[1]))).ToList());
 
     public static (long timeline, long bookmarks, long watchlist, long hidden, long audio) Counts()
         => With(c => (

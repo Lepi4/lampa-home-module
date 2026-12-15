@@ -194,8 +194,7 @@ public static class CardQuality
                 bool tv = c["name"] != null || c["original_name"] != null || c["number_of_seasons"] != null || c["first_air_date"] != null;
                 string field = tv ? "cp_quality" : "release_quality";
                 if (c[field] != null) continue;
-                long id = (long?)c["id"] ?? 0;
-                if (id <= 0) continue;
+                if (!long.TryParse(c["id"]?.ToString(), out long id) || id <= 0) continue;
 
                 string key = Key(tv, id);
                 if (cache.TryGetValue(key, out var hit) && Fresh(hit))
@@ -212,7 +211,7 @@ public static class CardQuality
             }
             if (todo.Count == 0) return;
 
-            var tasks = todo.Select(t => Lookup((long)t.card["id"],t.title,t.year,t.tv)).ToList();
+            var tasks = todo.Select(t => Lookup(long.Parse(t.card["id"].ToString()), t.title, t.year, t.tv)).ToList();
 
             // не задерживаем список: остальное дойдёт в кэш и появится при следующем открытии
             await Task.WhenAny(Task.WhenAll(tasks), Task.Delay(400));
@@ -220,7 +219,8 @@ public static class CardQuality
             {
                 if (cache.TryGetValue(t.key, out var e) && Fresh(e))
                 {
-                    string q1 = Better(e.q, AnimeLabel(t.tv, (long?)t.card["id"] ?? 0));
+                    long tid = long.TryParse(t.card["id"]?.ToString(), out long parsedId) ? parsedId : 0;
+                    string q1 = Better(e.q, AnimeLabel(t.tv, tid));
                     if (!string.IsNullOrEmpty(q1)) t.card[t.tv ? "cp_quality" : "release_quality"] = q1;
                 }
             }

@@ -261,6 +261,40 @@ public static class ReleasePolicy
         if (row == null || Convert.ToInt64(row[1]) <= 0) return null;
         return Convert.ToInt64(row[0]) != 0;
     }
+
+    public static Dictionary<long, Dictionary<(int s, int e), bool>> EpisodesRuBatch(string media, IEnumerable<long> tmdbs)
+    {
+        var result = new Dictionary<long, Dictionary<(int s, int e), bool>>();
+        var ids = (tmdbs ?? Enumerable.Empty<long>()).Where(id => id > 0).Distinct().ToList();
+        if (ids.Count == 0) return result;
+        ReleaseIndexer.EnsureClassifierVersion();
+        string pid = Profiles.CurrentId;
+        HomeDb.With(c =>
+        {
+            for (int offset = 0; offset < ids.Count; offset += 500)
+            {
+                var chunk = ids.Skip(offset).Take(500).ToList();
+                var pars = new List<(string, object)>(chunk.Count + 2) { ("@p", pid), ("@m", media) };
+                var placeholders = new string[chunk.Count];
+                for (int i = 0; i < chunk.Count; i++)
+                {
+                    string pname = "@t" + i;
+                    placeholders[i] = pname;
+                    pars.Add((pname, chunk[i]));
+                }
+                string sql = $"SELECT tmdb,season,episode,has_ru FROM release_episodes WHERE profile_id=@p AND media=@m AND checked_at>0 AND tmdb IN ({string.Join(",", placeholders)})";
+                foreach (var r in HomeDb.Query(c, sql, pars.ToArray()))
+                {
+                    long t = Convert.ToInt64(r[0]);
+                    int s = Convert.ToInt32(r[1]), e = Convert.ToInt32(r[2]);
+                    bool ru = Convert.ToInt64(r[3]) != 0;
+                    if (!result.TryGetValue(t, out var map)) result[t] = map = new Dictionary<(int s, int e), bool>();
+                    map[(s, e)] = ru;
+                }
+            }
+        });
+        return result;
+    }
 }
 
 // Сеть только в фоне. Горячий путь (ProfileAvailability/LastPlay) читает release_episodes.
@@ -268,6 +302,25 @@ public static class ReleaseIndexer
 {
     static readonly SemaphoreSlim gate = new(2, 2);
     static readonly ConcurrentDictionary<string, Task> pending = new();
+    static readonly ConcurrentDictionary<(string pid, string media, long tmdb), long> lastIndexedAt = new();
+    static readonly object cooldownLock = new();
+
+    public static void TryEnsureCooldown(string media, long tmdb, string title)
+    {
+        if (tmdb <= 0 || string.IsNullOrWhiteSpace(title)) return;
+        string pid = Profiles.CurrentId;
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var key = (pid, media, tmdb);
+        lock (cooldownLock)
+        {
+            if (lastIndexedAt.TryGetValue(key, out long last) && nowMs - last < 900_000) return;
+            lastIndexedAt[key] = nowMs;
+            if (lastIndexedAt.Count > 512)
+                foreach (var kv in lastIndexedAt.ToArray())
+                    if (nowMs - kv.Value >= 900_000) lastIndexedAt.TryRemove(kv.Key, out _);
+        }
+        _ = Ensure(media, tmdb, title);
+    }
 
     internal static void EnsureClassifierVersion()
     {

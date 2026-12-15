@@ -34,18 +34,21 @@ public class SourceOperations : BaseController
         await checkGate.WaitAsync(HttpContext.RequestAborted);
         try
         {
-            if (latest != null && HomeDb.Now() - checkedAt < 120_000) return Reply(latest);
+            if (latest != null && HomeDb.Now() - Volatile.Read(ref checkedAt) < 120_000) return Reply(latest);
             var tmdb = RunCheck(Tmdb);
             var youtube = RunCheck(YouTube);
             var jacred = RunCheck(JacRed);
             var kinopub = RunCheck(KinoPub);
-            await Task.WhenAll(tmdb, youtube, jacred, kinopub);
-            checkedAt = HomeDb.Now();
-            latest = new { checked_at = checkedAt, tmdb = tmdb.Result, youtube = youtube.Result, jacred = jacred.Result, kinopub = kinopub.Result };
+            var syncHub = RunCheck(SyncHub);
+            await Task.WhenAll(tmdb, youtube, jacred, kinopub, syncHub);
+            Volatile.Write(ref checkedAt, HomeDb.Now());
+            latest = new { checked_at = Volatile.Read(ref checkedAt), tmdb = tmdb.Result, youtube = youtube.Result, jacred = jacred.Result, kinopub = kinopub.Result, sync_hub = syncHub.Result };
             return Reply(latest);
         }
         finally { checkGate.Release(); }
     }
+
+    public static void InvalidateCache() => Volatile.Write(ref checkedAt, 0);
 
     static async Task<Check> RunCheck(Func<Task<Check>> check)
     {
@@ -108,35 +111,27 @@ public class SourceOperations : BaseController
         return new(valid == 0 ? "unavailable" : valid < total ? "degraded" : "ok", "JSON поиска · " + valid + " из " + total);
     }
 
-    static async Task<Check> KinoPub()
+    static Task<Check> KinoPub()
     {
-        var cfg = KpStore.Load();
-        var profiles = cfg["profiles"] as JObject;
-        var tasks = new List<Task<Check>>();
-        if (profiles != null)
-            foreach (var profile in profiles.Properties())
-                if (KpStore.HasToken(profile.Name)) tasks.Add(CheckKinoPub(profile.Name));
-        if (tasks.Count == 0) return new("unconfigured", "Аккаунт не привязан");
-        var results = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(15));
-        int ok = 0, expired = 0;
-        foreach (var item in results)
-            if (item.state == "ok") ok++; else if (item.state == "expired") expired++;
-        if (ok == 0 && expired == results.Length) return new("degraded", "Срок подписки истёк");
-        return new(ok == results.Length ? "ok" : ok > 0 ? "degraded" : "unavailable",
-            "Аккаунтов с активной подпиской · " + ok + " из " + results.Length);
+        bool assigned = false;
+        foreach (var slot in KpBrowser.CaptureSlots())
+        {
+            var binding = KpChromeBindings.Read(slot);
+            if (binding?.Device == null) continue;
+            assigned = true;
+            if (KpBrowser.CaptureState(binding) == "active")
+                return Task.FromResult(new Check("ok", "Есть недавно подтверждённая сессия Chrome"));
+        }
+        return Task.FromResult(assigned
+            ? new Check("degraded", "У назначенных браузеров нет свежего подтверждения входа")
+            : new Check("unconfigured", "Браузер KinoPub не назначен"));
     }
 
-    static Task<Check> CheckKinoPub(string profile) => RunCheck(async () =>
+    static async Task<Check> SyncHub()
     {
-        var token = await KpStore.Token(profile);
-        if (string.IsNullOrEmpty(token)) return new("unavailable", "Нужна авторизация");
-        var (status, body) = await KpStore.Send(HttpMethod.Get, KpStore.Api + "/v1/user", token);
-        if (status != 200 || JObject.Parse(body)["user"]?["subscription"] is not JObject sub)
-            return new("unavailable", "Данные аккаунта недоступны");
-        long end = (long?)sub["end_time"] ?? 0;
-        bool active = end > 0 ? end > DateTimeOffset.UtcNow.ToUnixTimeSeconds() : ((double?)sub["days"] ?? 0) > 0;
-        return (bool?)sub["active"] != false && active ? new("ok", "Подписка активна") : new("expired", "Подписка истекла");
-    });
+        var (state, detail) = await KpSyncService.ProbeHubAsync();
+        return new(state, detail);
+    }
 
     [HttpPost, AllowAnonymous, Route("home/ops/cache/reset")]
     public ActionResult ResetCache()

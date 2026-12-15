@@ -96,7 +96,7 @@ public class ModInit : IModuleLoaded
                 }
                 bool adminWriteRoute=requestedPath=="/home/kp/folders"||requestedPath=="/home/kp/folders/set"||requestedPath=="/anime/cache/clear"||requestedPath=="/home/wallpaper/upload"||requestedPath=="/home/wallpaper/delete"||(requestedPath=="/home/torrserver"&&e.httpContext.Request.Query.ContainsKey("url"));
                 if(adminWriteRoute&&!user.Admin){e.httpContext.Response.StatusCode=403;e.httpContext.Response.ContentType="application/json";e.httpContext.Response.WriteAsync("{\"error\":\"admin_required\"}").GetAwaiter().GetResult();return false;}
-                bool adminPath=requestedPath.StartsWith("/home/ops/")||requestedPath.StartsWith("/home/admin/")||requestedPath.StartsWith("/kp/auth/")||requestedPath.StartsWith("/kp/profile/")||requestedPath.StartsWith("/home/kp/profile/")||requestedPath=="/kp/progress/import"||requestedPath=="/home/dev/list"||requestedPath=="/home/dev/forget"||requestedPath=="/home/dev/rename"||requestedPath.StartsWith("/home/animelib/")||requestedPath.StartsWith("/yt/profiles/remove")||requestedPath=="/yt/dbg";
+                bool adminPath=requestedPath.StartsWith("/home/ops/")||requestedPath.StartsWith("/home/admin/")||requestedPath.StartsWith("/kp/auth/")||requestedPath.StartsWith("/kp/account")||requestedPath.StartsWith("/kp/profile/")||requestedPath.StartsWith("/home/kp/profile/")||requestedPath=="/kp/progress/import"||requestedPath=="/home/dev/list"||requestedPath=="/home/dev/forget"||requestedPath=="/home/dev/rename"||requestedPath.StartsWith("/home/animelib/")||requestedPath.StartsWith("/yt/profiles/remove")||requestedPath=="/yt/dbg";
                 bool childDenied=user.Child&&((requestedPath.StartsWith("/wrestling/")&&requestedPath!="/wrestling/poster.svg"&&requestedPath!="/wrestling/file")||requestedPath.StartsWith("/ym/")||requestedPath.StartsWith("/tmdb/api/")||requestedPath.StartsWith("/tv/config/set")||requestedPath.StartsWith("/tv/refresh")||requestedPath.StartsWith("/tv/keep")||requestedPath.StartsWith("/local/config")||requestedPath.StartsWith("/kp/config")||((string)Profiles.Get(user.Id)?["settings"]?["youtube_mode"]=="channels"&&(requestedPath.StartsWith("/yt/subs/add")||requestedPath.StartsWith("/yt/subs/remove")||requestedPath.StartsWith("/yt/subs/import"))));
                 if(adminPath&&!user.Admin||childDenied){e.httpContext.Response.StatusCode=403;e.httpContext.Response.ContentType="application/json";e.httpContext.Response.WriteAsync("{\"error\":\"profile_forbidden\"}").GetAwaiter().GetResult();return false;}
             }
@@ -142,11 +142,14 @@ public class ModInit : IModuleLoaded
         EventListener.Staticache += AllowShellCache;
         _ = HomeDb.Counts(); // migrate candidate schema before accepting profile traffic
         if (!Profiles.IsTest) KpBridge.Start();
-        if (!Profiles.IsTest) _ = KpProgressImport.Once();
+        if (!Profiles.IsTest) KpPassiveSurf.Start();
+        if (!Profiles.IsTest) KpSyncService.Start();
+        if (!Profiles.IsTest) NetworkProxy.PublishBrowser();
         Ops.Start();
         TcWatch.Start();
         if (!Profiles.IsTest) TvStore.StartKeep();
         if (!Profiles.IsTest) TvStore.StartEpgTimer();
+        if (!Profiles.IsTest) LiftNoveltyRefresher.Start();
         _ = System.Threading.Tasks.Task.Run(() => ProfilePolicy.RunAgeQueue(System.Threading.CancellationToken.None));
         CoreInit.BaseModPathWhiteList.Add("/wrestling");
         CoreInit.BaseModPathWhiteList.Add("/kp");
@@ -163,7 +166,10 @@ public class ModInit : IModuleLoaded
         EventListener.Middleware -= Middleware;
         EventListener.Staticache -= AllowShellCache;
         KpBridge.Stop();
+        KpPassiveSurf.Stop();
+        KpSyncService.Stop();
         Ops.Stop();
         TcWatch.Stop();
+        LiftNoveltyRefresher.Stop();
     }
 }

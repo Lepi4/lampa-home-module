@@ -260,6 +260,24 @@ public class TlV2TestController : BaseController
                 T("seasons: reset of everything with an empty positive set is unseen, not 'all watched'", allReset == true);
             }
 
+            // 13. P1: progress_aliases после cmp, aliasAdded через changes(), индекс ix_progress_aliases_profile_id
+            using (var c = Mem())
+            {
+                Profiles.EnsureSchema(c);
+                bool hasAliasIdx = HomeDb.Query(c, "PRAGMA index_list(progress_aliases)").Any(r => (string)r[1] == "ix_progress_aliases_profile_id");
+                T("aliases: ix_progress_aliases_profile_id index exists", hasAliasIdx);
+
+                using var scope = Profiles.Enter(new Profiles.Scope(Profiles.MainId, "test", "test", null, false, true, 18, 1));
+                Apply1(c, Ev("200", 5000, "1:1", t: 100, c: "77_tv", id: "tv-77-s1e1"));
+                var conflict = Apply1(c, Ev("201", 5000, "1:1", t: 200, c: "77_tv", id: "tv-77-s1e1"));
+                long aliasCountAfterConflict = Convert.ToInt64(HomeDb.Query(c, "SELECT COUNT(*) FROM progress_aliases")[0][0]);
+                T("aliases: same_pair_different_payload does not insert alias", conflict == "invalid:same_pair_different_payload" && aliasCountAfterConflict == 0, $"{conflict} count={aliasCountAfterConflict}");
+
+                var staleAlias1 = TlV2.ApplyBatch(c, new JArray(Ev("202", 4000, "1:1", t: 50, c: "77_tv", id: "tv-77-s1e1"))).results[0];
+                var staleAlias2 = TlV2.ApplyBatch(c, new JArray(Ev("202", 4000, "1:1", t: 50, c: "77_tv", id: "tv-77-s1e1"))).results[0];
+                T("aliases: first alias bumps s (Enriched), repeat duplicate does not bump", staleAlias1.Status == "stale" && staleAlias1.Enriched && staleAlias2.Status == "stale" && !staleAlias2.Enriched);
+            }
+
             // 12. копия рабочей home.db: схема применяется без потерь и повторно безопасна
             string tmp = Path.Combine(Path.GetTempPath(), "tlv2test-" + Guid.NewGuid().ToString("N") + ".db");
             try

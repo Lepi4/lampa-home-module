@@ -27,7 +27,7 @@ public static class Availability
     static readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(12) };
     static readonly object saveLock = new();
 
-    class AEntry { public bool ok; public long at; }
+    class AEntry { public bool ok; public long at; public bool final; public long asked; public int tries; public bool anime; public bool kp; public bool an; public string media; public string title; public string orig; public string date; }
 
     static readonly Regex reCyr = new("[А-Яа-яЁё]", RegexOptions.Compiled);
     static readonly Regex reCjk = new("[぀-ヿ㐀-鿿가-힯]", RegexOptions.Compiled);
@@ -39,7 +39,7 @@ public static class Availability
     {
         var p = Profiles.Get(profileId);
         long rev = (long?)p?["policy_rev"] ?? 0;
-        return media + ":" + id + ":" + profileId + ":" + rev;
+        return media + ":" + id + ":" + profileId + ":" + rev + (ProfilePolicy.SourceEnabledFor("lift", profileId) ? ":l1" : ":l0");
     }
 
     static ConcurrentDictionary<string, AEntry> Load()
@@ -61,27 +61,19 @@ public static class Availability
     // название на русском (кириллица) или оригинал на русском языке
     public static bool HasRu(JObject c)
     {
-        if ((bool?)c["kp_legacy"] == true) return true;      // тайтл из самого Кинопаба: он по определению доступен
+        if ((bool?)c["kp_legacy"] == true || (bool?)c["lift_only"] == true) return true;      // тайтл из самого Кинопаба или Lift: он по определению доступен
         string t = (string)c["title"] ?? (string)c["name"] ?? "";
         if ((string)c["original_language"] == "ru") return true;
         return reCyr.IsMatch(t);
     }
 
-    // Проверка тайтла в kino.pub дорогая (до шести запросов), поэтому не больше 12 проверок в минуту на весь сервер.
-    // Что не успели проверить, показываем как есть: оно докатится при следующих открытиях и запомнится в карте.
-    static readonly object rl = new();
-    static readonly Queue<long> lookups = new();
-    static bool TakeLookup()
-    {
-        lock (rl)
-        {
-            long now = Now;
-            while (lookups.Count > 0 && now - lookups.Peek() > 60) lookups.Dequeue();
-            if (lookups.Count >= 12) return false;
-            lookups.Enqueue(now);
-            return true;
-        }
-    }
+    // Найденный источник больше не спрашиваем. Если карточка уже есть, а шильдика нет:
+    // через 12 часов, ещё через 12, затем через 24. Дальше — при включении приставки и при открытии карточки.
+    // Нет дорожки нигде — карточка скрыта и перепроверяется раз в час, пока приставка включена.
+    const long HiddenGap = 3600;
+    const long Gap12 = 12 * 3600;
+    const long Gap24 = 24 * 3600;
+    class Mark { public bool show; public bool kp; public bool an; public long at; public long asked; public int tries; public bool anime; public string media; public string title; public string orig; public string date; }
 
     static long probeAt;
     static bool probeOk;
@@ -164,88 +156,321 @@ public static class Availability
         return true;
     }
 
-    static async Task<bool> Check(JObject c, string media, string tok, string prof, string profileId)
+    static readonly ConcurrentDictionary<string, Mark> marks = new();
+    static readonly ConcurrentQueue<(string media, long id, string prof, string profileId, bool force)> queue = new();
+    static readonly ConcurrentDictionary<string, byte> queued = new();
+    static int pumping;
+
+    static void Stamp(JObject c, string media, string profileId)
     {
         long id = (long?)c["id"] ?? 0;
+        long kp = (long?)c["kp_id"] ?? KpMap.CachedKp(media, id);
+        if (kp > 0) c["kp_id"] = kp;
+        if (id > 0 && ProfilePolicy.SourceEnabledFor("lift", profileId) && LiftRuntime.IsConfigured)
+        {
+            var lb = LiftBindings.GetTitle(media, id);
+            if ((string)lb?["status"] == "matched" && ((long?)lb?["item"] ?? 0) > 0)
+                c["lf_has"] = true;
+        }
+    }
+
+    static int hydrated;
+
+    static void Hydrate()
+    {
+        if (Interlocked.Exchange(ref hydrated, 1) != 0) return;
+        foreach (var kv in cache)
+        {
+            var p = kv.Key.Split(':');
+            if ((p.Length != 4 && p.Length != 5) || !long.TryParse(p[1], out _)) continue;
+            var e = kv.Value;
+            marks[kv.Key] = new Mark { show = e.ok, kp = e.kp || e.final, an = e.an, at = e.at, asked = e.asked, tries = e.tries, anime = e.anime, media = e.media ?? p[0], title = e.title, orig = e.orig, date = e.date };
+        }
+    }
+
+    static void Remember(string key, string media, bool show, bool kp, bool an, long asked, int tries, bool anime, JObject c)
+    {
+        var mark = new Mark
+        {
+            show = show, kp = kp, an = an, at = Now, asked = asked, tries = tries, anime = anime, media = media,
+            title = (string)c["title"] ?? (string)c["name"] ?? "",
+            orig = (string)c["original_title"] ?? (string)c["original_name"] ?? "",
+            date = (string)c["release_date"] ?? (string)c["first_air_date"] ?? ""
+        };
+        marks[key] = mark;
+        cache[key] = new AEntry { ok = show, final = kp && (!anime || an), kp = kp, an = an, at = mark.at, asked = asked, tries = tries, anime = anime, media = media, title = mark.title, orig = mark.orig, date = mark.date };
+        Save();
+    }
+
+    static bool Complete(Mark m) => m.kp && (!m.anime || m.an);
+    static long BadgeWait(int tries) => tries <= 1 ? Gap12 : tries == 2 ? Gap12 : tries == 3 ? Gap24 : long.MaxValue;
+    static bool BadgeDue(Mark m) => m.show && !Complete(m) && (m.tries == 0 || Now - m.asked >= BadgeWait(m.tries));
+    static bool HiddenDue(Mark m) => !m.show && Now - m.at >= HiddenGap;
+    static bool Settled(Mark m) => m != null && (Complete(m) || (m.show && !BadgeDue(m)) || (!m.show && !HiddenDue(m)));
+
+    // Раз в час, только при включённой приставке: снова спрашиваем то, что раньше не нашли.
+    public static void Open(string media, long id, string prof)
+    {
+        if ((media != "movie" && media != "tv") || id <= 0) return;
+        Hydrate();
+        string profileId = Profiles.CurrentId;
+        if (marks.TryGetValue(CacheKey(media, id, profileId), out var hit) && Now - hit.at < 300) return;
+        Enqueue(media, id, prof, profileId, force: true);
+        Pump();
+    }
+
+    public static void Wake() => Recheck(force: true);
+
+    public static void Recheck() => Recheck(force: false);
+
+    static void Recheck(bool force)
+    {
+        Hydrate();
+        var awake = DeviceStore.AwakeKpProfiles();
+        if (awake.Count == 0) return;
+        string prof = awake[0];
+        foreach (var kv in marks)
+        {
+            if (force ? Complete(kv.Value) : Settled(kv.Value)) continue;
+            var p = kv.Key.Split(':');
+            if (p.Length is 4 or 5 && long.TryParse(p[1], out long id) && kv.Key == CacheKey(p[0], id, p[2]))
+                Enqueue(p[0], id, prof, p[2], force);
+        }
+        Pump();
+    }
+
+    static void Enqueue(string media, long id, string prof, string profileId, bool force = false)
+    {
+        if (id <= 0) return;
+        if (!queued.TryAdd(CacheKey(media, id, profileId), 0)) return;
+        queue.Enqueue((media, id, string.IsNullOrEmpty(prof) ? KpStore.DefaultProfile : prof, profileId, force));
+    }
+
+    static void Pump()
+    {
+        if (Interlocked.CompareExchange(ref pumping, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                bool gap = false;
+                while (queue.TryDequeue(out var job))
+                {
+                    string key = CacheKey(job.media, job.id, job.profileId);
+                    queued.TryRemove(key, out _);
+                    if (!job.force && marks.TryGetValue(key, out var have) && Settled(have)) continue;
+                    if (gap) await Task.Delay(TimeSpan.FromSeconds(5));
+                    gap = true;
+                    bool was = marks.TryGetValue(key, out var prev) && prev.show;
+                    var card = new JObject { ["id"] = job.id, ["media_type"] = job.media };
+                    if (marks.TryGetValue(key, out var named))
+                    {
+                        card["title"] = named.title; card["original_title"] = named.orig; card["release_date"] = named.date;
+                        if (named.anime) card["genre_ids"] = new JArray(16);
+                        if (job.media == "tv") { card["name"] = named.title; card["original_name"] = named.orig; card["first_air_date"] = named.date; }
+                    }
+                    try { await Resolve(card, job.media, job.prof, job.profileId, remote: true, force: job.force); }
+                    catch { }
+                    if (!was && marks.TryGetValue(key, out var now) && now.show)
+                    {
+                        KpBridge.TouchLists();
+                        KinoPubCardsController.InvalidateStripsDebounced();
+                    }
+                }
+            }
+            finally { Interlocked.Exchange(ref pumping, 0); if (!queue.IsEmpty) Pump(); }
+        });
+    }
+
+    static async Task<bool> Resolve(JObject c, string media, string prof, string profileId, bool remote, bool force = false, bool strict = false)
+    {
+        long id = (long?)c["id"] ?? 0;
+        if (id <= 0) return false;
+        Hydrate();
         string key = CacheKey(media, id, profileId);
-        if (cache.TryGetValue(key, out var hit) && Fresh(hit)) return hit.ok;
+        bool allowKp = KpStore.HasToken(prof);
+        bool kpAvailable = allowKp || KpBrowser.CaptureEnabled;
+        marks.TryGetValue(key, out var hit);
+        if (!force && hit != null && (kpAvailable || !hit.kp) && Settled(hit) && !(remote && BadgeDue(hit)))
+        {
+            Stamp(c, media, profileId);
+            return hit.show;
+        }
 
         await gate.WaitAsync();
         try
         {
-            bool ok = false, unknown = false;
-            // есть в вашей библиотеке Plex — показываем
+            marks.TryGetValue(key, out hit);
+            if (!force && hit != null && (kpAvailable || !hit.kp) && Settled(hit) && !(remote && BadgeDue(hit)))
+            {
+                Stamp(c, media, profileId);
+                return hit.show;
+            }
+            bool jacred = false, unknown = false;
+            bool kp = kpAvailable && hit?.kp == true, anime = hit?.an == true;
+            bool wasAnime = (hit?.anime ?? false) || CardKind.IsAnime(c);
             try
             {
                 if (PlexClient.Ready())
                 {
                     await PlexClient.EnsureIndex();
-                    if (PlexClient.All().Any(i => i.kind == media && i.tmdb == id)) { cache[key] = new AEntry { ok = true, at = Now }; return true; }
+                    if (PlexClient.All().Any(i => i.kind == media && i.tmdb == id)) jacred = true;
                 }
             }
             catch { }
 
-            // 1) уже сопоставлен с kino.pub — показываем сразу, без запросов
-            long kp = (long?)c["kp_id"] ?? KpMap.CachedKp(media, id);
-            if (kp > 0 && tok != null) ok = true;
-
-            // 2) раздачи JacRed (все трекеры сразу: rutracker, rutor, kinozal, nnmclub, megapeer, bitru, lostfilm, baibako,
-            //    torrentby, hdrezka, selezen, animelayer, anilibria, anifilm) — локальный запрос, дешёвый
-            if (!await JacredAlive()) unknown = !ok;
-            else
+            long known = (long?)c["kp_id"] ?? KpMap.CachedKp(media, id);
+            if (known > 0) { kp = kpAvailable; c["kp_id"] = known; }
+            if (!jacred)
             {
-                try
-                {
-                    var torrent = await TorrentRu(c, profileId);
-                    ok |= torrent == true;
-                    unknown = !ok && torrent == null;
-                }
-                catch { unknown = !ok; }
-            }
-
-            // 3) нигде не нашли — спрашиваем kino.pub (дорого, поэтому в пределах лимита; результат запоминается в карте)
-            if (!ok && !KpMap.IsKnown(media, id) && tok != null)
-            {
-                if (TakeLookup())
+                if (!await JacredAlive()) unknown = true;
+                else
                 {
                     try
                     {
-                        kp = await KpMap.LookupKp(media, id, prof);
-                        if (kp > 0) { ok = true; unknown = false; }
-                        else if (!KpMap.IsKnown(media, id)) unknown = true;   // не удалось выяснить — не считаем «нет»
+                        var torrent = await TorrentRu(c, profileId);
+                        jacred = torrent == true;
+                        unknown = torrent == null;
                     }
                     catch { unknown = true; }
                 }
-                else unknown = true;
             }
-            if (!ok && unknown) return true;   // данных нет (источник не ответил / лимит) — не прячем и не запоминаем
-            cache[key] = new AEntry { ok = ok, at = Now };
-            return ok;
+            if (remote && allowKp && !kp)
+            {
+                try
+                {
+                    KpMap.ReopenNegative(media, id, 0);
+                    long found = await KpMap.LookupKp(media, id, prof);
+                    if (found > 0) { kp = true; c["kp_id"] = found; }
+                }
+                catch { unknown = true; }
+            }
+            if (!anime && wasAnime)
+            {
+                if (remote)
+                {
+                    try
+                    {
+                        var resolved = await AnimeCatalog.Resolve(media, id);
+                        anime = resolved != null && (bool?)resolved["ok"] == true && resolved["sources"] is JArray src && src.Count > 0;
+                        unknown |= resolved == null || resolved["error"] != null;
+                    }
+                    catch { unknown = true; }
+                }
+                else
+                {
+                    try
+                    {
+                        var cachedAn = AnimeCatalog.Cached(media + ":" + id, allowStale: true, out _);
+                        anime = cachedAn != null && (bool?)cachedAn["ok"] == true && cachedAn["sources"] is JArray src && src.Count > 0;
+                    }
+                    catch { }
+                }
+            }
+            bool lift = false;
+            if (ProfilePolicy.SourceEnabledFor("lift", profileId) && LiftRuntime.IsConfigured)
+            {
+                var lb = LiftBindings.GetTitle(media, id);
+                if (lb == null && remote && !jacred && !kp && !anime)
+                {
+                    try
+                    {
+                        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+                        lb = await LiftMatcher.EnsureMatchedAsync(LiftRuntime.Client, media, id, cts.Token);
+                    }
+                    catch { }
+                }
+                if ((string)lb?["status"] == "matched" && ((long?)lb?["item"] ?? 0) > 0)
+                {
+                    lift = true;
+                    c["lf_has"] = true;
+                }
+            }
+            if (!remote && !jacred && !kp && !anime && !lift) return !strict;
+            bool show = jacred || kp || anime || lift || (!remote && !strict && unknown);
+            if (remote && !show && unknown) return !strict;
+            Remember(key, media, show, kp, anime, remote ? Now : (hit?.asked ?? 0), remote ? (hit?.tries ?? 0) + 1 : (hit?.tries ?? 0), wasAnime, c);
+            return show || (remote && unknown);
         }
         finally { gate.Release(); }
     }
 
+    static async Task<bool> Check(JObject c, string media, string tok, string prof, string profileId, bool strict = false)
+    {
+        _ = tok;
+        string kind = (string)c["media_type"];
+        if (kind == "movie" || kind == "tv") media = kind;
+        long id = (long?)c["id"] ?? 0;
+        Hydrate();
+        string key = CacheKey(media, id, profileId);
+        if (marks.TryGetValue(key, out var hit) && (!hit.kp || KpStore.HasToken(prof)) && Settled(hit))
+        {
+            Stamp(c, media, profileId);
+            if (hit.show && Now - hit.at >= 3 * 3600)
+            {
+                Enqueue(media, id, prof, profileId, force: true);
+                Pump();
+            }
+            return hit.show;
+        }
+        bool local = await Resolve(c, media, prof, profileId, remote: false, strict: strict);
+        if (!marks.TryGetValue(key, out var saved) || !Settled(saved))
+            Enqueue(media, id, prof, profileId);
+        Pump();
+        return local;
+    }
+
+    public readonly record struct FilterResult(int Dropped, int TimedOut);
+
     // Убирает из списка карточки без русского названия и без русской озвучки. budgetMs — сколько ждём проверку.
-    public static async Task Filter(JArray cards, string media, string tok, string prof, int budgetMs = 2200)
+    public static async Task<FilterResult> Filter(JArray cards, string media, string tok, string prof, int budgetMs = 2200, bool strict = false)
     {
         string profileId = Profiles.CurrentId;
+        int dropped = 0, timedOut = 0;
         try
         {
-            foreach (var c in cards.Children<JObject>().Where(x => !HasRu(x)).ToList()) c.Remove();
+            foreach (var c in cards.Children<JObject>().Where(x => (string)x["media_type"] != "person" && (bool?)x["lift_only"] != true && !HasRu(x)).ToList())
+            {
+                c.Remove();
+                dropped++;
+            }
 
-            var list = cards.Children<JObject>().Where(x => (long?)x["id"] > 0).ToList();
-            var resolved = new ConcurrentDictionary<long, bool>();
+            var list = cards.Children<JObject>().Where(x => (string)x["media_type"] != "person" && (bool?)x["lift_only"] != true && long.TryParse(x["id"]?.ToString(), out long lid) && lid > 0).ToList();
+            var resolved = new ConcurrentDictionary<(string media, long id), bool>();
             var tasks = list.Select(async c =>
             {
-                try { resolved[(long)c["id"]] = await Check(c, media, tok, prof, profileId); } catch { }
+                if (!long.TryParse(c["id"]?.ToString(), out long cid) || cid <= 0) return;
+                string cardMedia = (string)c["media_type"] is "movie" or "tv" ? (string)c["media_type"] : media;
+                try { resolved[(cardMedia, cid)] = await Check(c, cardMedia, tok, prof, profileId, strict); } catch { }
             }).ToList();
 
             await Task.WhenAny(Task.WhenAll(tasks), Task.Delay(budgetMs));
+            var droppedByTimeout = new HashSet<(string media, long id)>();
             foreach (var c in list)
-                if (resolved.TryGetValue((long)c["id"], out bool ok) && !ok) c.Remove();
+            {
+                if (!long.TryParse(c["id"]?.ToString(), out long cid) || cid <= 0) continue;
+                string cardMedia = (string)c["media_type"] is "movie" or "tv" ? (string)c["media_type"] : media;
+                if (resolved.TryGetValue((cardMedia, cid), out bool ok))
+                {
+                    if (!ok) { c.Remove(); dropped++; }
+                }
+                else if (strict)
+                {
+                    c.Remove();
+                    dropped++;
+                    timedOut++;
+                    droppedByTimeout.Add((cardMedia, cid));
+                }
+            }
 
-            _ = Task.WhenAll(tasks).ContinueWith(_ => Save());
+            _ = Task.WhenAll(tasks).ContinueWith(_ =>
+            {
+                Save();
+                if (droppedByTimeout.Count > 0 && droppedByTimeout.Any(k => resolved.TryGetValue(k, out bool ok) && ok))
+                    KinoPubCardsController.InvalidateStripsDebounced();
+            });
         }
         catch { }
+        return new FilterResult(dropped, timedOut);
     }
 }

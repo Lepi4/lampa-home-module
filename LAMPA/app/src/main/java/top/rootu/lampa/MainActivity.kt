@@ -174,6 +174,7 @@ class MainActivity : BaseActivity(),
     private lateinit var playerStateManager: PlayerStateManager
     private var playbackUiOwner = ""
     private var resultScreen: String? = null
+    private var kinoPlaybackTicket: String? = null
     private data class ViMuLaunch(
         val screen: String, val stateTime: Long, val sampledAt: Long, val id: String,
         val packageName: String, val elapsed: Long, val title: String
@@ -966,6 +967,7 @@ class MainActivity : BaseActivity(),
     private fun handlePlayerResult(result: androidx.activity.result.ActivityResult) {
         endPlayerSession() // player closed, returning result
         val data: Intent? = result.data
+        if (data?.getBooleanExtra("open_external", false) != true) closeKinoPlaybackTicket()
         val viMu = viMuLaunch
         viMuLaunch = null
         viMuHandler.removeCallbacks(viMuSampler)
@@ -1026,6 +1028,12 @@ class MainActivity : BaseActivity(),
                 else -> handleGenericPlayerResult(intent, resultCode, videoUrl)
             }
         }
+    }
+
+    private fun closeKinoPlaybackTicket() {
+        val ticket = kinoPlaybackTicket ?: return
+        kinoPlaybackTicket = null
+        runVoidJsFunc("window.__kp_native_exit", JSONObject.quote(ticket))
     }
 
     // Встроенный плеер закрылся по кнопке «Внешний ↗»: сохраняем позицию (как при обычном закрытии) и запускаем VIMU
@@ -1449,6 +1457,7 @@ class MainActivity : BaseActivity(),
                     viMuLaunch = null
                     viMuHandler.removeCallbacks(viMuSampler)
                     endPlayerSession()
+                    closeKinoPlaybackTicket()
                 } else {
                     try { handlePlayerResult(result) } finally { resultScreen = null }
                 }
@@ -3123,15 +3132,17 @@ class MainActivity : BaseActivity(),
             // «Android» открывает выбор внешнего плеера, если для этого режима ещё нет назначения.
             // Media Center: страница Lampa сообщает свои настройки плеера (AndroidJS.mcPlayerPrefs); если страница не пометила запуск сама,
             // решаем по ним: «встроенный» (не «android») — наш плеер без диалога; «android» — внешний с выбором
-            val isTorrentLaunch = jsonObject.has("torrent_hash") || Regex("/stream[/?].*[?&]link=").containsMatchIn(videoUrl)
+            val isTorrentLaunch = jsonObject.has("torrent_hash") ||
+                Regex("/stream(?:/[^?#]*)?\\?(?:[^#]*&)?link=").containsMatchIn(videoUrl)
             val homePlayer = if (jsonObject.has("home_player")) jsonObject.optBoolean("home_player", false)
                 else if (BuildConfig.APPLICATION_ID.endsWith(".mc") && !isIPTV && !isLIVE) {
                     val pref = (if (isTorrentLaunch) mcPrefTorrent else mcPrefPlayer)
                     Log.i(TAG, "mc плеер: torrent=$isTorrentLaunch pref=$pref url=${videoUrl.take(60)}")
                     pref.isNotEmpty() && pref != "android"
                 } else false
+            val source = jsonObject.optString("home_source")
             val selectedPlayer = when {
-                jsonObject.optString("home_source") == "lift" || (ProfileRuntime.enabled() && ProfileRuntime.isChild()) -> packageName
+                source == "lift" || source == "kinopub" || (ProfileRuntime.enabled() && ProfileRuntime.isChild()) -> packageName
                 launchPlayer.isNotBlank() -> launchPlayer
                 isIPTV || isLIVE -> tvPlayer.takeUnless { it.isNullOrBlank() } ?: packageName
                 homePlayer -> packageName
@@ -3198,8 +3209,22 @@ class MainActivity : BaseActivity(),
                     jsonObject.optString("yt_skip").takeIf { it.isNotBlank() }?.let { put("yt_skip", it) }
                     jsonObject.optString("yt_quals").takeIf { it.isNotBlank() }?.let { put("yt_quals", it) }
                     jsonObject.optString("tl_meta").takeIf { it.isNotBlank() }?.let { put("tl_meta", it) }
+                    if (jsonObject.optString("home_tv_channel").isBlank()) {
+                        jsonObject.optLong("home_resume_duration_ms").takeIf { it in 1..86_400_000L }
+                            ?.let { put("home_resume_duration_ms", it) }
+                    }
                     jsonObject.optString("resume_playlist").takeIf { it.isNotBlank() }?.let { put("resume_playlist", it) }
                     if (jsonObject.has("vod_buf_mb")) put("vod_buf_mb", jsonObject.optInt("vod_buf_mb", 0))
+                    if (source == "kinopub" && jsonObject.optBoolean("home_capture_pilot")) put("home_capture_pilot", true)
+                    if (jsonObject.optBoolean("home_capture_pilot")) {
+                        put("home_capture_position_ms", jsonObject.optLong("home_capture_position_ms"))
+                        if (jsonObject.has("home_capture_start_offset_ms"))
+                            put("home_capture_start_offset_ms", jsonObject.optLong("home_capture_start_offset_ms", 0L))
+                        put("home_capture_duration_ms", jsonObject.optLong("home_capture_duration_ms"))
+                        put("home_capture_voice", jsonObject.optInt("home_capture_voice"))
+                        put("home_capture_voices", jsonObject.optString("home_capture_voices", "[]"))
+                        jsonObject.optString("home_start_mode").takeIf { it.isNotBlank() }?.let { put("home_start_mode", it) }
+                    }
                     jsonObject.optString("tv_surface").takeIf { it.isNotBlank() }?.let { put("tv_surface", it) }
                     // движок прямого эфира: пусто — ExoPlayer (HomePlayerActivity), mpv* — опытный плеер на libmpv
                     jsonObject.optString("tv_engine").takeIf { it.isNotBlank() }?.let { put("tv_engine", it) }
@@ -3874,14 +3899,27 @@ class MainActivity : BaseActivity(),
                 (state.extras["yt_skip"] as? String)?.let { putExtra("yt_skip", it) }
                 (state.extras["yt_quals"] as? String)?.let { putExtra("yt_quals", it) }
                 (state.extras["tl_meta"] as? String)?.let { putExtra("tl_meta", it) }
+                (state.extras["home_resume_duration_ms"] as? Number)?.let { putExtra("home_resume_duration_ms", it.toLong()) }
                 (state.extras["resume_playlist"] as? String)?.let { putExtra("resume_playlist", it) }
                 (state.extras["vod_buf_mb"] as? Number)?.let { putExtra("vod_buf_mb", it.toInt()) }
+                if (state.extras["home_capture_pilot"] == true) putExtra("home_capture_pilot", true)
+                (state.extras["home_capture_position_ms"] as? Number)?.let { putExtra("home_capture_position_ms", it.toLong()) }
+                (state.extras["home_capture_start_offset_ms"] as? Number)?.let { putExtra("home_capture_start_offset_ms", it.toLong()) }
+                (state.extras["home_capture_duration_ms"] as? Number)?.let { putExtra("home_capture_duration_ms", it.toLong()) }
+                (state.extras["home_capture_voice"] as? Number)?.let { putExtra("home_capture_voice", it.toInt()) }
+                (state.extras["home_capture_voices"] as? String)?.let { putExtra("home_capture_voices", it) }
+                (state.extras["home_start_mode"] as? String)?.let { putExtra("home_start_mode", it) }
                 (state.extras["tv_surface"] as? String)?.let { putExtra("surface", it) }
                 ProfileRuntime.attachOwner(this, (state.extras["home_base"] as? String) ?: this@MainActivity.appUrl)
             }
             headers?.let { putExtra("headers", it) }
             // Handle playback position
+            val isCapturePilot = state.extras["home_capture_pilot"] == true
+            val captureRestart = state.extras["home_start_mode"] == "restart"
             when {
+                isCapturePilot ->
+                    putExtra("position", if (captureRestart) 0 else position.toInt().coerceAtLeast(0))
+
                 playerTimeCode == "continue" && position > 0 ->
                     putExtra("position", position.toInt())
 
@@ -4361,6 +4399,8 @@ class MainActivity : BaseActivity(),
         playbackUiOwner=ProfileRuntime.scopeKey("playback_ui")
         resultScreen = resultActivity
         viMuLaunch = viMu
+        kinoPlaybackTicket = intent.data?.path
+            ?.let { Regex("^/kp/stream/([0-9a-f]{64})/").find(it)?.groupValues?.get(1) }
         try {
             if(intent.getStringExtra("home_source")!="lift")debugLogIntentData(TAG, intent)
             // Mark that the upcoming onPause() is caused by launching our external player,
@@ -4386,6 +4426,7 @@ class MainActivity : BaseActivity(),
         } catch (e: Exception) {
             resultScreen = null
             viMuLaunch = null
+            closeKinoPlaybackTicket()
             endPlayerSession() // no player launched -> onPause won't be a player launch
             logDebug("Failed to launch player: ${e.message}")
             App.toast(R.string.no_launch_player, true)

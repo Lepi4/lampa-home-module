@@ -86,12 +86,18 @@ public class CardPlusController : BaseController
             long kp = tok != null ? await KpMap.LookupKp(type, tmdb, prof) : 0;
             if (kp > 0)
             {
-                var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/items/{kp}", tok);
-                if (code == 200)
+                var item = KpItemStore.Get(kp);
+                if (item == null)
                 {
-                    var item = JObject.Parse(body)["item"] as JObject;
-                    if (item != null)
+                    var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/items/{kp}", tok, null, prof);
+                    if (code == 200)
                     {
+                        KpItemStore.Remember(body);
+                        item = JObject.Parse(body)["item"] as JObject;
+                    }
+                }
+                if (item != null)
+                {
                         void put(string name, string src)
                         {
                             double? v = (double?)item[src];
@@ -102,7 +108,6 @@ public class CardPlusController : BaseController
                         long? iv = (long?)item["imdb_votes"], kv = (long?)item["kinopoisk_votes"];
                         if (iv.HasValue && iv.Value > 0) r["imdb_votes"] = iv.Value;
                         if (kv.HasValue && kv.Value > 0) r["kp_votes"] = kv.Value;
-                    }
                 }
             }
         }

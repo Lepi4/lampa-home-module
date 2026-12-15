@@ -180,6 +180,7 @@
       tv_now_url: BASE + '/tv/now', tv_buffer: getBuf(), tv_font: getFont(), tv_dev: devId(), tv_surface: getUni() ? 'texture' : getSurf(), tv_engine: getEngine() === 'exo' ? '' : getEngine(), tv_panel_alpha: getAlpha(), tv_afr: getAfr() ? 1 : 0,
       playlist: list.map(function (x) { return { url: chUrl(x.url), title: x.num + '. ' + x.name }; })
     };
+    if (window.__kp_release) window.__kp_release();
     if (window.AndroidJS && window.Lampa && Lampa.Android && Lampa.Android.openPlayer) {
       Lampa.Android.openPlayer(c.url, payload);
     } else {
@@ -993,6 +994,17 @@
             else tl={hash:String(target.h),time:old.time||0,duration:old.duration||0,percent:old.percent||0,updated:old.updated||0,received:true};
             // «С начала» обнуляет только этот запуск. Серверная отметка остаётся, пока плеер не пришлёт новый прогресс.
             if(data.home_start_mode==='restart')tl=$.extend({},tl,{time:0,percent:0});
+            else if(data.home_capture_pilot===true&&tl.time>0){
+              var saved=Number(tl.duration),current=Number(data.home_capture_duration_ms)/1000;
+              if(Number.isFinite(saved)&&saved>0&&Number.isFinite(current)&&current>0
+                  &&Math.abs(saved-current)>Math.max(15,Math.min(saved,current)*0.02)){
+                tl.time=0;
+                tl.duration=current;
+                tl.percent=0;
+                Lampa.Noty?.show('Позиция не перенесена: длительность версии отличается');
+              }
+            }
+            data.home_resume_duration_ms=tl.time>0&&tl.duration>0 ? Math.round(tl.duration*1000) : 0;
             data.timeline=tl;
             if(data.playlist&&data.playlist[index])data.playlist[index].timeline=tl;
             data.home_clock_ms=result.now;
@@ -1059,7 +1071,16 @@
                 try {
                   if (data.tl_meta && typeof window.__home_resume === 'function') {
                     var tm2 = JSON.parse(data.tl_meta), anyPi = false;
-                    tm2.forEach(function (e) { if (e && e.h) { var rr = window.__home_resume(e.h); if (rr && !(e.r && e.r.src === 'lift')) { e.r = rr; if (rr.pi !== undefined) anyPi = true; } } });
+                    tm2.forEach(function (entry) {
+                      if (!entry || !entry.h) return;
+                      // Explicit source metadata belongs to this launch. A cached hash can belong to another source.
+                      var source = entry.r && entry.r.src;
+                      if (source === 'kinopub' || source === 'lift') return;
+                      var cached = window.__home_resume(entry.h);
+                      if (!cached) return;
+                      entry.r = cached;
+                      if (cached.pi !== undefined) anyPi = true;
+                    });
                     data.tl_meta = JSON.stringify(tm2);
                     // общий список серий раздачи — один раз на запуск (иначе он повторялся бы в каждой серии и не помещался в Intent)
                     if (anyPi && data.playlist && data.playlist.length) {
@@ -1074,7 +1095,7 @@
             var self=this,args=arguments;
             function fail(message){
               if(data && data.home_source==='lift' && window.HomeLift) HomeLift.failed(data,message);
-              else try{Lampa.Noty.show(message);}catch(ignore){}
+              else try{if(window.__kp_playback_failed) window.__kp_playback_failed(data); Lampa.Noty.show(message);}catch(ignore){}
             }
             function launch(){
               if(data && data.home_source==='lift' && (!window.HomeLift || !HomeLift.valid(data)))return;

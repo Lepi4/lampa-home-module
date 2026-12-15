@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const root=process.env.HOME_MEDIA_SOURCE||path.join(__dirname,'../HomeMedia');
-function fixture(active,data,apKey){
+function fixture(active,data,apKey,cachedResume){
   let timers=[];const window={appready:false,__apKey:apKey,__apKeyAt:Date.now()};
   const Lampa={Listener:{follow(){}},Activity:{active:()=>active},Timeline:{view:h=>({hash:h})},Android:{openPlayer:(u,d)=>{d.card=d.card||d.movie||active.card||active.movie;return d;}}};window.Lampa=Lampa;
   const $=()=>({});$.extend=Object.assign;
@@ -10,6 +10,7 @@ function fixture(active,data,apKey){
   vm.runInContext(cont.slice(0,end)+'window.register=register;'+cont.slice(end),c);
   const tv=fs.readFileSync(path.join(root,'tv.js'),'utf8'),begin=tv.indexOf('  (function playerExtras() {'),finish=tv.indexOf('\n  })();',begin);
   vm.runInContext(tv.slice(begin,finish)+'\n  })();',c);timers.forEach(f=>f());window.register(data);
+  if(cachedResume)window.__home_resume=()=>cachedResume;
   return Lampa.Android.openPlayer(data.url,data);
 }
 const video=()=>({url:'http://fixture/stream',title:'Fixture',timeline:{hash:'12345'}});
@@ -17,6 +18,12 @@ test('global AFR disabled reaches movies and live streams explicitly',()=>{for(c
 test('TorrServer movie context creates native metadata and resume',()=>{
   const r=fixture({component:'torrserver',movie:{id:42,title:'Fixture'}},video());const m=JSON.parse(r.tl_meta)[0];
   assert.equal(m.c,'42_movie');assert.equal(m.id,'movie-42');assert.equal(m.r.src,'url');assert.equal(m.r.url,r.url);
+});
+test('KinoPub launch keeps its source metadata when the episode hash remembers a torrent',()=>{
+  const resume={src:'kinopub',item:123,season:1,ep:8,voice:1};
+  const data={...video(),home_source:'kinopub',tl_meta:JSON.stringify([{id:'tv-42-s1e8',h:'12345',c:'42_tv',r:resume}])};
+  const played=fixture({card:{id:42,name:'Fixture'}},data,undefined,{src:'url',url:'http://fixture/torrent'});
+  assert.deepEqual(JSON.parse(played.tl_meta)[0].r,resume);
 });
 test('TorrServer Continue passes native timeline metadata and bounded resume playlist',()=>{
   const text=fs.readFileSync(path.join(root,'continue.js'),'utf8'),begin=text.indexOf('  function reach('),end=text.indexOf('  window.HomeSrc.local',begin);

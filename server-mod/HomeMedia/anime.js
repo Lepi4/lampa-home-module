@@ -46,6 +46,7 @@
 
   function animeLike(d) {
     if (!d) return false;
+    if (d.home_kind && String(d.home_kind).indexOf('anime_') === 0) return true;
     var g = d.genre_ids || (d.genres || []).map(function (x) { return x.id; });
     if (!g || g.indexOf(16) < 0) return false;
     var lang = d.original_language;
@@ -55,11 +56,18 @@
 
   function addBadge(el) {
     var view = el.querySelector('.card__view');
-    if (!view || view.querySelector('.card__al')) return;
+    if (!view) return;
+    var stack = view.querySelector('.card__kstack');
+    if (!stack) {
+      stack = document.createElement('div');
+      stack.className = 'card__kstack';
+      view.appendChild(stack);
+    }
+    if (stack.querySelector('.card__al')) return;
     var b = document.createElement('div');
     b.className = 'card__al';
     b.textContent = 'AL';
-    view.appendChild(b);
+    stack.appendChild(b);
   }
 
   var queue = {}, timer = null, retries = {};
@@ -94,6 +102,8 @@
       var id = parseInt(d.id, 10);
       if (!id || String(d.id) !== String(id) || d.source === 'wrestling') continue;
       if (!animeLike(d)) continue;
+      if (d.an_has === true) { addBadge(el); continue; }
+      if (d.an_has === false) continue;
       var key = ((d.name || d.original_name) ? 'tv' : 'movie') + ':' + id;
       if (fresh(has[key])) { if (has[key].v) addBadge(el); continue; }
       (queue[key] = queue[key] || []).push(el);
@@ -103,8 +113,8 @@
 
   function hookBadges() {
     var st = document.createElement('style');
-    st.textContent = '.card__al{position:absolute;top:1.9em;right:.45em;z-index:3;background:#29b6f6;color:#06202e;font-weight:700;' +
-      'font-size:.75em;line-height:1;padding:.22em .45em;border-radius:.3em;box-shadow:0 0 .3em rgba(0,0,0,.5)}';
+    st.textContent = '.card__kstack{position:absolute;top:.45em;right:.45em;z-index:3;display:flex;flex-direction:column;align-items:flex-end;gap:.22em;max-width:calc(100% - .9em)}' +
+      '.card__al{background:#29b6f6;color:#06202e;font-weight:700;font-size:.75em;line-height:1;padding:.22em .45em;border-radius:.3em;box-shadow:0 0 .3em rgba(0,0,0,.5);white-space:nowrap}';
     document.head.appendChild(st);
     var t = null;
     new MutationObserver(function () {
@@ -205,10 +215,11 @@
     cur.audio_key = d.card;
     cur.tl_meta = JSON.stringify(playlist.map(function (p) {
       return { id: d.media === 'tv' ? 'tv-' + d.tmdb + '-s' + p.hs.season + 'e' + p.hs.ep : 'movie-' + d.tmdb,
-        h: String(p.timeline.hash), c: d.card };
+        h: String(p.timeline.hash), c: d.card, r: p.hs };
     }));
     api('/anime/last/set?card=' + encodeURIComponent(d.card) + '&source=' + encodeURIComponent(s.source) + '&voice=' + encodeURIComponent(s.voice || '') +
       '&season=' + s.season + '&ep=' + wanted.n, function () {});
+    if (window.__kp_release) window.__kp_release();
     Lampa.Player.play(cur);
     Lampa.Player.playlist(playlist);
   }
@@ -430,20 +441,29 @@
         ok();
       }, function () { fail('аниме-источники не отвечают'); });
     },
-    resume: function (rec, movie, media, ok, fail) {
+    resume: function (rec, movie, media, ok, fail, token) {
+      var cancelled = false;
+      if (token && token.onCancel) token.onCancel(function () { cancelled = true; });
       api('/anime/item?tmdb=' + movie.id + '&media=' + media, function (d) {
+        if (cancelled) return;
         if (!d || !d.ok || !d.sources || !d.sources.length) return fail('в аниме-источниках нет потока 1080p');
         var r = d.resume;
+        if (!r && rec && rec.release) {
+          r = { release: rec.release, ep: rec.ep || 1, advance: !!rec.done && media === 'tv' };
+        }
         if (!r) return fail('нет сохранённого места');
         if (r.finished) return fail('всё просмотрено');
         var rs = findSource(d, r.release);
         if (!rs) return fail('прежняя озвучка недоступна');
-        var idx = -1;
-        rs.episodes.forEach(function (e, i) { if (e.n === r.ep) idx = i; });
-        if (idx < 0) return fail('серия не найдена');
+        var idx = media === 'movie' ? 0 : -1;
+        if (idx < 0) {
+          rs.episodes.forEach(function (e, i) { if (e.n === r.ep) idx = i; });
+          if (r.advance && idx >= 0) idx = idx + 1 < rs.episodes.length ? idx + 1 : -1;
+        }
+        if (idx < 0) return fail(r.advance ? 'следующая серия ещё не вышла' : 'серия не найдена');
         play(d, rs, idx);
         ok();
-      }, function () { fail('аниме-источники не отвечают'); });
+      }, function () { if (!cancelled) fail('аниме-источники не отвечают'); });
     }
   };
 

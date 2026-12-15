@@ -71,7 +71,7 @@ public static class ProfileMirror
     {
         string account=io.Account();
         string token=await io.Token();if(token==null)return Last="cloud unavailable; local profiles continue working";
-        if(!dry)HomeDb.With(c=>{using var tx=c.BeginTransaction();foreach(var r in Profiles.Rows(c,"SELECT DISTINCT content_id,collection FROM memberships")){var a=((string)r[0]).Split(':');if(a.Length!=3)continue;string dest=ProfileLibrary.Destination(a[1],(string)r[1]);if(dest!=null)ProfileLibrary.Recompute(c,(string)r[0],dest);}tx.Commit();});
+        if(!dry)HomeDb.With(c=>{using var tx=c.BeginTransaction();foreach(var r in Profiles.Rows(c,"SELECT DISTINCT content_id,collection FROM memberships")){if(!ProfileLibrary.TryParseTmdbKey((string)r[0],out string m,out _))continue;string dest=ProfileLibrary.Destination(m,(string)r[1]);if(dest!=null)ProfileLibrary.Recompute(c,(string)r[0],dest);}tx.Commit();});
         var before=HomeDb.With(c=>Profiles.Rows(c,"SELECT destination,content_id,revision,confirmed_revision,observed,desired,remote_id FROM kp_mirror_state WHERE account='shared'").ToDictionary(r=>(string)r[0]+"|"+(string)r[1],r=>r));
         MissingMappings=0;SnapshotItems=0;var rawSnapshot=new JObject();
         var folders=await Pages(io,token,"bookmarks");

@@ -4,11 +4,13 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Shared;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -25,7 +27,7 @@ public static class KpBridge
     static JObject state;
     static readonly SemaphoreSlim runLock = new(1, 1);
     static readonly HttpClient Loop = new() { Timeout = TimeSpan.FromSeconds(40) };
-    static Timer timer;
+    static Timer timer, badgeTimer;
 
     public static string LastResult = "ещё не запускался";
     public static DateTime LastRun;
@@ -81,9 +83,10 @@ public static class KpBridge
 
     public static void Start()
     {
-        timer ??= new Timer(_ => { _ = RunSafe(false); }, null, TimeSpan.FromSeconds(90), TimeSpan.FromMinutes(4));
-        // прогрев строк главной: кеш списков (30 с) держится горячим, и первый запрос устройства получает готовый ответ
-        warmTimer ??= new Timer(_ => { _ = WarmRows(); }, null, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(25));
+        // прогрев строк главной: только при наличии OAuth-токена и вне ManagedCapture
+        if (!KpBrowser.ManagedCapture && KpStore.HasToken(KpStore.DefaultProfile))
+            warmTimer ??= new Timer(_ => { _ = WarmRows(); }, null, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(25));
+        badgeTimer ??= new Timer(_ => Availability.Recheck(), null, TimeSpan.FromMinutes(5), TimeSpan.FromHours(1));
         janitorTimer ??= new Timer(_ => Janitor(), null, TimeSpan.FromMinutes(10), TimeSpan.FromHours(6));
     }
 
@@ -91,7 +94,7 @@ public static class KpBridge
 
     static async Task WarmRows()
     {
-        if (Profiles.Enabled) return;
+        if (Profiles.Enabled || KpBrowser.ManagedCapture || !KpStore.HasToken(KpStore.DefaultProfile)) return;
         if (System.Threading.Interlocked.Exchange(ref warming, 1) == 1) return;       // долгий прогон ещё идёт — не накладываем второй
         try
         {
@@ -103,10 +106,40 @@ public static class KpBridge
         finally { System.Threading.Interlocked.Exchange(ref warming, 0); }
     }
 
+    public static void TouchLists()
+        => HomeDb.Set("kp_lists", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString());
+
+    public static long ListsAt()
+    {
+        long.TryParse(HomeDb.Get("kp_lists"), out long at);
+        return at;
+    }
+
+    static readonly ConcurrentDictionary<string, long> boxOn = new();
+
+    // Включение приставки двигает шаг новинок. Список «Я смотрю» Кинопаба для лент не читаем.
+    public static void BoxOn(string profile)
+    {
+        if (string.IsNullOrEmpty(profile)) return;
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (boxOn.TryGetValue(profile, out var prev) && now - prev < TimeSpan.FromMinutes(10).TotalMilliseconds) return;
+        boxOn[profile] = now;
+        KpFresh.Nudge();
+        KpFresh.Ensure(profile);
+        Availability.Wake();
+    }
+
+    public static void WatchOpened(string profile)
+    {
+        if (string.IsNullOrEmpty(profile)) return;
+    }
+
     public static void Stop()
     {
         timer?.Dispose();
         timer = null;
+        badgeTimer?.Dispose();
+        badgeTimer = null;
         warmTimer?.Dispose();
         warmTimer = null;
         janitorTimer?.Dispose();
@@ -211,7 +244,7 @@ public static class KpBridge
 
     static async Task<JObject> KpGet(string tok, string path)
     {
-        var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/{path}", tok);
+        var (code, body) = await KpStore.Send(HttpMethod.Get, $"{KpStore.Api}/v1/{path}", tok, null, KpStore.DefaultProfile);
         return code == 200 ? JObject.Parse(body) : null;
     }
 
@@ -660,7 +693,27 @@ public static class KpBridge
 
 public class KinoPubSyncController : BaseController
 {
-    // Запуск моста по требованию (после просмотра на любом клиенте). ?dry=1 — пробный прогон.
+    // Старт Кинопаба. Браузер остаётся открытым, каталог этот слот не трогает.
+    [HttpGet, AllowAnonymous]
+    [Route("kp/playing")]
+    [Route("kp/watch")]
+    [Route("kp/other")]
+    [Route("kp/played")]
+    [Route("kp/launch")]
+    public ActionResult LegacyPlaybackLifecycle() => StatusCode(410);
+
+    [HttpGet, AllowAnonymous]
+    [Route("kp/screen")]
+    public ActionResult Screen(string kind)
+    {
+        if (kind == "watching")
+        {
+            string prof = KpStore.ResolveProfile(Request.Headers["X-KP-Profile"].FirstOrDefault() ?? Request.Query["profile"].FirstOrDefault());
+            KpBridge.WatchOpened(prof);
+        }
+        return Content("ok", "text/plain; charset=utf-8");
+    }
+
     [HttpGet, AllowAnonymous]
     [Route("kp/sync/run")]
     public async Task<ActionResult> Run(int dry = 0)

@@ -11,7 +11,11 @@
     "CardKind.cs",
     "WrestlingController.cs",
     "KinoPubController.cs",
+    "KpChromeBindings.cs",
+    "KpChromeCredentials.cs",
     "KpMap.cs",
+    "KpPassiveSurf.cs",
+    "KpSyncService.cs",
     "KpBridge.cs",
     "KpProgressImport.cs",
     "KpUnified.cs",
@@ -55,8 +59,10 @@
     "ProgressResolve.cs",
     "AppUpdates.cs",
     "LiftPlanCore.cs",
+    "LiftMatcher.cs",
     "LiftService.cs",
     "LiftController.cs",
-    "LiftVp9Policy.cs"
+    "LiftVp9Policy.cs",
+    "LiftNoveltyRefresher.cs"
   ]
 }

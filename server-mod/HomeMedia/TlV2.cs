@@ -74,7 +74,7 @@ public static class TlV2
 
     const string Cols = "h,c,t,d,p,u,s,id,event,session,op";
 
-    static Row Read(object[] r) => new Row
+    public static Row Read(object[] r) => new Row
     {
         H = (string)r[0], C = r[1] as string ?? "", T = Convert.ToInt64(r[2] is DBNull ? 0L : r[2]), D = Convert.ToInt64(r[3] is DBNull ? 0L : r[3]),
         P = Convert.ToDouble(r[4] is DBNull ? 0.0 : r[4]), U = Convert.ToInt64(r[5] is DBNull ? 0L : r[5]), S = Convert.ToInt64(r[6] is DBNull ? 0L : r[6]),
@@ -98,6 +98,9 @@ public static class TlV2
     }
 
     public static List<Row> All(SqliteConnection c) => HomeDb.Query(c, "SELECT " + Cols + " FROM timeline WHERE profile_id=@profile").Select(Read).ToList();
+    public static List<Row> MovieRows(SqliteConnection c, string id, string card)
+        => HomeDb.Query(c, "SELECT " + Cols + " FROM timeline WHERE profile_id=@profile AND (id=@id OR (c=@card AND (id IS NULL OR id LIKE 'tl-%')))",
+            ("@id", id), ("@card", card)).Select(Read).ToList();
 
     public static long MaxS(SqliteConnection c) => Convert.ToInt64(HomeDb.Query(c, "SELECT COALESCE(MAX(s),0) FROM timeline WHERE profile_id=@profile")[0][0]);
 
@@ -257,6 +260,7 @@ public static class TlV2
         // реальный просмотр сериала сам создаёт постоянное отслеживание (раньше оно появлялось только при построении списка «Мои сериалы»);
         // ручное скрытие учитывается при показе: оно сравнивается с датой последнего просмотра
         if (n.Resume != null && n.Op != "reset") LastPlayStore.FromResume(n);
+        else if (n.Op != "reset") LastPlayStore.TryAdvanceStored(c, n);
         HistoryStore.Record(c,n);
         if (n.Op != "reset" && (n.T > 0 || n.P > 0) && n.C != null && n.C.EndsWith("_tv") && !(n.Event ?? "").StartsWith("9:") && !(n.Event ?? "").StartsWith("manual:") && long.TryParse(n.C.Substring(0, n.C.Length - 3), out long tm) && tm > 0)
         {
@@ -341,30 +345,43 @@ public static class TlV2
             else if (cur?.Id != null && cur.Id != n.Id)
             { res.Status = "invalid"; res.Reason = "identity_conflict"; return res; }
         }
-        if (Profiles.Enabled && cur != null && cur.H != n.H)
-        {
-            HomeDb.Exec(c, "INSERT INTO progress_aliases(profile_id,hash,card,id) VALUES(@profile,@h,@c,@id) ON CONFLICT(profile_id,hash,card) DO UPDATE SET id=@id", ("@h", n.H), ("@c", n.C ?? cur.C ?? ""), ("@id", cur.Id));
-            n.H = cur.H; // ACK retains the incoming hash in res.H; only storage uses the canonical row.
-        }
+        string incomingH = n.H;
+        bool isAlias = Profiles.Enabled && cur != null && cur.H != incomingH;
+        string aliasCard = isAlias ? (string.IsNullOrEmpty(n.C) ? (cur.C ?? "") : n.C) : null;
         if (cur != null)
         {
             int cmp = CmpPair(n.U, n.Event, cur.U, cur.Event);
             if (cmp < 0 || (cmp == 0 && SamePayload(cur, n)))
             {
                 res.Status = cmp < 0 ? "stale" : "duplicate";
+                bool aliasAdded = false;
+                if (isAlias)
+                {
+                    aliasAdded = HomeDb.Exec(c, "INSERT INTO progress_aliases(profile_id,hash,card,id) VALUES(@profile,@h,@c,@id) ON CONFLICT(profile_id,hash,card) DO UPDATE SET id=@id WHERE progress_aliases.id IS NOT @id", ("@h", incomingH), ("@c", aliasCard), ("@id", cur.Id)) > 0;
+                    n.H = cur.H;
+                }
                 // старое событие не меняет прогресс, но не должно потерять сведения об эпизоде: карточку и identity дополняем, это новая ревизия для клиентов
                 bool needC = cur.C == "" && n.C != "", needId = cur.Id == null && n.Id != null;
-                if (needC || needId)
+                if (needC || needId || aliasAdded)
                 {
                     maxS = Math.Max(HomeDb.Now(), maxS + 1);
-                    HomeDb.Exec(c, "UPDATE timeline SET c=CASE WHEN c IS NULL OR c='' THEN @c ELSE c END, id=COALESCE(id,@id), s=@s WHERE profile_id=@profile AND h=@h",
-                        ("@c", n.C), ("@id", n.Id), ("@s", maxS), ("@h", n.H));
+                    if (needC || needId)
+                        HomeDb.Exec(c, "UPDATE timeline SET c=CASE WHEN c IS NULL OR c='' THEN @c ELSE c END, id=COALESCE(id,@id), s=@s WHERE profile_id=@profile AND h=@h",
+                            ("@c", n.C), ("@id", n.Id), ("@s", maxS), ("@h", n.H));
+                    else
+                        HomeDb.Exec(c, "UPDATE timeline SET s=@s WHERE profile_id=@profile AND h=@h",
+                            ("@s", maxS), ("@h", n.H));
                     res.Enriched = true; res.S = maxS;
                 }
                 else res.S = cur.S;
                 return res;
             }
             if (cmp == 0) { res.Status = "invalid"; res.Reason = "same_pair_different_payload"; res.S = cur.S; return res; }
+            if (isAlias)
+            {
+                HomeDb.Exec(c, "INSERT INTO progress_aliases(profile_id,hash,card,id) VALUES(@profile,@h,@c,@id) ON CONFLICT(profile_id,hash,card) DO UPDATE SET id=@id WHERE progress_aliases.id IS NOT @id", ("@h", incomingH), ("@c", aliasCard), ("@id", cur.Id));
+                n.H = cur.H; // ACK retains the incoming hash in res.H; only storage uses the canonical row.
+            }
             if (n.C == "") n.C = cur.C;
             n.Id ??= cur.Id;
         }
@@ -424,10 +441,28 @@ public static class TlV2
         var rows = HomeDb.Query(c, "SELECT " + Cols + " FROM timeline WHERE profile_id=@profile AND s>@s AND (event IS NULL OR event NOT LIKE '9:%') ORDER BY s", ("@s", since)).Select(r => ToWire(Read(r))).ToList();
         if (!Profiles.Enabled) return rows;
         var aliases = HomeDb.Query(c, "SELECT hash,id FROM progress_aliases WHERE profile_id=@profile");
+        var byId = new Dictionary<string, List<string>>();
+        foreach (var a in aliases)
+        {
+            if (a[1] is not string aid || string.IsNullOrEmpty(aid) || a[0] is not string ah) continue;
+            if (!byId.TryGetValue(aid, out var list)) byId[aid] = list = new List<string>();
+            list.Add(ah);
+        }
         var expanded = new List<JObject>(rows);
         foreach (var row in rows)
-            foreach (var a in aliases.Where(a => (string)a[1] == (string)row["id"] && (string)a[0] != (string)row["h"]))
-            { var copy = (JObject)row.DeepClone(); copy["h"] = (string)a[0]; expanded.Add(copy); }
+        {
+            if (row["id"]?.Type == JTokenType.String && byId.TryGetValue((string)row["id"], out var hs))
+            {
+                string mainH = (string)row["h"];
+                foreach (var ah in hs)
+                {
+                    if (ah == mainH) continue;
+                    var copy = (JObject)row.DeepClone();
+                    copy["h"] = ah;
+                    expanded.Add(copy);
+                }
+            }
+        }
         return expanded;
     }
 }

@@ -25,6 +25,8 @@ import java.util.concurrent.TimeUnit
 object ProgressOutbox {
     private const val TTL_MS = 7L * 24 * 3600 * 1000
     private const val MAX_REJECT = 10
+    private const val MAX_REJECT_403 = 30
+    private const val REJECT_403_INTERVAL_MS = 15_000L
     private val lock = Any()
     private var file: File? = null
     private val exec = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "tl-outbox").apply { isDaemon = true } }
@@ -247,6 +249,8 @@ object ProgressOutbox {
                     if (cmpPair(r.optLong("u"), evOf(r), old.optLong("u"), evOf(old)) <= 0) continue
                     supersede(key, evOf(old), evOf(r))
                 }
+                r.remove("_await_profile")
+                r.remove("_last_403_at")
                 r.put("_base", base); r.put("_n", 0); r.put("_t", System.currentTimeMillis())
                 q.put(key, r)
             }
@@ -280,6 +284,34 @@ object ProgressOutbox {
 
     /** Дослать накопленное (вызывается при открытии приложения и плеера). */
     fun flush(base: String) { synchronized(lock) { noteBase(base) }; kick() }
+
+    /** Привязать progress_grant к ожидающим строкам указанного профиля/карточки и запустить отправку. */
+    fun attachGrant(base: String, profileId: String, card: String, ids: Collection<String>, grant: String) {
+        if (base.isBlank() || grant.isBlank() || ids.isEmpty()) return
+        val targetProfile = profileId.ifBlank { "u_default" }
+        val idSet = ids.toSet()
+        var changed = false
+        synchronized(lock) {
+            noteBase(base)
+            val q = load()
+            for (k in q.keys()) {
+                val r = q.optJSONObject(k) ?: continue
+                if (r.optString("_base") != base || r.optString("_profile", "u_default") != targetProfile) continue
+                val rowCard = r.optString("c").ifBlank { r.optString("card") }
+                val rowId = r.optString("id")
+                if ((card.isBlank() || rowCard == card) && rowId in idSet) {
+                    val owner = r.optJSONObject("_owner") ?: JSONObject().also { r.put("_owner", it) }
+                    owner.put("progress_grant", grant)
+                    owner.put("grant_card", card)
+                    owner.put("grant_ids", JSONArray(idSet))
+                    r.remove("_await_profile")
+                    changed = true
+                }
+            }
+            if (changed) store(q)
+        }
+        if (changed) kick()
+    }
 
     /**
      * Выполнить cb, когда доставлены именно те события, что стоят в очереди для этого сервера сейчас. Если очередь для сервера пуста — сразу.
@@ -322,9 +354,11 @@ object ProgressOutbox {
         if (synchronized(lock) { unreadable }) scheduleRetry()
         if (snapshot.length() == 0) { if (!synchronized(lock) { unreadable }) retryMs = 15_000L; checkWaiters(); return }
         // группируем по серверу; строки без адреса («на разборе») не отправляются
+        val profilesEnabled = top.rootu.lampa.ProfileRuntime.enabled()
         val byBase = LinkedHashMap<String, MutableList<String>>()
         for (k in snapshot.keys()) {
             val r=snapshot.getJSONObject(k)
+            if (profilesEnabled && r.optBoolean("_await_profile", false)) continue
             val owner=r.optJSONObject("_owner")
             val credential=owner?.optString("progress_grant").orEmpty().ifBlank { owner?.optString("token").orEmpty() }
             val group=r.optString("_base")+"\n"+r.optString("_profile","u_default")+"\n"+credential
@@ -337,30 +371,53 @@ object ProgressOutbox {
             val active=top.rootu.lampa.ProfileRuntime.ownerFor(base)
             val profile=snapshot.getJSONObject(keys.first()).optString("_profile","u_default")
             val owner=if(active?.optJSONObject("profile")?.optString("id")==profile && stored?.optString("progress_grant").orEmpty().isBlank()) active else stored
-            if(top.rootu.lampa.ProfileRuntime.enabled() && owner==null){again=true;continue}
+            if(profilesEnabled && owner==null){again=true;continue}
             for (chunk in keys.chunked(50)) {
                 val rows = JSONArray()
                 for (k in chunk) {
                     val src = snapshot.getJSONObject(k)
-                    rows.put(JSONObject(src.toString()).apply { remove("_base"); remove("_n"); remove("_t"); remove("ended"); remove("_owner"); remove("_profile"); remove("origin_unknown"); remove("_resume_n") })
+                    rows.put(JSONObject(src.toString()).apply { remove("_base"); remove("_n"); remove("_t"); remove("ended"); remove("_owner"); remove("_profile"); remove("origin_unknown"); remove("_resume_n"); remove("_await_profile"); remove("_last_403_at") })
                 }
                 val grant = owner?.optString("progress_grant").orEmpty()
+                val grantCard = owner?.optString("grant_card").orEmpty()
+                val grantIdsJson = owner?.optJSONArray("grant_ids")
+                val grantIds = if (grantIdsJson != null) (0 until grantIdsJson.length()).mapTo(HashSet()) { grantIdsJson.optString(it) } else null
                 val useGrant = grant.isNotBlank() && (0 until rows.length()).all {
-                    rows.getJSONObject(it).optString("op") in listOf("progress", "completed")
+                    val row = rows.getJSONObject(it)
+                    row.optString("op") in listOf("progress", "completed", "reset") &&
+                        (grantCard.isBlank() || row.optString("c") == grantCard) &&
+                        (grantIds == null || row.optString("id") in grantIds)
                 }
                 val body = JSONObject().put("rows", rows).toString().toByteArray(Charsets.UTF_8)
                 val header = if (useGrant) "X-Home-Progress" else "X-Home-Session"
                 val credential = if (useGrant) grant else owner?.optString("token").orEmpty()
                 var (code, response) = sendBatch(base, body, header, credential)
-                if (code == 401) {
-                    val fresh = top.rootu.lampa.ProfileRuntime.ownerFor(base)
-                    val token = fresh?.optString("token").orEmpty()
-                    if (fresh?.optJSONObject("profile")?.optString("id") == profile &&
-                        token.isNotBlank() && (useGrant || token != credential)) {
-                        // The same event and timestamp must survive an authentication retry.
-                        val retry = sendBatch(base, body, "X-Home-Session", token)
+                var dropGrantOnPost = false
+                var markAwaitProfile = false
+                val activeNow = top.rootu.lampa.ProfileRuntime.ownerFor(base)
+                val activeSameProfile = activeNow?.optJSONObject("profile")?.optString("id") == profile
+                val freshToken = if (activeSameProfile) activeNow?.optString("token").orEmpty() else ""
+                var triedFreshSession = false
+                if (code == 403 && useGrant) {
+                    dropGrantOnPost = true
+                    if (freshToken.isNotBlank()) {
+                        triedFreshSession = true
+                        val retry = sendBatch(base, body, "X-Home-Session", freshToken)
                         code = retry.first
                         response = retry.second
+                    } else if (profilesEnabled) {
+                        markAwaitProfile = true
+                    }
+                }
+                if (code == 401) {
+                    if (freshToken.isNotBlank() && !triedFreshSession && (useGrant || freshToken != credential)) {
+                        // The same event and timestamp must survive an authentication retry.
+                        val retry = sendBatch(base, body, "X-Home-Session", freshToken)
+                        code = retry.first
+                        response = retry.second
+                    }
+                    if (code == 401 && profilesEnabled && (!activeSameProfile || freshToken.isBlank())) {
+                        markAwaitProfile = true
                     }
                 }
                 val acked = HashMap<String, JSONObject>()
@@ -378,6 +435,14 @@ object ProgressOutbox {
                         val sent = snapshot.getJSONObject(k)
                         val cur = now.optJSONObject(k) ?: continue
                         if (evOf(cur) != evOf(sent)) { again = true; continue }      // за это время появилось новее — оно уйдёт следующим проходом
+                        if (dropGrantOnPost) {
+                            val curOwner = cur.optJSONObject("_owner")
+                            if (curOwner?.optString("progress_grant") == grant) {
+                                curOwner.remove("progress_grant")
+                                curOwner.remove("grant_card")
+                                curOwner.remove("grant_ids")
+                            }
+                        }
                         // подтверждение ищем по собственному событию (h + event), а не по номеру в ответе
                         val ack = acked[sent.optString("h") + "|" + sent.optString("event")]
                         val st = ack?.optString("status")
@@ -392,7 +457,15 @@ object ProgressOutbox {
                             st == "accepted" || st == "duplicate" || st == "stale" -> { now.remove(k); markDelivered(k + "#" + evOf(cur)) }
                             st == "invalid" -> { archive(k, cur, "invalid"); now.remove(k) }
                             st == "retryable" -> again = true
-                            code in 400..499 && code != 401 && code != 403 && code != 408 && code != 429 -> {         // сервер отклоняет весь запрос: ограниченное число попыток, затем в архив
+                            markAwaitProfile -> { cur.put("_await_profile", true) }
+                            code == 403 -> {
+                                val nowMs = System.currentTimeMillis()
+                                val last403 = cur.optLong("_last_403_at", 0L)
+                                val n = if (nowMs - last403 >= REJECT_403_INTERVAL_MS) cur.optInt("_n") + 1 else cur.optInt("_n")
+                                if (nowMs - last403 >= REJECT_403_INTERVAL_MS) cur.put("_last_403_at", nowMs)
+                                if (n >= MAX_REJECT_403) { archive(k, cur, "rejected:$code"); now.remove(k) } else { cur.put("_n", n); again = true }
+                            }
+                            code in 400..499 && code != 401 && code != 408 && code != 429 -> {         // сервер отклоняет весь запрос: ограниченное число попыток, затем в архив
                                 val n = cur.optInt("_n") + 1
                                 if (n >= MAX_REJECT) { archive(k, cur, "rejected:$code"); now.remove(k) } else { cur.put("_n", n); again = true }
                             }

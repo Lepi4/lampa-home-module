@@ -62,6 +62,7 @@
           data.tl_meta = JSON.stringify([{ id: 'vk-' + d.id, h: hash, c: 'vk_' + d.id }]);
           data.timeline = { hash: hash, time: (progress && progress.position) || 0, duration: d.duration || (progress && progress.duration) || 0, percent: (progress && progress.percent) || 0 };
         }
+        if (window.__kp_release) window.__kp_release();
         try { Lampa.Player.play(data); } catch (e) { noty('VK: не удалось запустить плеер'); }
         setTimeout(function () { if (stale()) return; try { Lampa.Controller.toggle(back); } catch (e) {} }, 700);
       }

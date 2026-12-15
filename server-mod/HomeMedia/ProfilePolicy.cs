@@ -217,27 +217,27 @@ public static class ProfilePolicy
     }
     public static string Rule(string kind,string subject)=>HomeDb.With(c=>Profiles.Rows(c,"SELECT decision FROM profile_rules WHERE profile_id=@p AND kind=@k AND subject=@s",("@p",Profiles.CurrentId),("@k",kind),("@s",subject))).FirstOrDefault()?[0] as string;
     public static bool SourceEnabled(string source)
+        => SourceEnabledFor(source, Profiles.Enabled ? Profiles.CurrentId : null);
+
+    public static bool SourceEnabledFor(string source, string profileId)
     {
         if (HomeDb.Get("module_" + source) == "0") return false;
         if (source == "lift")
         {
             if (HomeDb.Get("module_lift") != "1") return false;
-            if (!Profiles.Enabled) return false;
-            var liftUser = Profiles.Current;
-            if (liftUser == null) return false;
-            var liftSettings = Profiles.Get(liftUser.Id)?["settings"];
+            if (!Profiles.Enabled || string.IsNullOrEmpty(profileId)) return false;
+            var liftSettings = Profiles.Get(profileId)?["settings"];
             return (bool?)liftSettings?["sources"]?["lift"] ?? false;
         }
         if (source == "vk")
         {
             if (!Profiles.Enabled) return true;
-            var who = Profiles.Current;
-            return who != null && !who.Child;
+            var who = !string.IsNullOrEmpty(profileId) ? Profiles.Get(profileId) : null;
+            return who != null && (bool?)who["child"] != true;
         }
         if (!Profiles.Enabled) return true;
-        var user = Profiles.Current;
-        if (user == null) return false;
-        var settings = Profiles.Get(user.Id)?["settings"];
+        if (string.IsNullOrEmpty(profileId)) return false;
+        var settings = Profiles.Get(profileId)?["settings"];
         if (source == "youtube" && (string)settings?["youtube_mode"] == "off") return false;
         return (bool?)settings?["sources"]?[source] ?? true;
     }

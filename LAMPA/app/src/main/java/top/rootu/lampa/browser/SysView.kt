@@ -43,6 +43,9 @@ import top.rootu.lampa.helpers.isAttachedToWindowCompat
 class SysView(override val mainActivity: MainActivity, override val viewResId: Int) : Browser {
     private var browser: WebView? = null
     private val profileLoadGeneration = AtomicLong()
+    private var lastLoadedUrl: String? = null
+    private var rendererCrashAt = 0L
+    private var rendererCrashStreak = 0
     private fun isHomeRoot(url: String): Boolean = try {
         val a = Uri.parse(mainActivity.appUrl); val b = Uri.parse(url)
         BuildConfig.FLAVOR.contains("mc", true) && a.scheme == b.scheme && a.authority == b.authority && a.path.orEmpty().trimEnd('/') == b.path.orEmpty().trimEnd('/')
@@ -326,6 +329,43 @@ class SysView(override val mainActivity: MainActivity, override val viewResId: I
                 val host = runCatching { Uri.parse(error?.url.orEmpty()).host }.getOrNull().orEmpty()
                 Log.w("HomeWeb", "ssl_resource_rejected code=${error?.primaryError} host=$host")
             }
+
+            @RequiresApi(Build.VERSION_CODES.O)
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                Log.e("HomeWeb", "renderer_gone didCrash=${detail.didCrash()}")
+                if (isDestroyed || view !== browser) return true
+                val now = android.os.SystemClock.elapsedRealtime()
+                rendererCrashStreak = if (now - rendererCrashAt < 10_000L) rendererCrashStreak + 1 else 1
+                rendererCrashAt = now
+                if (rendererCrashStreak >= 5) return true
+                val delayMs = if (rendererCrashStreak >= 2) 3000L else 0L
+                val recover = Runnable {
+                    if (isDestroyed || mainActivity.isFinishing || mainActivity.isDestroyed || view !== browser) return@Runnable
+                    val parent = view.parent as? ViewGroup ?: return@Runnable
+                    val idx = parent.indexOfChild(view)
+                    val lp = view.layoutParams
+                    val prevKeepVisible = (view as? LampaWebView)?.keepVisible == true
+                    val prevUrl = lastLoadedUrl
+                    parent.removeView(view)
+                    try { view.destroy() } catch (_: Exception) {}
+                    val fresh = LampaWebView(mainActivity).apply {
+                        id = viewResId
+                        keepVisible = prevKeepVisible
+                    }
+                    if (idx >= 0) parent.addView(fresh, idx, lp) else parent.addView(fresh, lp)
+                    browser = fresh
+                    initialize()
+                    if (!prevUrl.isNullOrBlank() && (MainActivity.LAMPA_URL.isEmpty() || prevUrl != MainActivity.LAMPA_URL)) {
+                        loadUrl(prevUrl)
+                    }
+                }
+                if (delayMs > 0L) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(recover, delayMs)
+                } else {
+                    mainActivity.runOnUiThread(recover)
+                }
+                return true
+            }
         }
 
         if (BuildConfig.DEBUG)
@@ -372,6 +412,7 @@ class SysView(override val mainActivity: MainActivity, override val viewResId: I
     }
 
     override fun loadUrl(url: String) {
+        lastLoadedUrl = url
         if (!isHomeRoot(url)) { browser?.loadUrl(url); return }
         val generation = profileLoadGeneration.incrementAndGet()
         Thread {

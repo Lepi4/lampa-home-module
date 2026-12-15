@@ -28,15 +28,16 @@ var entry=JObject.Parse("{streams:{dash_vp9:'https://media.example/manifest.mpd'
 string M(string reps)=>"<MPD><Period><AdaptationSet contentType='video' mimeType='video/webm' codecs='vp09.00.40.08'>"+reps+"</AdaptationSet><AdaptationSet contentType='audio'><Representation id='0'/></AdaptationSet></Period></MPD>";
 JObject Describe(string reps)=>LiftVp9Policy.Describe(entry,M(reps));
 string V(string id,int w,int h,long b=1)=>$"<Representation id='{id}' width='{w}' height='{h}' bandwidth='{b}'/>";
-var fixedQuality=Describe(V("sd",864,486)+V("hd",1280,720)+V("fhd",1920,1080)+V("uhd",3840,2160));
-T("exactly one 1080 track reaches the player",((JArray)fixedQuality["representations"]).Count==1&&(string)fixedQuality["representations"][0]["id"]=="fhd");
-T("descriptor explicitly fixes the 1080 policy",(int)fixedQuality["quality_height"]==1080&&(bool)fixedQuality["quality_fixed"]);
-bad=false;try{Describe(V("hd",1280,720));}catch(InvalidDataException e){bad=e.Message=="lift_1080_unavailable";}T("720 cannot silently substitute for missing 1080",bad);
-bad=false;try{Describe(V("uhd",3840,2160));}catch(InvalidDataException e){bad=e.Message=="lift_1080_unavailable";}T("4K cannot substitute for fixed 1080",bad);
+var multiQuality=Describe(V("sd",864,486)+V("hd",1280,720)+V("fhd",1920,1080)+V("uhd",3840,2160));
+T("all 720..1080 tracks reach the player by default",((JArray)multiQuality["representations"]).Count==2&&((JArray)multiQuality["representations"]).Any(x=>(string)x["id"]=="hd")&&((JArray)multiQuality["representations"]).Any(x=>(string)x["id"]=="fhd"));
+T("descriptor reflects 1080 cap without fixed lock",(int)multiQuality["quality_height"]==1080&&!(bool)multiQuality["quality_fixed"]);
+T("720p is available when 1080 is absent",(int)Describe(V("hd",1280,720))["representations"][0]["height"]==720);
+var uhdQuality=LiftVp9Policy.Describe(entry,M(V("hd",1280,720)+V("fhd",1920,1080)+V("uhd",3840,2160)),2160);
+T("4K reaches the player when maxHeight=2160",((JArray)uhdQuality["representations"]).Count==3&&((JArray)uhdQuality["representations"]).Any(x=>(string)x["id"]=="uhd"));
 T("cropped cinema keeps the 1080 quality class",(int)Describe(V("crop",1920,804))["representations"][0]["height"]==804);
-T("one highest bitrate 1080 representation is fixed",(string)Describe(V("low",1920,1080,1000)+V("high",1920,1080,2000))["representations"][0]["id"]=="high");
+T("one highest bitrate 1080 representation is picked",(string)Describe(V("low",1920,1080,1000)+V("high",1920,1080,2000))["representations"][0]["id"]=="high");
 T("equal bitrate selection is deterministic",(string)Describe(V("z",1920,1080,1000)+V("a",1920,1080,1000))["representations"][0]["id"]=="a");
 bad=false;try{Describe(V("duplicate",1280,720)+V("duplicate",1920,1080));}catch(InvalidDataException e){bad=e.Message=="lift_video_mapping_ambiguous";}T("ambiguous representation ID cannot unlock another resolution",bad);
-bad=false;try{LiftVp9Policy.Describe(entry,M(V("av1",1920,1080)).Replace("vp09.00.40.08","av01.0.08M.08"));}catch(InvalidDataException e){bad=e.Message=="lift_1080_unavailable";}T("AV1 is not a substitute for 1080 VP9",bad);
+bad=false;try{LiftVp9Policy.Describe(entry,M(V("av1",1920,1080)).Replace("vp09.00.40.08","av01.0.08M.08"));}catch(InvalidDataException e){bad=e.Message=="lift_vp9_unavailable";}T("AV1 is not a substitute for VP9",bad);
 Console.WriteLine("TOTAL "+n);
 }}
