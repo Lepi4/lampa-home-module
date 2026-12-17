@@ -13,6 +13,8 @@
     "KinoPubController.cs",
     "KpChromeBindings.cs",
     "KpChromeCredentials.cs",
+    "KpImapClient.cs",
+    "KpImapAutoLogin.cs",
     "KpMap.cs",
     "KpPassiveSurf.cs",
     "KpSyncService.cs",

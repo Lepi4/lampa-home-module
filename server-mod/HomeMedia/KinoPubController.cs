@@ -1349,7 +1349,7 @@ public class KinoPubController : BaseController
     sealed record PendingChromeCredentials(string Scope, string Challenge, string Ciphertext, long Until);
     static readonly ConcurrentDictionary<string, PendingChromeCredentials> pendingChromeCredentials = new();
 
-    static bool HasChromeCredentials(KpChromeBindings.Binding binding)
+    internal static bool HasChromeCredentials(KpChromeBindings.Binding binding)
         => binding?.Device != null && KpBrowser.CaptureSessionKey?.Length >= 32
             && KpChromeBindings.ReadCredentials(binding.Device) != null;
 
@@ -1380,6 +1380,13 @@ public class KinoPubController : BaseController
         if ((apply4k || input.Action is not ("quality" or "forget_credentials")) && (secret == null || secret.Length < 32))
             return Json(new { error = "chrome_session_unavailable" }, 503);
 
+        bool enteredGate = false;
+        if (apply4k || input.Action is "start" or "recover")
+        {
+            if (!KpImapAutoLogin.TryEnterManualGate(out var gateError))
+                return Json(new { error = gateError }, 409);
+            enteredGate = true;
+        }
         KpChromeBindings.Binding binding;
         string worker;
         PlaybackSession[] revoked;
@@ -1388,8 +1395,16 @@ public class KinoPubController : BaseController
             binding = input.Slot == null ? KpBrowser.CaptureBinding(owner.Device)
                 : KpBrowser.CaptureSlots().Contains(input.Slot) ? KpChromeBindings.Read(input.Slot) : null;
             worker = KpBrowser.CaptureWorker(binding);
-            if (binding?.Device == null || worker == null) return Json(new { error = "chrome_slot_unassigned" }, 409);
-            if (binding.Revision != input.Revision) return Json(new { error = "binding_conflict" }, 409);
+            if (binding?.Device == null || worker == null)
+            {
+                if (enteredGate) KpImapAutoLogin.LeaveManualGate();
+                return Json(new { error = "chrome_slot_unassigned" }, 409);
+            }
+            if (binding.Revision != input.Revision)
+            {
+                if (enteredGate) KpImapAutoLogin.LeaveManualGate();
+                return Json(new { error = "binding_conflict" }, 409);
+            }
             if (input.Action == "forget_credentials")
             {
                 if (movingSlots.Contains(binding.Slot)) return Json(new { error = "chrome_busy" }, 409);
@@ -1406,7 +1421,10 @@ public class KinoPubController : BaseController
             PrunePlayback();
             revoked = playbackSessions.Values.Where(p => p.Binding?.Slot == binding.Slot).ToArray();
             if (movingSlots.Contains(binding.Slot) || (input.Action != "reset" && revoked.Length != 0))
+            {
+                if (enteredGate) KpImapAutoLogin.LeaveManualGate();
                 return Json(new { error = "chrome_busy" }, 409);
+            }
             movingSlots.Add(binding.Slot);
             foreach (var session in revoked) session.Revoked = true;
         }
@@ -1458,7 +1476,11 @@ public class KinoPubController : BaseController
             string state = (string)result["state"];
             if (apply4k)
             {
-                if (state == "login_required") KpChromeBindings.Observe(binding, state);
+                if (state == "login_required")
+                {
+                    KpChromeBindings.Observe(binding, state);
+                    KpImapAutoLogin.TrySchedule(binding.Slot);
+                }
                 if (!response.IsSuccessStatusCode) return Json(result, (int)response.StatusCode);
                 if ((string)result["quality_4k"] != "confirmed")
                     return Json(new { error = "chrome_4k_unconfirmed" }, 409);
@@ -1470,8 +1492,12 @@ public class KinoPubController : BaseController
                 pendingChromeCredentials.TryRemove(binding.Slot, out _);
             if (input.Action == "recover" && (string)result["error"] == "login_rejected")
             {
-                KpChromeBindings.ForgetCredentials(binding.Device);
-                return Json(new { error = "credentials_required" }, 409);
+                if ((bool?)result["submitted"] == true)
+                {
+                    KpChromeBindings.ForgetCredentials(binding.Device);
+                    return Json(new { error = "credentials_required" }, 409);
+                }
+                return Json(result, (int)response.StatusCode);
             }
             if (input.Action == "start" && (bool?)result["submitted"] == true)
             {
@@ -1499,9 +1525,12 @@ public class KinoPubController : BaseController
             }
             result.Remove("submitted");
             if (response.IsSuccessStatusCode && (string)result["state"] is "active" or "login_required")
+            {
                 KpChromeBindings.Observe(binding, (string)result["state"],
                     result["subscription_days"]?.Type == JTokenType.Integer
                         && int.TryParse(result["subscription_days"].ToString(), out int days) ? days : null);
+                if ((string)result["state"] == "active") KpImapAutoLogin.OnManualSignInActive();
+            }
             else if ((int)response.StatusCode >= 500) KpChromeBindings.Observe(binding, "unavailable");
             return Json(result, (int)response.StatusCode);
         }
@@ -1512,6 +1541,7 @@ public class KinoPubController : BaseController
         finally
         {
             lock (playbackLock) movingSlots.Remove(binding.Slot);
+            if (enteredGate) KpImapAutoLogin.LeaveManualGate();
         }
     }
 
@@ -1651,6 +1681,7 @@ public class KinoPubController : BaseController
         public long Item, PositionMs, ExpectedDurationMs;
         public bool Serial, Restart, AllowAc3, Preparing;
         public volatile bool Revoked;
+        public volatile bool LoginRequired;
         long _updated = Environment.TickCount64;
         public long Updated
         {
@@ -1728,6 +1759,115 @@ public class KinoPubController : BaseController
                 can_recover = HasChromeCredentials(slot) }).ToArray();
         return Json(new { slots, sign_in = KpBrowser.CaptureSessionKey?.Length >= 32,
             catalogue_sign_in = KpBrowser.CaptureCatalogueSignIn });
+    }
+
+    internal static (KpChromeBindings.Binding Binding, string Worker, string BusyError) TryBeginImapSlot(string slot)
+    {
+        if (!KpBrowser.ManagedCapture || HomeDb.SandboxId != null) return (null, null, "not_managed");
+        lock (playbackLock)
+        {
+            PrunePlayback();
+            var binding = KpChromeBindings.Read(slot);
+            string worker = KpBrowser.CaptureWorker(binding);
+            if (binding?.Device == null || worker == null) return (null, null, "chrome_slot_unassigned");
+            if (KpBrowser.CaptureState(binding) != "login_required") return (null, null, "recovery_not_needed");
+            if (!HasChromeCredentials(binding)) return (null, null, "credentials_required");
+            if (movingSlots.Contains(slot)) return (null, null, "chrome_busy");
+            bool livePlayback = playbackSessions.Values.Any(p => p.Binding?.Slot == slot && !p.Revoked && !p.LoginRequired);
+            if (livePlayback) return (null, null, "chrome_busy");
+            movingSlots.Add(slot);
+            return (binding, worker, null);
+        }
+    }
+
+    internal static void EndImapSlot(string slot)
+    {
+        lock (playbackLock) movingSlots.Remove(slot);
+    }
+
+    internal static bool IsImapSlotRevisionCurrent(string slot, long revision)
+        => KpChromeBindings.Read(slot)?.Revision == revision;
+
+    bool ImapAdminOk(out ActionResult denied)
+    {
+        if (!KpBrowser.ManagedCapture || HomeDb.SandboxId != null)
+        {
+            denied = StatusCode(404);
+            return false;
+        }
+        if (HomeMedia.Profiles.Current?.Admin != true || !Guard.AdminWrite(Request, HttpContext))
+        {
+            denied = Json(new { error = "admin_required" }, 403);
+            return false;
+        }
+        denied = null;
+        return true;
+    }
+
+    async Task<JObject> ReadBodyJsonAsync()
+    {
+        using var reader = new StreamReader(Request.Body, Encoding.UTF8);
+        string raw = await reader.ReadToEndAsync();
+        if (string.IsNullOrWhiteSpace(raw)) return new JObject();
+        try { return JObject.Parse(raw); }
+        catch { return null; }
+    }
+
+    [HttpGet, AllowAnonymous, Route("kp/chrome/imap")]
+    public ActionResult GetChromeImap()
+    {
+        if (!ImapAdminOk(out var denied)) return denied;
+        Response.Headers["Cache-Control"] = "no-store";
+        return Json(KpImapAutoLogin.PublicStatus());
+    }
+
+    [HttpPost, AllowAnonymous, Route("kp/chrome/imap")]
+    public async Task<ActionResult> SaveChromeImap()
+    {
+        if (!ImapAdminOk(out var denied)) return denied;
+        var body = await ReadBodyJsonAsync();
+        if (body == null) return Json(new { error = "bad_request" }, 400);
+        var (status, json) = KpImapAutoLogin.SaveConfig(body);
+        return Json(json, status);
+    }
+
+    [HttpPost, AllowAnonymous, Route("kp/chrome/imap/test")]
+    public async Task<ActionResult> TestChromeImap()
+    {
+        if (!ImapAdminOk(out var denied)) return denied;
+        var body = await ReadBodyJsonAsync();
+        if (body == null) return Json(new { error = "bad_request" }, 400);
+        var (status, json) = await KpImapAutoLogin.TestConfigAsync(body, HttpContext.RequestAborted);
+        return Json(json, status);
+    }
+
+    [HttpPost, AllowAnonymous, Route("kp/chrome/imap/reset")]
+    public ActionResult ResetChromeImap()
+    {
+        if (!ImapAdminOk(out var denied)) return denied;
+        KpImapAutoLogin.ResetBreakerAll();
+        return Json(KpImapAutoLogin.PublicStatus());
+    }
+
+    [HttpPost, AllowAnonymous, Route("kp/chrome/imap/recover")]
+    public async Task<ActionResult> RecoverChromeImap()
+    {
+        if (!ImapAdminOk(out var denied)) return denied;
+        var body = await ReadBodyJsonAsync();
+        string slot = (string)body?["slot"];
+        long? revision = (long?)body?["revision"];
+        if (string.IsNullOrWhiteSpace(slot) || revision is not >= 1)
+            return Json(new { error = "bad_request" }, 400);
+        var (status, json) = KpImapAutoLogin.EnqueueManual(slot, revision.Value);
+        return Json(json, status);
+    }
+
+    [HttpPost, AllowAnonymous, Route("kp/chrome/imap/cancel")]
+    public ActionResult CancelChromeImap()
+    {
+        if (!ImapAdminOk(out var denied)) return denied;
+        bool cancelled = KpImapAutoLogin.CancelActive();
+        return Json(new { cancelled });
     }
 
     public sealed class ChromeMoveRequest
@@ -1861,6 +2001,7 @@ public class KinoPubController : BaseController
         string worker = KpBrowser.CaptureWorker(binding);
         if (binding == null || string.IsNullOrEmpty(worker)) return Json(new { status = "unassigned" });
         string state = KpBrowser.CaptureState(binding);
+        if (state == "login_required") KpImapAutoLogin.TrySchedule(binding.Slot);
         if (state is "login_required" or "unavailable") return Json(new { status = state });
         KpPassiveSurf.NoteLiveActivity(binding.Slot);
         lock (playbackLock)
@@ -1997,7 +2138,9 @@ public class KinoPubController : BaseController
                     if (upstream.StatusCode == HttpStatusCode.Unauthorized && (string)JObject.Parse(payload)["error"] == "browser_login")
                     {
                         needsSignIn = true;
+                        session.LoginRequired = true;
                         ObservePlayback(session, "login_required");
+                        KpImapAutoLogin.TrySchedule(session.Binding.Slot, 5000);
                     }
                     else if ((int)upstream.StatusCode is 502 or 504)
                         ObservePlayback(session, "unavailable");

@@ -334,7 +334,12 @@
 
   // ------------------------------------------------------------------ Кинопаб
   function renderKino(box, profiles, models) {
-    api('/kp/chrome/bindings').then(function (r) {
+    Promise.all([
+      api('/kp/chrome/bindings'),
+      api('/kp/chrome/imap').catch(function () { return { ok: false }; })
+    ]).then(function (pair) {
+      var r = pair[0], imapAns = pair[1];
+      var imapData = imapAns && imapAns.ok ? (imapAns.json || {}) : null;
       if (!document.body.contains(box)) return;
       if (r.status === 404) return renderLegacyKino(box, profiles, models);
       if (!r.ok) {
@@ -439,12 +444,90 @@
                 toast('Пароль удалён'); box.textContent = ''; renderKino(box, profiles, models);
               }).catch(function () { toast('Сервер недоступен'); });
           } }));
+        if (r.json.sign_in && slot.device && slot.can_recover && slot.state === 'login_required' && imapData && imapData.configured) {
+          actions.appendChild(el('button', { type: 'button', text: 'Автологин (IMAP)',
+            onclick: function (event) {
+              var button = event.currentTarget;
+              button.disabled = true;
+              api('/kp/chrome/imap/recover', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ slot: slot.slot, revision: slot.revision }) })
+                .then(function (answer) {
+                  var j = answer.json || {};
+                  toast(answer.ok ? 'Автологин запущен в очередь' : ('Ошибка: ' + (j.reason || j.error || answer.status)));
+                  box.textContent = ''; renderKino(box, profiles, models);
+                }).catch(function () { toast('Сервер недоступен'); button.disabled = false; });
+            } }));
+        }
         box.appendChild(slotBox);
       });
+      if (imapData) renderImapBox(box, imapData, function () { box.textContent = ''; renderKino(box, profiles, models); });
       renderSurfBox(box);
     }).catch(function () {
       if (document.body.contains(box)) box.appendChild(el('p', { class: 'muted', text: 'Сервер недоступен' }));
     });
+  }
+
+  function renderImapBox(box, d, reload) {
+    var wrap = el('div', { class: 'dev', style: 'margin-top:12px' });
+    wrap.appendChild(el('strong', { text: 'Автологин Кинопаба (IMAP)' }));
+    var br = d.breaker || {};
+    if (br.tripped) {
+      var banner = el('div', { style: 'margin:8px 0;padding:8px 10px;border-radius:6px;background:rgba(220,53,69,.18);border:1px solid rgba(220,53,69,.5)' });
+      banner.appendChild(el('div', { text: 'Автологин заблокирован: ' + (br.reason || 'error') + (br.slot ? ' (слот ' + br.slot + ')' : '') }));
+      if (br.until > 0) banner.appendChild(el('div', { class: 'muted', text: 'До: ' + new Date(br.until).toLocaleString() }));
+      banner.appendChild(el('button', { type: 'button', style: 'margin-top:6px', text: 'Сбросить блокировку',
+        onclick: function (ev) {
+          ev.currentTarget.disabled = true;
+          api('/kp/chrome/imap/reset', { method: 'POST' }).then(function () { toast('Блокировка сброшена'); reload(); })
+            .catch(function () { toast('Сервер недоступен'); });
+        } }));
+      wrap.appendChild(banner);
+    }
+    if (d.running) {
+      var runRow = el('div', { class: 'opts', style: 'margin:6px 0' },
+        el('span', { class: 'muted', text: 'Выполняется автологин: ' + (d.current_slot || '') }),
+        el('button', { type: 'button', text: 'Отменить', onclick: function () {
+          api('/kp/chrome/imap/cancel', { method: 'POST' }).then(function () { toast('Отмена отправлена'); reload(); });
+        } }));
+      wrap.appendChild(runRow);
+    }
+    if (d.last_result) {
+      var lr = d.last_result;
+      wrap.appendChild(el('div', { class: 'muted', style: 'margin:4px 0',
+        text: 'Последний запуск: ' + (lr.ok ? 'успешно' : ('ошибка ' + (lr.reason || ''))) + (lr.slot ? ' (' + lr.slot + ')' : '') }));
+    }
+    var enabled = el('input', { type: 'checkbox' }); enabled.checked = !!d.enabled;
+    var host = el('input', { type: 'text', value: d.host || 'imap.yandex.ru', placeholder: 'imap.yandex.ru', autocomplete: 'off', spellcheck: 'false' });
+    var port = el('input', { type: 'number', value: String(d.port || 993), min: '1', max: '65535', style: 'width:90px' });
+    var mail = el('input', { type: 'text', value: d.mail || '', placeholder: 'user@yandex.ru', autocomplete: 'off', spellcheck: 'false' });
+    var app = el('input', { type: 'password', value: '', placeholder: d.has_app ? 'Пароль сохранён (оставьте пустым)' : 'Пароль приложения почты', autocomplete: 'new-password' });
+    var st = el('div', { class: 'muted', role: 'status' });
+    function fld(t, inp) { var l = el('label', { text: t }); l.appendChild(inp); return l; }
+    wrap.appendChild(el('div', { class: 'opts', style: 'margin-top:6px' },
+      fld('Включён', enabled), fld('IMAP-сервер', host), fld('Порт (TLS)', port), fld('Почта', mail), fld('Пароль приложения', app)));
+    var saveBtn = el('button', { type: 'button', text: 'Сохранить IMAP' });
+    var testBtn = el('button', { type: 'button', text: 'Проверить IMAP' });
+    saveBtn.onclick = function () {
+      saveBtn.disabled = true; st.textContent = 'Сохраняю...';
+      api('/kp/chrome/imap', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: enabled.checked, host: host.value.trim(), port: Number(port.value) || 993, mail: mail.value.trim(), app_password: app.value }) })
+        .then(function (ans) {
+          if (!ans.ok) { st.textContent = 'Ошибка: ' + ((ans.json || {}).error || ans.status); return; }
+          app.value = ''; toast('Настройки IMAP сохранены'); reload();
+        }).catch(function () { st.textContent = 'Сервер недоступен'; }).finally(function () { saveBtn.disabled = false; });
+    };
+    testBtn.onclick = function () {
+      testBtn.disabled = true; st.textContent = 'Проверяю подключение...';
+      var payload = app.value ? { host: host.value.trim(), port: Number(port.value) || 993, mail: mail.value.trim(), app_password: app.value } : {};
+      api('/kp/chrome/imap/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+        .then(function (ans) {
+          var j = ans.json || {};
+          st.textContent = ans.ok ? ('IMAP ОК (INBOX UIDNEXT=' + j.uid_next + ')') : ('Ошибка IMAP: ' + (j.error || ans.status));
+        }).catch(function () { st.textContent = 'Сервер недоступен'; }).finally(function () { testBtn.disabled = false; });
+    };
+    wrap.appendChild(el('div', { class: 'opts', style: 'margin-top:6px' }, saveBtn, testBtn));
+    wrap.appendChild(st);
+    box.appendChild(wrap);
   }
 
   function renderSurfBox(box) {
