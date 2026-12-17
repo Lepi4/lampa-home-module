@@ -1665,6 +1665,7 @@
     var dev = MC.deviceId();
     api('/home/shell/config?dev=' + encodeURIComponent(dev) + '&profile=' + encodeURIComponent(state.profile), function (c) {
       state.dev = c.dev || {}; save('mc_dev', state.dev); try { localStorage.setItem(clockCacheKey(), String((state.dev || {}).mc_clock != null ? state.dev.mc_clock : '1')); } catch (e) {}
+      state.channelSpeed = Math.max(0, parseInt(c.channel_speed_mbps, 10) || 0);
       syncAfr(); applyWall(); inheritWall(); applyClock();
       state.sources=c.sources||{};state.allRows=c.all_rows||c.rows||[];
       refreshMyChannels();
@@ -1846,6 +1847,81 @@
     opt('mc_auto'); opt('engine'); opt('buf'); opt('font'); opt('alpha');
     group('Кино и сериалы');
     opt('maxh'); opt('vodbuf');
+    function saveChannelSpeed(val, done) {
+      writeApi('/home/channel-speed', { speed_mbps: val }, function (r) {
+        if (!r || r.error) { toast('Не удалось сохранить скорость канала'); return; }
+        state.channelSpeed = (typeof r.speed_mbps === 'number') ? r.speed_mbps : val;
+        toast(state.channelSpeed > 0 ? 'Скорость канала: ' + state.channelSpeed + ' Мбит/с' : 'Индикация канала выключена');
+        if (done) done();
+      }, function () { toast('Не удалось сохранить скорость канала'); });
+    }
+    function openChannelSpeedInput() {
+      var box = $('setup');
+      box.innerHTML = '';
+      var view = el('div', 'ssignin');
+      view.appendChild(el('h1', null, 'Скорость канала (Мбит/с)'));
+      var inp = document.createElement('input');
+      inp.type = 'text';
+      inp.placeholder = '0 — выкл (до 10000)';
+      inp.value = state.channelSpeed > 0 ? String(state.channelSpeed) : '';
+      inp.inputMode = 'none';
+      inp.maxLength = 5;
+      view.appendChild(inp);
+      var status = el('div', 'smsg', 'Введите число от 0 до 10000');
+      view.appendChild(status);
+      function submit() {
+        var clean = String(inp.value || '').replace(/\D+/g, '');
+        inp.value = clean;
+        var n = clean ? parseInt(clean, 10) : 0;
+        if (!isFinite(n) || n < 0 || n > 10000) { status.textContent = 'Допустимо от 0 до 10000'; return; }
+        saveChannelSpeed(n, function () { state._kbBack = null; openSettings(); });
+      }
+      var go = tile('Сохранить', null, submit);
+      var backBtn = tile('Отмена', null, function () { state._kbBack = null; openSettings(); });
+      var kb = createKeyboard({
+        input: inp,
+        defaultLayout: 'num',
+        maxLength: 5,
+        submitLabel: 'Готово',
+        onChange: function (v) { var c = String(v || '').replace(/\D+/g, ''); if (c !== v) inp.value = c; },
+        onSubmit: submit,
+        onSync: function () {
+          var cur = state.setupItems[state.setupIdx];
+          var items = [go, backBtn].concat(kb.buttons());
+          state.setupItems = items;
+          var idx = cur ? items.indexOf(cur) : -1;
+          state.setupIdx = idx >= 0 ? idx : 0;
+          setupFocus();
+        },
+        onBack: function () { state._kbBack = null; openSettings(); }
+      });
+      view.appendChild(go);
+      view.appendChild(backBtn);
+      view.appendChild(kb.el);
+      box.appendChild(view);
+      setupShow(true);
+      state._kbBack = function () { state._kbBack = null; openSettings(); return true; };
+      state.setupItems = [go, backBtn].concat(kb.buttons());
+      state.setupIdx = 0;
+      setupFocus();
+    }
+    function openChannelSpeedMenu() {
+      var presets = [0, 50, 70, 100, 150, 200, 300, 500, 1000];
+      var cur = state.channelSpeed || 0;
+      var entries = presets.map(function (v) {
+        return [
+          (v === 0 ? 'Выкл (0)' : v + ' Мбит/с') + (cur === v ? ' · выбрано' : ''),
+          null,
+          function () { saveChannelSpeed(v, function () { openSettings(); }); }
+        ];
+      });
+      entries.push(['Ввести вручную…', null, openChannelSpeedInput]);
+      entries.push(['Назад', null, openSettings]);
+      menuShow('Скорость интернет-канала', entries);
+    }
+    row('Скорость канала', 'Интернет-канал сервера для подсказок в торрентах', function () {
+      return state.channelSpeed > 0 ? state.channelSpeed + ' Мбит/с' : 'Выкл';
+    }, null, openChannelSpeedMenu);
     function shellFacts() { try { return JSON.parse(MC.deviceFacts()); } catch (e) { return {}; } }
     function bindKino(prof) {
       var facts = shellFacts();

@@ -541,6 +541,49 @@ public class PanelController : BaseController
         catch (Exception ex) { return Json(new { url = cur, ok = false, error = ex.GetType().Name }); }
     }
 
+    [HttpGet, AllowAnonymous, Route("home/channel-speed")]
+    public ActionResult ChannelSpeedGet()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        return Json(new { speed_mbps = ChannelSpeedMbps() });
+    }
+
+    public static int ChannelSpeedMbps()
+    {
+        string raw = HomeDb.Get("channel_speed_mbps");
+        return int.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int v) && v >= 0 && v <= 10000 ? v : 0;
+    }
+
+    [HttpPost, AllowAnonymous, Route("home/channel-speed")]
+    public async Task<ActionResult> ChannelSpeedSet()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.Ok(Request)) return Json(new { error = "forbidden" }, 403);
+        var user = Profiles.Current ?? Profiles.FromRequest(HttpContext);
+        if (Profiles.Enabled && (user == null || user.Child))
+            return Json(new { error = user == null ? "session_required" : "profile_forbidden" }, user == null ? 401 : 403);
+        string raw;
+        using (var sr = new System.IO.StreamReader(Request.Body, System.Text.Encoding.UTF8, leaveOpen: true))
+            raw = await sr.ReadToEndAsync();
+        JObject body = null;
+        try { if (!string.IsNullOrWhiteSpace(raw)) body = JObject.Parse(raw); } catch { }
+        var tok = body?["speed_mbps"];
+        int speed = -1;
+        bool parsed = false;
+        if (tok != null)
+        {
+            if (tok.Type == JTokenType.Integer)
+            {
+                try { long lv = (long)tok; if (lv >= 0 && lv <= 10000) { speed = (int)lv; parsed = true; } } catch { }
+            }
+            else if (tok.Type == JTokenType.String)
+                parsed = int.TryParse(((string)tok)?.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out speed);
+        }
+        if (!parsed || speed < 0 || speed > 10000) return Json(new { error = "bad_speed" }, 400);
+        HomeDb.Set("channel_speed_mbps", speed.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        return Json(new { ok = true, speed_mbps = speed });
+    }
+
     [HttpGet, AllowAnonymous, Route("home/kp/sub")]
     public ActionResult KpSub()
     {
@@ -611,6 +654,7 @@ public class PanelController : BaseController
             profile = prof,
             toggles = new { youtube = On("mc_yt", true) && ProfilePolicy.SourceEnabled("youtube"), wrestling = On("mc_wr", true), music = On("mc_ym", false), sources = On("mc_src", true) },
             dev = cfg,
+            channel_speed_mbps = ChannelSpeedMbps(),
             server = new { id = ServerId(), time = DateTime.UtcNow, lists = KpBridge.ListsAt() }
         });
     }

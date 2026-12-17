@@ -1303,6 +1303,261 @@
     }, 8000);
   })();
 
+  // ---------- индикатор скорости канала и сидов в списке торрентов ----------
+  (function channelSpeedBadges() {
+    function parseBitrateMbps(raw) {
+      if (typeof raw === 'number') return isFinite(raw) && raw > 0 ? raw : null;
+      var s = String(raw == null ? '' : raw).trim();
+      if (!s || s === '--') return null;
+      var m = s.match(/(\d+(?:[.,]\d+)?)/);
+      if (!m) return null;
+      var v = parseFloat(m[1].replace(',', '.'));
+      if (!isFinite(v) || v <= 0) return null;
+      if (/(?:kbps|кбит)/i.test(s)) v = v / 1000;
+      return v > 0 ? v : null;
+    }
+
+    function parseSeeds(raw) {
+      if (typeof raw === 'number') return isFinite(raw) && raw >= 0 ? Math.floor(raw) : null;
+      var s = String(raw == null ? '' : raw).trim();
+      if (!s || s === '--') return null;
+      var m = s.match(/(\d+)/);
+      return m ? parseInt(m[1], 10) : null;
+    }
+
+    function evalTorrentChannel(bitrateMbps, seeds, channelMbps) {
+      var C = Number(channelMbps), B = Number(bitrateMbps);
+      if (!isFinite(C) || C <= 0 || !isFinite(B) || B <= 0) return null;
+      var S = (seeds === null || seeds === undefined || seeds === '') ? null : Number(seeds);
+      if (S !== null && (!isFinite(S) || S < 0)) S = null;
+
+      var chLevel = B <= (C * 65) / 100 ? 0 : B <= (C * 90) / 100 ? 1 : B <= (C * 115) / 100 ? 2 : 3;
+      var seedLevel = 0;
+      if (S !== null) {
+        if (S === 0) seedLevel = 3;
+        else if (S <= 2) seedLevel = B > 25 ? 3 : 2;
+        else if (S <= 6) seedLevel = B > 15 ? 2 : 1;
+        else if (S <= 14) seedLevel = B > 45 ? 1 : 0;
+      }
+      var level = Math.max(chLevel, seedLevel);
+      var colors = ['green', 'blue', 'yellow', 'red'];
+      var chText = ['', 'впритык по каналу', 'может не хватить канала', 'не хватит канала'];
+      var seedText = ['', 'сидов немного', 'мало сидов', S === 0 ? 'нет сидов' : 'очень мало сидов'];
+      var reason = '';
+      if (level > 0) {
+        if ((chLevel >= 2 && seedLevel >= 2) || (chLevel === level && seedLevel === level))
+          reason = seedText[seedLevel] + ' · ' + chText[chLevel];
+        else if (seedLevel === level)
+          reason = seedText[seedLevel];
+        else
+          reason = chText[chLevel];
+      }
+      return { level: level, color: colors[level], reason: reason, chLevel: chLevel, seedLevel: seedLevel };
+    }
+
+    window.__homeChannelEval = {
+      evalTorrentChannel: evalTorrentChannel,
+      parseBitrateMbps: parseBitrateMbps,
+      parseSeeds: parseSeeds
+    };
+
+    if (window.plugin_chspeed_ready) return;
+    window.plugin_chspeed_ready = true;
+
+    var curSpeed = 0;
+    var activeObs = null;
+    var activeRoot = null;
+    var cssAdded = false;
+
+    function ensureCss() {
+      if (cssAdded) return;
+      cssAdded = true;
+      var st = document.createElement('style');
+      st.id = 'home-ch-speed-css';
+      st.textContent =
+        '.home-ch-legend{display:flex;flex-wrap:wrap;align-items:center;gap:.45em .9em;margin:.4em 0 .7em;padding:.55em .85em;border-radius:.45em;background:rgba(255,255,255,.07);font-size:.88em;color:rgba(255,255,255,.88)}' +
+        '.home-ch-dot{display:inline-block;width:.95em;height:.95em;border-radius:50%;flex:0 0 auto;border:2px solid rgba(255,255,255,.35);box-shadow:0 0 6px rgba(0,0,0,.45);vertical-align:middle}' +
+        '.home-ch-dot--green{background:#2ecc71}.home-ch-dot--blue{background:#3498db}.home-ch-dot--yellow{background:#f1c40f}.home-ch-dot--red{background:#e74c3c}' +
+        '.home-ch-badge{display:inline-flex;align-items:center;gap:.45em;margin-right:.55em;vertical-align:middle}' +
+        '.home-ch-reason{font-size:.84em;font-weight:600}' +
+        '.home-ch-reason--blue{color:#9ecfff}.home-ch-reason--yellow{color:#ffd966}.home-ch-reason--red{color:#ff8a80}';
+      document.head.appendChild(st);
+    }
+
+    function clearAllBadges(root) {
+      try {
+        var scope = root || document;
+        scope.querySelectorAll('.home-ch-legend').forEach(function (n) { n.remove(); });
+        scope.querySelectorAll('.home-ch-badge').forEach(function (n) { n.remove(); });
+        scope.querySelectorAll('.torrent-item[data-home-ch-speed]').forEach(function (n) { n.removeAttribute('data-home-ch-speed'); });
+      } catch (e) {}
+    }
+
+    function renderLegend(root) {
+      if (!root) return;
+      if (curSpeed <= 0) {
+        root.querySelectorAll('.home-ch-legend').forEach(function (n) { n.remove(); });
+        return;
+      }
+      ensureCss();
+      var existing = root.querySelector('.home-ch-legend');
+      if (existing && String(existing.getAttribute('data-c')) === String(curSpeed)) return;
+      if (existing) existing.remove();
+
+      var g = Math.round(0.65 * curSpeed);
+      var b = Math.round(0.90 * curSpeed);
+      var y = Math.round(1.15 * curSpeed);
+      var box = document.createElement('div');
+      box.className = 'home-ch-legend';
+      box.setAttribute('data-c', String(curSpeed));
+      box.innerHTML =
+        '<span><b>Канал ' + curSpeed + ' Мбит/с:</b></span>' +
+        '<span><i class="home-ch-dot home-ch-dot--green"></i> с запасом (≤' + g + ', от 15 сидов)</span>' +
+        '<span><i class="home-ch-dot home-ch-dot--blue"></i> впритык (≤' + b + ')</span>' +
+        '<span><i class="home-ch-dot home-ch-dot--yellow"></i> паузы (≤' + y + ' или мало сидов)</span>' +
+        '<span><i class="home-ch-dot home-ch-dot--red"></i> не хватит (>' + y + ' или 0–2 сида)</span>';
+
+      var filter = root.querySelector('.torrent-filter');
+      if (filter && filter.parentNode) filter.parentNode.insertBefore(box, filter.nextSibling);
+      else root.insertBefore(box, root.firstChild);
+    }
+
+    function decorateItem(el, dataObj) {
+      if (!el || !el.querySelector) return;
+      if (curSpeed <= 0) {
+        var old0 = el.querySelector('.home-ch-badge');
+        if (old0) old0.remove();
+        el.removeAttribute('data-home-ch-speed');
+        return;
+      }
+      if (String(el.getAttribute('data-home-ch-speed')) === String(curSpeed) && el.querySelector('.home-ch-badge')) return;
+
+      var bitrate = null, seeds = null;
+      if (dataObj) {
+        if (dataObj.bitrate != null) bitrate = parseBitrateMbps(dataObj.bitrate);
+        var sd = dataObj.Seeders != null ? dataObj.Seeders : (dataObj.seeds != null ? dataObj.seeds : dataObj.sid);
+        if (sd != null) seeds = parseSeeds(sd);
+      }
+      if (bitrate === null) {
+        var brNode = el.querySelector('.torrent-item__bitrate span') || el.querySelector('.torrent-item__bitrate');
+        if (brNode) bitrate = parseBitrateMbps(brNode.textContent);
+      }
+      if (seeds === null) {
+        var sdNode = el.querySelector('.torrent-item__seeds span') || el.querySelector('.torrent-item__seeds');
+        if (sdNode) seeds = parseSeeds(sdNode.textContent);
+      }
+
+      var old = el.querySelector('.home-ch-badge');
+      if (old) old.remove();
+      var res = evalTorrentChannel(bitrate, seeds, curSpeed);
+      el.setAttribute('data-home-ch-speed', String(curSpeed));
+      if (!res) return;
+
+      ensureCss();
+      var badge = document.createElement('span');
+      badge.className = 'home-ch-badge';
+      var dot = document.createElement('i');
+      dot.className = 'home-ch-dot home-ch-dot--' + res.color;
+      badge.appendChild(dot);
+      if (res.reason) {
+        var txt = document.createElement('span');
+        txt.className = 'home-ch-reason home-ch-reason--' + res.color;
+        txt.textContent = res.reason;
+        badge.appendChild(txt);
+      }
+
+      var title = el.querySelector('.torrent-item__title') || el.querySelector('.torrent-item__bitrate');
+      if (title) title.insertBefore(badge, title.firstChild);
+      else el.insertBefore(badge, el.firstChild);
+    }
+
+    function refreshRoot(root) {
+      if (!root) return;
+      renderLegend(root);
+      root.querySelectorAll('.torrent-item').forEach(function (el) { decorateItem(el, null); });
+    }
+
+    function detachObserver() {
+      if (activeObs) { try { activeObs.disconnect(); } catch (e) {} activeObs = null; }
+      activeRoot = null;
+    }
+
+    function attachObserver(root) {
+      if (!root || typeof MutationObserver !== 'function') return;
+      if (activeRoot === root && activeObs) return;
+      detachObserver();
+      activeRoot = root;
+      activeObs = new MutationObserver(function (muts) {
+        if (curSpeed <= 0) return;
+        for (var i = 0; i < muts.length; i++) {
+          var added = muts[i].addedNodes;
+          for (var j = 0; j < added.length; j++) {
+            var n = added[j];
+            if (!n || n.nodeType !== 1) continue;
+            if (n.classList && (n.classList.contains('home-ch-badge') || n.classList.contains('home-ch-legend'))) continue;
+            if (n.classList && n.classList.contains('torrent-item')) decorateItem(n, null);
+            else if (n.querySelectorAll) n.querySelectorAll('.torrent-item').forEach(function (it) { decorateItem(it, null); });
+          }
+        }
+      });
+      activeObs.observe(root, { childList: true, subtree: true });
+    }
+
+    function fetchSpeed(cb) {
+      api('/home/channel-speed', function (d) {
+        var next = (d && isFinite(Number(d.speed_mbps))) ? Math.max(0, parseInt(d.speed_mbps, 10) || 0) : 0;
+        if (next !== curSpeed) {
+          curSpeed = next;
+          if (curSpeed <= 0) clearAllBadges(activeRoot || document);
+          else if (activeRoot) refreshRoot(activeRoot);
+        }
+        if (cb) cb(curSpeed);
+      }, function () { if (cb) cb(curSpeed); });
+    }
+
+    function hookListeners() {
+      if (!(window.Lampa && Lampa.Listener && typeof Lampa.Listener.follow === 'function')) return false;
+      Lampa.Listener.follow('torrent', function (e) {
+        if (!e || e.type !== 'render' || !e.item) return;
+        var el = e.item[0] || e.item;
+        if (!el || !el.querySelector) return;
+        var root = el.closest ? (el.closest('.torrents') || el.closest('.scroll__body') || el.parentNode) : null;
+        if (root) {
+          renderLegend(root);
+          attachObserver(root);
+        }
+        decorateItem(el, e.element || null);
+      });
+      Lampa.Listener.follow('activity', function (e) {
+        if (!e) return;
+        if (e.type === 'destroy' || (e.type === 'start' && e.component !== 'torrents')) {
+          detachObserver();
+          return;
+        }
+        if ((e.type === 'start' || e.type === 'ready') && e.component === 'torrents') {
+          var render = e.object && e.object.activity && e.object.activity.render ? e.object.activity.render() : null;
+          var root = render ? (render[0] || render) : document.querySelector('.torrents');
+          fetchSpeed(function () {
+            if (root) {
+              refreshRoot(root);
+              attachObserver(root);
+            }
+          });
+        }
+      });
+      return true;
+    }
+
+    fetchSpeed();
+    if (!hookListeners()) {
+      var tries = 0;
+      var tm = setInterval(function () {
+        tries++;
+        if (hookListeners() || tries > 60) clearInterval(tm);
+      }, 500);
+    }
+  })();
+
   function canonicalTmdbImageUrl(url) {
     return url.replace(/(\/tmdb\/img\/t\/p\/[^/?#]+)\/{2,}/, '$1/');
   }

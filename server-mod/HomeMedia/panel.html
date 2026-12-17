@@ -1254,7 +1254,7 @@
   }
 
   // ------------------------------------------------------------------ TorrServer
-  function renderTs(box, d) {
+  function renderTs(box, d, ch) {
     box.appendChild(el('div', { class: 'sub', text: 'Адрес TorrServer для всех устройств. Lampa на устройствах берёт его при запуске (внутренний клиент торрентов).' }));
     var inp = el('input', { type: 'text', value: (d && d.url) || '', style: 'width:22em;margin-right:.5em', placeholder: 'http://адрес:8090' });
     var res = el('span', { class: 'sub', style: 'margin-left:.6em' });
@@ -1266,6 +1266,20 @@
         res.textContent = 'проверяю…';
         api('/home/torrserver?test=true').then(function (r) { var j = r.json || {}; res.textContent = j.ok ? 'доступен: ' + String(j.version || '').slice(0, 40) : 'не отвечает (' + (j.error || '') + ')'; });
       } }), res));
+    box.appendChild(el('div', { class: 'sub', style: 'margin-top:1em', text: 'Скорость интернет-канала сервера (Мбит/с). Используется для цветных подсказок в списке торрентов (0 — отключить).' }));
+    var spInp = el('input', { type: 'number', min: '0', max: '10000', value: String((ch && ch.speed_mbps) || 0), style: 'width:8em;margin-right:.5em', placeholder: '0' });
+    var spMsg = el('span', { class: 'sub', style: 'margin-left:.6em' });
+    box.appendChild(el('div', { class: 'row', style: 'margin-top:.5em' }, spInp,
+      el('button', { class: 'primary', text: 'Сохранить', onclick: function () {
+        var raw = String(spInp.value || '').trim();
+        var n = /^\d+$/.test(raw) ? parseInt(raw, 10) : -1;
+        if (n < 0 || n > 10000) { toast('Укажите число от 0 до 10000'); return; }
+        api('/home/channel-speed', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ speed_mbps: n }) })
+          .then(function (r) {
+            if (r.ok) { spMsg.textContent = n > 0 ? 'активно: ' + n + ' Мбит/с' : 'индикация выключена'; toast('Скорость канала сохранена'); }
+            else toast('Ошибка сохранения (' + r.status + ')');
+          });
+      } }), spMsg));
   }
 
   // ------------------------------------------------------------------ сборка
@@ -1344,7 +1358,8 @@
     Promise.all([
       api('/home/stats'), api('/home/dev/list'), api('/home/wallpapers'), api('/kp/profiles'), api('/ym/status'),
       api('/local/config'), api('/local/status'), api('/tv/status'), api('/tv/config'), api('/anime/status'),
-      api('/home/ops/status'), api('/home/kp/folders'), api('/yt/profiles'), api('/home/torrserver'), api('/home/admin/profiles')
+      api('/home/ops/status'), api('/home/kp/folders'), api('/yt/profiles'), api('/home/torrserver'), api('/home/admin/profiles'),
+      api('/home/channel-speed')
     ]).then(function (r) {
       if (r.some(function (x) { return x.status === 401 || (x.json && x.json.error === 'session_required'); })) {
         var box = sec('Нужен вход', 'сеанс профиля');
@@ -1368,7 +1383,7 @@
       [['tmdb_api',opsBox],['tmdb_images',opsBox],['jacred',opsBox],['kinopub',kinoBox],['youtube',youtubeBox],['rollback',opsBox]].forEach(function (p) { proxyTargets[p[0]] = el('div'); p[1].appendChild(proxyTargets[p[0]]); });
       api('/home/admin/proxy').then(function (p) { if (document.body.contains(opsBox)) renderProxy(proxyTargets, p.ok ? p.json : null); })
         .catch(function () { if (document.body.contains(opsBox)) proxyTargets.rollback.appendChild(el('p', { text: 'Не удалось загрузить настройки прокси. Обновите панель.' })); });
-      renderTs(sec('TorrServer', 'адрес для всех устройств'), J(13));
+      renderTs(sec('TorrServer', 'адрес для всех устройств'), J(13), J(15));
       renderYm(sec('Яндекс.Музыка', 'привязка'), J(4));
       renderLocal(sec('Локальная библиотека', 'Plex и папки'), J(5), J(6));
       renderTv(sec('Телевидение', 'Channel Manager'), J(7), J(8));
