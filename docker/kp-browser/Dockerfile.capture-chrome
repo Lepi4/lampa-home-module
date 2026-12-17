@@ -1,0 +1,30 @@
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg fonts-dejavu-core \
+        openbox pulseaudio pulseaudio-utils python3 tini xvfb \
+    && curl --fail --silent --show-error --location \
+        https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb \
+    && apt-get install -y --no-install-recommends /tmp/chrome.deb \
+    && rm -rf /var/lib/apt/lists/* /tmp/chrome.deb
+
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends python3-websocket mesa-va-drivers intel-media-va-driver weston \
+    && rm -rf /var/lib/apt/lists/*
+COPY capture.py chrome_capture.py chrome_catalog.py chrome_lifecycle.py chrome_session.py gpu_detect.py local_hls.py site_backoff.py warm_pool.py capture-fixture.html ./
+COPY --chmod=755 chrome_route.py /app/chrome_route.py
+ARG FIXTURE_SECONDS=132
+ARG FIXTURE_SECOND_SECONDS=120
+RUN ffmpeg -nostdin -loglevel error -f lavfi -i testsrc2=size=160x90:rate=5 \
+    -t "$FIXTURE_SECONDS" -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -g 10 -b:v 100k /app/fixture.webm \
+    && ffmpeg -nostdin -loglevel error -f lavfi -i smptebars=size=160x90:rate=5 \
+    -t "$FIXTURE_SECOND_SECONDS" -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -g 10 -b:v 100k /app/fixture-second.webm \
+    && groupadd -g 1000 kp \
+    && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin kp \
+    && chown -R kp:kp /app
+
+USER kp
+ENV CHROMIUM=/usr/bin/google-chrome-stable PYTHONUNBUFFERED=1 HOME=/tmp XDG_CACHE_HOME=/tmp/.cache XDG_CONFIG_HOME=/tmp/.config
+EXPOSE 8091
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["python3", "capture.py"]

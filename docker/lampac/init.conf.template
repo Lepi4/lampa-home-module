@@ -1,0 +1,201 @@
+{
+  "globalproxy": __GLOBALPROXY__,
+  "BaseModule": {
+    "SkipModules": [
+      "Tracks",
+      "Transcoding",
+      "WebLog",
+      "CacheMedia",
+      "ForkPlayerXML",
+      "MsxNative",
+      "Potok",
+      "TelegramAuth",
+      "TelegramAuthBot",
+      "TorrServer",
+      "SISI",
+      "NextHUB",
+      "BongaCams",
+      "Chaturbate",
+      "Ebalovo",
+      "Eporner",
+      "HQporner",
+      "PornHub",
+      "Porntrex",
+      "Runetki",
+      "Spankbang",
+      "Tizam",
+      "Xhamster",
+      "Xnxx",
+      "Xvideos",
+      "XvideosRED",
+      "OnlineUKR",
+      "Ashdi",
+      "BamBoo",
+      "Eneyida",
+      "HdvbUA",
+      "KinoUkr",
+      "Tortuga",
+      "UAFilm",
+      "UaKino",
+      "Adult",
+      "DLNA",
+      "GStreamer",
+      "OnlineGEO",
+      "OnlinePaid",
+      "OnlineENG",
+      "OnlineRUS",
+      "WatchTogether",
+      "Telemetry"
+    ]
+  },
+  "LampaWeb": {
+    "initPlugins": {
+      "pirate_store": false,
+      "jacred": true,
+      "dlna": false,
+      "tracks": false,
+      "transcoding": false,
+      "tmdbProxy": true,
+      "cubProxy": true,
+      "online": false,
+      "catalog": true,
+      "dorama": false,
+      "sisi": false,
+      "torrserver": false,
+      "backup": false,
+      "sync": false,
+      "bookmark": false,
+      "timecode": false,
+      "watch_together": false
+    },
+    "customPlugins": [
+      {
+        "url": "{localhost}/wrestling.js",
+        "status": 1,
+        "name": "Wrestling",
+        "author": "home"
+      },
+      {
+        "url": "{localhost}/apps.js",
+        "status": 1,
+        "name": "Apps",
+        "author": "home"
+      },
+      {
+        "url": "{localhost}/tv.js",
+        "status": 1,
+        "name": "TV",
+        "author": "home"
+      },
+      {
+        "url": "{localhost}/youtube.js",
+        "status": 1,
+        "name": "YouTube",
+        "author": "home"
+      },
+      {
+        "url": "{localhost}/vk.js",
+        "status": 1,
+        "name": "VK Video",
+        "author": "home"
+      },
+      {
+        "url": "{localhost}/lift.js",
+        "status": 0,
+        "name": "Lift VP9",
+        "author": "home"
+      },
+      {
+        "url": "{localhost}/yamusic.js",
+        "status": 1,
+        "name": "YandexMusic",
+        "author": "home"
+      },
+      {
+        "url": "{localhost}/kinopub.js",
+        "status": 1,
+        "name": "Kinopub",
+        "author": "home"
+      },
+      {
+        "url": "{localhost}/cardplus.js",
+        "status": 1,
+        "name": "CardPlus",
+        "author": "home"
+      },
+      {
+        "url": "{localhost}/anime.js",
+        "status": 1,
+        "name": "Anime",
+        "author": "home"
+      },
+      {
+        "url": "{localhost}/continue.js",
+        "status": 1,
+        "name": "Continue",
+        "author": "home"
+      }
+    ]
+  },
+  "tmdb": {
+    "proxyapi": {
+      "useproxy": false,
+      "proxy": {
+        "list": [
+          "__TMDB_PROXY__"
+        ]
+      }
+    },
+    "proxyimg": {
+      "useproxy": false,
+      "proxy": {
+        "list": [
+          "__TMDB_PROXY__"
+        ]
+      }
+    }
+  },
+  "JacRed": {
+    "filter_ignore": "\\b(hindi|bollywood|tollywood|kollywood|tamil|telugu|malayalam|kannada|punjabi|bengali|indian|india|turkish|turkiye|turkey|t[uü]rk|dizi)\\b|индий|индия|болливуд|тамильск|телугу|турецк|турци|турок|^(?!.*(?:[ыэъё]|(?<![a-z])(?:rus|ru)(?![a-z])|рус|дубляж)).*(?:[іїєґ]|(?<![а-яa-zіїєґ])(?:укр|ukr)(?![а-яa-zіїєґ])|українськ)",
+    "Jackett": {
+      "Toloka": {
+        "host": "https://toloka.to",
+        "enable": false
+      }
+    },
+    "Red": {
+      "trackers": [
+        "rutracker",
+        "rutor",
+        "kinozal",
+        "nnmclub",
+        "megapeer",
+        "bitru",
+        "lostfilm",
+        "baibako",
+        "torrentby",
+        "hdrezka",
+        "selezen",
+        "animelayer",
+        "anilibria",
+        "anifilm"
+      ]
+    },
+    "webApiHost": "http://127.0.0.1:9118/jr"
+  },
+  "AniLiberty": {
+    "enable": true
+  },
+  "AnimeGo": {
+    "enable": true
+  },
+  "AnimeLib": {
+    "enable": true
+  },
+  "AniLibria": {
+    "enable": true
+  },
+  "chromium": {
+    "enable": false
+  }
+}

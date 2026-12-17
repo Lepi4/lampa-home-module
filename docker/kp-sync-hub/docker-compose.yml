@@ -1,0 +1,19 @@
+services:
+  kp-sync-hub:
+    build: .
+    container_name: kp-sync-hub
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18765:18765"
+    volumes:
+      - /opt/kp-sync-hub/data:/data
+    environment:
+      HUB_DATA_DIR: /data
+      HUB_HOST: 0.0.0.0
+      HUB_PORT: "18765"
+      HUB_PUBLIC_URL: "https://meta.lepi4.org"
+      HUB_PATH_PREFIX: "${HUB_PATH_PREFIX:-}"
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    mem_limit: 96m

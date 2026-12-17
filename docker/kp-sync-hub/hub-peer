@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import secrets
+import sqlite3
+import sys
+from pathlib import Path
+
+DATA_DIR = Path(os.environ.get("HUB_DATA_DIR", "/data"))
+PEERS_PATH = Path(os.environ.get("HUB_PEERS_PATH", str(DATA_DIR / "peers.json")))
+DB_PATH = Path(os.environ.get("HUB_DB_PATH", str(DATA_DIR / "hub.db")))
+HUB_URL = os.environ.get("HUB_PUBLIC_URL", "https://meta.lepi4.org").rstrip("/")
+HUB_PATH_PREFIX = os.environ.get("HUB_PATH_PREFIX", "").strip().strip("/")
+EFFECTIVE_HUB_URL = f"{HUB_URL}/{HUB_PATH_PREFIX}" if HUB_PATH_PREFIX else HUB_URL
+
+
+def load_peers_file() -> dict:
+    if not PEERS_PATH.exists():
+        return {"peers": {}}
+    return json.loads(PEERS_PATH.read_text(encoding="utf-8"))
+
+
+def save_peers_file(data: dict):
+    PEERS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PEERS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(PEERS_PATH)
+    os.chmod(PEERS_PATH, 0o600)
+
+
+def cmd_add(peer_id: str):
+    data = load_peers_file()
+    peers = data.setdefault("peers", {})
+    if peer_id in peers and not peers[peer_id].get("revoked"):
+        print(f"Peer '{peer_id}' already exists (use 'rotate' to rotate secret).", file=sys.stderr)
+        sys.exit(1)
+    if peer_id in peers and peers[peer_id].get("revoked"):
+        print(f"Peer '{peer_id}' was revoked and must not be reused.", file=sys.stderr)
+        sys.exit(1)
+    secret = secrets.token_hex(32)
+    peers[peer_id] = {"current": secret, "next": "", "revoked": False}
+    save_peers_file(data)
+    print("Peer added. Client kp_sync.json:")
+    print(json.dumps({
+        "enabled": True,
+        "hub_url": EFFECTIVE_HUB_URL,
+        "peer_id": peer_id,
+        "secret": secret,
+        "interval_minutes": 60,
+    }, indent=2))
+
+
+def cmd_rotate(peer_id: str):
+    data = load_peers_file()
+    peers = data.setdefault("peers", {})
+    info = peers.get(peer_id)
+    if not info or info.get("revoked"):
+        print(f"Active peer '{peer_id}' not found.", file=sys.stderr)
+        sys.exit(1)
+    nxt = secrets.token_hex(32)
+    info["next"] = nxt
+    save_peers_file(data)
+    print(f"Rotation started for '{peer_id}'. Put new secret on client, then run 'hub-peer commit {peer_id}':")
+    print(nxt)
+
+
+def cmd_commit(peer_id: str):
+    data = load_peers_file()
+    info = data.get("peers", {}).get(peer_id)
+    if not info or info.get("revoked") or not info.get("next"):
+        print(f"No pending 'next' secret for '{peer_id}'.", file=sys.stderr)
+        sys.exit(1)
+    info["current"] = info["next"]
+    info["next"] = ""
+    save_peers_file(data)
+    print(f"Committed new secret for '{peer_id}'.")
+
+
+def cmd_revoke(peer_id: str):
+    data = load_peers_file()
+    info = data.get("peers", {}).get(peer_id)
+    if not info:
+        print(f"Peer '{peer_id}' not found.", file=sys.stderr)
+        sys.exit(1)
+    info["current"] = ""
+    info["next"] = ""
+    info["revoked"] = True
+    save_peers_file(data)
+    print(f"Revoked peer '{peer_id}'.")
+
+
+def cmd_list():
+    data = load_peers_file()
+    for pid, info in sorted(data.get("peers", {}).items()):
+        state = "REVOKED" if info.get("revoked") else ("ROTATING" if info.get("next") else "ACTIVE")
+        print(f"{pid:20s} {state}")
+
+
+def cmd_fix_map(media: str, tmdb: int, kp: int):
+    if media not in ("movie", "tv") or tmdb <= 0 or kp <= 0:
+        sys.exit("Invalid arguments")
+    conn = sqlite3.connect(str(DB_PATH))
+    key = f"{media}:{tmdb}"
+    conn.execute("BEGIN")
+    seq_row = conn.execute("SELECT CAST(v AS INTEGER) FROM hub_meta WHERE k='last_seq'").fetchone()
+    seq = (int(seq_row[0]) if seq_row else 0) + 1
+    conn.execute("UPDATE hub_meta SET v=? WHERE k='last_seq'", (str(seq),))
+    conn.execute("DELETE FROM kp_map WHERE kp=? AND key<>?", (kp, key))
+    ex = conn.execute("SELECT rev FROM kp_map WHERE key=?", (key,)).fetchone()
+    rev = (int(ex[0]) if ex else 0) + 1
+    conn.execute(
+        """
+        INSERT INTO kp_map(key, media, tmdb, kp, rev, seq, source_peer, updated_ms)
+        VALUES(?,?,?,?,?,?, 'admin', CAST(strftime('%s','now') AS INTEGER)*1000)
+        ON CONFLICT(key) DO UPDATE SET kp=excluded.kp, rev=excluded.rev, seq=excluded.seq,
+            source_peer='admin', updated_ms=excluded.updated_ms
+        """,
+        (key, media, tmdb, kp, rev, seq),
+    )
+    conn.commit()
+    print(f"Updated {key} -> kp={kp} rev={rev} seq={seq}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="hub-peer")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("add", "rotate", "commit", "revoke"):
+        sp = sub.add_parser(name)
+        sp.add_argument("peer_id")
+    sub.add_parser("list")
+    fm = sub.add_parser("fix-map")
+    fm.add_argument("media", choices=("movie", "tv"))
+    fm.add_argument("tmdb", type=int)
+    fm.add_argument("kp", type=int)
+
+    args = p.parse_args()
+    if args.cmd == "add":
+        cmd_add(args.peer_id)
+    elif args.cmd == "rotate":
+        cmd_rotate(args.peer_id)
+    elif args.cmd == "commit":
+        cmd_commit(args.peer_id)
+    elif args.cmd == "revoke":
+        cmd_revoke(args.peer_id)
+    elif args.cmd == "list":
+        cmd_list()
+    elif args.cmd == "fix-map":
+        cmd_fix_map(args.media, args.tmdb, args.kp)
+
+
+if __name__ == "__main__":
+    main()

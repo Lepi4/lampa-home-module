@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Lampa browser capture fixture</title>
+<style>
+  html, body { margin: 0; overflow: hidden; background: #101520 }
+  canvas { display: block; width: 100vw; height: 100vh }
+</style>
+<canvas width="1280" height="720"></canvas>
+<script>
+  const canvas = document.querySelector('canvas');
+  const ctx = canvas.getContext('2d');
+  const video = document.createElement('video');
+  video.muted = true;
+  let sequence = 0;
+  let voice = 0;
+  let episode = "s1e8";
+  const videoUrl = id => location.pathname + '/video/' + id;
+  video.src = videoUrl(episode);
+  video.play();
+  const audio = new AudioContext();
+  const tone = audio.createOscillator();
+  const gain = audio.createGain();
+  let announced = false;
+  gain.gain.value = 0.1;
+  tone.connect(gain).connect(audio.destination);
+  tone.start();
+  audio.resume();
+  async function exchange() {
+    try {
+      const sample = {sequence, paused: video.paused, ended: video.ended, position: video.currentTime,
+        duration: Number.isFinite(video.duration) ? video.duration : 0, voice, episode};
+      const response = await fetch(location.pathname + '/control', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(sample)
+      });
+      if (!response.ok) return;
+      const command = await response.json();
+      if (!(command.sequence > sequence)) return;
+      if (command.action === 'seek' || command.action === 'selectAudio' || command.action === 'openEpisode') {
+        if (command.action === 'openEpisode') {
+          video.pause();
+          if (video.getAttribute('src') !== videoUrl(command.episode)) {
+            video.src = videoUrl(command.episode);
+          }
+          if (video.readyState < 2) {
+            await new Promise((resolve, reject) => {
+              const timeout = setTimeout(() => {
+                video.removeEventListener('loadeddata', loaded);
+                reject(new Error('Episode load timed out'));
+              }, 4000);
+              function loaded() {
+                clearTimeout(timeout);
+                resolve();
+              }
+              video.addEventListener('loadeddata', loaded, {once: true});
+            });
+          }
+          episode = command.episode;
+        }
+        if (command.action === 'selectAudio' || command.action === 'openEpisode') voice = command.voice;
+        if (!command.playing) video.pause();
+        const position = command.action === 'openEpisode' && command.position >= video.duration * 0.9
+          ? 0 : command.position;
+        if (Math.abs(video.currentTime - position) > 0.01) {
+          await new Promise((resolve, reject) => {
+            function sought() {
+              clearTimeout(timeout);
+              resolve();
+            }
+            const timeout = setTimeout(() => {
+              video.removeEventListener('seeked', sought);
+              reject(new Error('Seek timed out'));
+            }, 2000);
+            video.addEventListener('seeked', sought, {once: true});
+            video.currentTime = position;
+          });
+        }
+      } else if (command.action === 'pause') video.pause();
+      else if (command.action === 'resume') await video.play();
+      if ((command.action === 'seek' || command.action === 'selectAudio' || command.action === 'openEpisode') && command.playing) await video.play();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      sequence = command.sequence;
+    } catch (error) {
+      console.error('Fixture control failed', error);
+    } finally {
+      setTimeout(exchange, 150);
+    }
+  }
+  function draw() {
+    const seconds = video.currentTime;
+    const high = Math.floor(seconds / 6) % 2;
+    tone.frequency.value = voice ? 880 : 440;
+    gain.gain.value = video.paused || video.ended ? 0 : 0.1;
+    ctx.fillStyle = high ? '#174b86' : '#9d283a';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = 'white';
+    ctx.font = '65px sans-serif';
+    ctx.fillText('BROWSER CAPTURE ' + seconds.toFixed(2), 150, 170);
+    ctx.fillText(episode + ' ? ' + (voice ? '880 Hz' : '440 Hz'), 150, 300);
+    ctx.fillRect(60 + (seconds * 160) % 900, 410, 150, 90);
+    if (video.readyState >= 2) ctx.drawImage(video, 850, 370, 320, 180);
+    if (!announced && audio.state === 'running' && !video.paused && video.readyState >= 2) {
+      announced = true;
+      requestAnimationFrame(() => {
+        fetch(location.pathname + '/ready');
+        exchange();
+      });
+    }
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+</script>
+</html>

@@ -1,0 +1,107 @@
+x-chrome: &chrome
+  image: lampa-kp-capture-chrome:local
+  build:
+    context: .
+    dockerfile: Dockerfile.capture-chrome
+  user: "${KP_UID:-1000}:${KP_GID:-1000}"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,mode=1777,size=256m
+    - /var/tmp:rw,nosuid,nodev,mode=1777,size=64m
+    - /dev/shm:rw,nosuid,nodev,size=512m
+  mem_limit: 2g
+  cpus: 2.0
+  restart: unless-stopped
+  stop_grace_period: 30s
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8091/health"]
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 10s
+
+x-playback-env: &playback-env
+  HOME: /tmp
+  XDG_CACHE_HOME: /tmp/.cache
+  XDG_CONFIG_HOME: /tmp/.config
+  CHROMIUM: /app/chrome_route.py
+  HOME_KP_CHROME_ROUTE_FILE: /lampac-route/route.json
+  HOME_KP_CHROME_ITEM: ${HOME_KP_CHROME_ITEM-128776}
+  HOME_KP_CAPTURE_MAPPED_CATALOG: ${HOME_KP_CAPTURE_MAPPED_CATALOG:-0}
+  HOME_KP_CHROME_PROFILE: /profile
+  HOME_KP_CHROME_CATALOG: /profile
+  HOME_KP_CAPTURE_SESSION_KEY: ${HOME_KP_CAPTURE_SESSION_KEY:?}
+  HOME_KP_CHROME_CATALOG_CACHE: /catalogue
+  HOME_KP_NATIVE_HLS_PILOT: ${HOME_KP_NATIVE_HLS_PILOT:-1}
+  HOME_KP_CHROME_STREAM_PILOT: ${HOME_KP_CHROME_STREAM_PILOT:-1}
+
+services:
+  kp-capture-1:
+    <<: *chrome
+    hostname: lampa-kp-capture-1
+    environment:
+      <<: *playback-env
+      HOME_KP_CHROME_OUTPUT: ${HOME_KP_CHROME_OUTPUT_1:-2160p}
+    volumes:
+      - ${HOME_KP_PROXY_ROUTE_DIR:-/opt/kp-browser/routes}:/lampac-route:ro
+      - profile-1:/profile
+      - catalogue:/catalogue
+  kp-capture-2:
+    <<: *chrome
+    hostname: lampa-kp-capture-2
+    environment:
+      <<: *playback-env
+      HOME_KP_CHROME_OUTPUT: ${HOME_KP_CHROME_OUTPUT_2:-2160p}
+    volumes:
+      - ${HOME_KP_PROXY_ROUTE_DIR:-/opt/kp-browser/routes}:/lampac-route:ro
+      - profile-2:/profile
+      - catalogue:/catalogue
+  kp-capture-3:
+    <<: *chrome
+    hostname: lampa-kp-capture-3
+    environment:
+      <<: *playback-env
+      HOME_KP_CHROME_OUTPUT: ${HOME_KP_CHROME_OUTPUT_3:-2160p}
+    volumes:
+      - ${HOME_KP_PROXY_ROUTE_DIR:-/opt/kp-browser/routes}:/lampac-route:ro
+      - profile-3:/profile
+      - catalogue:/catalogue
+  kp-catalogue:
+    <<: *chrome
+    profiles: ["dedicated-catalogue"]
+    hostname: lampa-kp-catalogue
+    environment:
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/.cache
+      XDG_CONFIG_HOME: /tmp/.config
+      CHROMIUM: /app/chrome_route.py
+      HOME_KP_CHROME_ROUTE_FILE: /lampac-route/route.json
+      HOME_KP_CHROME_ITEM: ${HOME_KP_CHROME_ITEM-128776}
+      HOME_KP_CAPTURE_MAPPED_CATALOG: ${HOME_KP_CAPTURE_MAPPED_CATALOG:-0}
+      HOME_KP_CHROME_CATALOG: /profile
+      HOME_KP_CAPTURE_SESSION_KEY: ${HOME_KP_CAPTURE_SESSION_KEY:?}
+      HOME_KP_CHROME_CATALOG_ONLY: "1"
+      HOME_KP_CHROME_CATALOG_CACHE: /catalogue
+    volumes:
+      - ${HOME_KP_PROXY_ROUTE_DIR:-/opt/kp-browser/routes}:/lampac-route:ro
+      - profile-catalogue:/profile
+      - catalogue:/catalogue
+
+volumes:
+  profile-1:
+    external: true
+    name: ${HOME_KP_CHROME_VOLUME_1:-lampa-kp-chrome-client-1}
+  profile-2:
+    external: true
+    name: lampa-kp-chrome-client-2
+  profile-3:
+    external: true
+    name: lampa-kp-chrome-client-3
+  profile-catalogue:
+    external: true
+    name: lampa-kp-chrome-catalogue
+  catalogue:
