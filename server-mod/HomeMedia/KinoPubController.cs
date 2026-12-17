@@ -1351,8 +1351,12 @@ public class KinoPubController : BaseController
     static readonly ConcurrentDictionary<string, PendingChromeCredentials> pendingChromeCredentials = new();
 
     internal static bool HasChromeCredentials(KpChromeBindings.Binding binding)
-        => binding?.Device != null && KpBrowser.CaptureSessionKey?.Length >= 32
-            && KpChromeBindings.ReadCredentials(binding.Device) != null;
+    {
+        if (binding?.Device == null) return false;
+        string secret = KpBrowser.CaptureSessionKey;
+        if (secret == null || secret.Length < 32) return false;
+        return KpImapAutoLogin.HasSharedCredentials(secret) || KpChromeBindings.ReadCredentials(binding.Device) != null;
+    }
 
     [HttpPost, AllowAnonymous, Route("kp/chrome/session")]
     public async Task<ActionResult> ChromeSignIn([FromBody] ChromeSignInRequest input)
@@ -1371,15 +1375,15 @@ public class KinoPubController : BaseController
         }
         Response.Headers["Cache-Control"] = "no-store";
         string secret = KpBrowser.CaptureSessionKey;
-        if (input == null || input.Revision < 1 || input.Action is not ("start" or "code" or "cancel" or "reset" or "pending" or "quality" or "recover" or "forget_credentials" or "set_mode" or "save_credentials")
+        if (input == null || input.Revision < 1 || input.Action is not ("start" or "code" or "cancel" or "reset" or "pending" or "quality" or "recover" or "forget_credentials" or "set_mode")
             || (input.Action == "quality" && input.MaxHeight is not (0 or 1080 or 2160))
             || (input.Action == "set_mode" && input.AutoMode == null)
-            || (input.Action is "start" or "save_credentials" && (input.Login?.Trim().Length is not (>= 1 and <= 256)
+            || (input.Action == "start" && (input.Login?.Trim().Length is not (>= 1 and <= 256)
                 || input.Password?.Length is not (>= 1 and <= 256)))
             || ((input.Action is "code" or "cancel") && !Regex.IsMatch(input.Challenge ?? "", @"\A[0-9a-f]{48}\z"))
             || (input.Action == "code" && !Regex.IsMatch(input.Code ?? "", @"\A[0-9]{6}\z")))
             return Json(new { error = "bad_request" }, 400);
-        if (input.Action is "set_mode" or "save_credentials" && (input.Slot == null || owner?.Admin != true || !Guard.AdminWrite(Request, HttpContext)))
+        if (input.Action == "set_mode" && (input.Slot == null || owner?.Admin != true || !Guard.AdminWrite(Request, HttpContext)))
             return Json(new { error = "admin_required" }, 403);
         bool apply4k = input.Action == "quality" && input.MaxHeight == 2160 && input.ApplyNow;
         if ((apply4k || input.Action is not ("quality" or "forget_credentials" or "set_mode")) && (secret == null || secret.Length < 32))
@@ -1424,13 +1428,6 @@ public class KinoPubController : BaseController
                     return Json(new { error = "binding_conflict" }, 409);
                 return Json(new { auto_mode = input.AutoMode.Value });
             }
-            if (input.Action == "save_credentials")
-            {
-                if (movingSlots.Contains(binding.Slot)) return Json(new { error = "chrome_busy" }, 409);
-                pendingChromeCredentials.TryRemove(binding.Slot, out _);
-                KpChromeBindings.SaveCredentials(binding.Device, KpChromeCredentials.Seal(secret, binding.Device, input.Login.Trim(), input.Password));
-                return Json(new { can_recover = true });
-            }
             if (input.Action == "quality" && !apply4k)
             {
                 if (movingSlots.Contains(binding.Slot) || !KpChromeBindings.SetQuality(binding, input.MaxHeight.Value))
@@ -1468,6 +1465,7 @@ public class KinoPubController : BaseController
                 else if (binding.MaxHeight is 1080 or 2160) data["prepare_4k"] = binding.MaxHeight == 2160;
             }
             if (apply4k) data["action"] = "provision_4k";
+            bool usedSharedCreds = false;
             if (input.Action == "start")
             {
                 data["login"] = input.Login.Trim();
@@ -1477,11 +1475,13 @@ public class KinoPubController : BaseController
             {
                 if (KpBrowser.CaptureState(binding) == "active")
                     return Json(new { error = "recovery_not_needed" }, 409);
-                var stored = KpChromeCredentials.Open(secret, binding.Device, KpChromeBindings.ReadCredentials(binding.Device));
-                if (stored == null) return Json(new { error = "credentials_required" }, 409);
+                var (rLogin, rPass, isShared) = KpImapAutoLogin.ResolveSlotCredentials(secret, binding.Device);
+                if (string.IsNullOrEmpty(rLogin) || string.IsNullOrEmpty(rPass))
+                    return Json(new { error = "credentials_required" }, 409);
+                usedSharedCreds = isShared;
                 data["action"] = "start";
-                data["login"] = stored["login"];
-                data["password"] = stored["password"];
+                data["login"] = rLogin;
+                data["password"] = rPass;
             }
             else
             {
@@ -1522,8 +1522,12 @@ public class KinoPubController : BaseController
             {
                 if ((bool?)result["submitted"] == true)
                 {
-                    KpChromeBindings.ForgetCredentials(binding.Device);
-                    return Json(new { error = "credentials_required" }, 409);
+                    if (!usedSharedCreds)
+                    {
+                        KpChromeBindings.ForgetCredentials(binding.Device);
+                        return Json(new { error = "credentials_required" }, 409);
+                    }
+                    KpImapAutoLogin.TripBreaker("login_rejected", binding.Slot, untilMs: 0);
                 }
                 return Json(result, (int)response.StatusCode);
             }
@@ -1875,7 +1879,8 @@ public class KinoPubController : BaseController
         var slots = KpBrowser.CaptureSlots().Select(KpChromeBindings.Read).Where(slot => slot != null)
             .Select(slot => new { slot = slot.Slot, device = slot.Device, revision = slot.Revision,
                 state = KpBrowser.CaptureState(slot), observed = slot.Observed, max_height = slot.MaxHeight,
-                can_recover = HasChromeCredentials(slot), auto_mode = slot.AutoMode }).ToArray();
+                can_recover = HasChromeCredentials(slot), auto_mode = slot.AutoMode,
+                has_device_credentials = slot.Device != null && KpChromeBindings.ReadCredentials(slot.Device) != null }).ToArray();
         return Json(new { slots, sign_in = KpBrowser.CaptureSessionKey?.Length >= 32,
             catalogue_sign_in = KpBrowser.CaptureCatalogueSignIn });
     }
@@ -1958,6 +1963,16 @@ public class KinoPubController : BaseController
         var body = await ReadBodyJsonAsync();
         if (body == null) return Json(new { error = "bad_request" }, 400);
         var (status, json) = await KpImapAutoLogin.TestConfigAsync(body, HttpContext.RequestAborted);
+        return Json(json, status);
+    }
+
+    [HttpPost, AllowAnonymous, Route("kp/chrome/imap/credentials")]
+    public async Task<ActionResult> SaveChromeSharedCredentials()
+    {
+        if (!ImapAdminOk(out var denied)) return denied;
+        var body = await ReadBodyJsonAsync();
+        if (body == null) return Json(new { error = "bad_request" }, 400);
+        var (status, json) = KpImapAutoLogin.SaveSharedCredentials(body);
         return Json(json, status);
     }
 

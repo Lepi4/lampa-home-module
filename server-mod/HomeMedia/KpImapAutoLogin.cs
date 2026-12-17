@@ -18,6 +18,7 @@ static class KpImapAutoLogin
 {
     const string ConfigKey = "kp_imap_config";
     const string BreakerKey = "kp_imap_breaker";
+    const string SharedCredsKey = "kp_shared_credentials";
 
     internal const int DefaultPort = 993;
     internal const long InterSlotPauseMs = 25_000;
@@ -84,9 +85,128 @@ static class KpImapAutoLogin
         [JsonProperty("last_result")] public JObject LastResult { get; set; }
     }
 
+    internal sealed class SharedCredentials
+    {
+        [JsonProperty("login")] public string Login { get; set; } = "";
+        [JsonProperty("sealed_password")] public string SealedPassword { get; set; } = "";
+    }
+
     static AesGcm Cipher(string secret)
         => new(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret),
             Encoding.UTF8.GetBytes("HomeMedia/KinoPub/imap-credentials/v1")), 16);
+
+    static AesGcm SharedCipher(string secret)
+        => new(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret),
+            Encoding.UTF8.GetBytes("HomeMedia/KinoPub/shared-credentials/v1")), 16);
+
+    static byte[] BuildSharedAad(string login)
+        => Encoding.UTF8.GetBytes($"kp-shared:{login}");
+
+    internal static SharedCredentials LoadSharedCredentials()
+    {
+        string raw = HomeDb.Get(SharedCredsKey);
+        if (string.IsNullOrWhiteSpace(raw)) return new SharedCredentials();
+        try { return JsonConvert.DeserializeObject<SharedCredentials>(raw) ?? new SharedCredentials(); }
+        catch { return new SharedCredentials(); }
+    }
+
+    internal static string SealSharedPassword(string secret, string login, string password)
+    {
+        if (string.IsNullOrEmpty(secret) || secret.Length < 32 || string.IsNullOrEmpty(login) || string.IsNullOrEmpty(password)) return null;
+        byte[] plain = Encoding.UTF8.GetBytes(password);
+        try
+        {
+            byte[] box = new byte[28 + plain.Length];
+            RandomNumberGenerator.Fill(box.AsSpan(0, 12));
+            using var cipher = SharedCipher(secret);
+            cipher.Encrypt(box.AsSpan(0, 12), plain, box.AsSpan(28), box.AsSpan(12, 16), BuildSharedAad(login));
+            return Convert.ToBase64String(box);
+        }
+        finally { CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    internal static (string Login, string Password) OpenSharedCredentials(string secret)
+    {
+        if (secret == null || secret.Length < 32) return (null, null);
+        var sc = LoadSharedCredentials();
+        string login = (sc.Login ?? "").Trim();
+        if (string.IsNullOrEmpty(login) || string.IsNullOrEmpty(sc.SealedPassword)) return (null, null);
+        byte[] plain = null;
+        try
+        {
+            byte[] box = Convert.FromBase64String(sc.SealedPassword);
+            if (box.Length <= 28) return (null, null);
+            plain = new byte[box.Length - 28];
+            using var cipher = SharedCipher(secret);
+            cipher.Decrypt(box.AsSpan(0, 12), box.AsSpan(28), box.AsSpan(12, 16), plain, BuildSharedAad(login));
+            return (login, Encoding.UTF8.GetString(plain));
+        }
+        catch (Exception e) when (e is FormatException or CryptographicException) { return (null, null); }
+        finally { if (plain != null) CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    internal static bool HasSharedCredentials(string secret)
+        => OpenSharedCredentials(secret).Password != null;
+
+    internal static (string Login, string Password, bool IsShared) ResolveSlotCredentials(string secret, string device)
+    {
+        var (sharedLogin, sharedPass) = OpenSharedCredentials(secret);
+        if (!string.IsNullOrEmpty(sharedLogin) && !string.IsNullOrEmpty(sharedPass))
+            return (sharedLogin, sharedPass, true);
+        if (string.IsNullOrEmpty(device)) return (null, null, false);
+        var devCreds = KpChromeCredentials.Open(secret, device, KpChromeBindings.ReadCredentials(device));
+        string dl = (string)devCreds?["login"];
+        string dp = (string)devCreds?["password"];
+        return !string.IsNullOrEmpty(dl) && !string.IsNullOrEmpty(dp) ? (dl, dp, false) : (null, null, false);
+    }
+
+    internal static (int StatusCode, JObject Body) SaveSharedCredentials(JObject input)
+    {
+        if (input == null) return (400, new JObject { ["error"] = "bad_request" });
+        if ((bool?)input["clear"] == true)
+        {
+            HomeDb.Set(SharedCredsKey, "");
+            return (200, PublicStatus());
+        }
+        string secret = GetSecret();
+        if (string.IsNullOrEmpty(secret) || secret.Length < 32)
+            return (503, new JObject { ["error"] = "chrome_session_unavailable" });
+        string login = ((string)input["login"] ?? "").Trim();
+        string password = (string)input["password"] ?? "";
+        if (login.Length is < 1 or > 256) return (400, new JObject { ["error"] = "bad_credentials" });
+        if (password.Length > 256) return (400, new JObject { ["error"] = "bad_credentials" });
+
+        var prev = LoadSharedCredentials();
+        string sealedPass;
+        if (!string.IsNullOrEmpty(password))
+        {
+            sealedPass = SealSharedPassword(secret, login, password);
+        }
+        else
+        {
+            if ((prev.Login ?? "").Trim() != login || !HasSharedCredentials(secret))
+                return (400, new JObject { ["error"] = "password_required" });
+            sealedPass = prev.SealedPassword;
+        }
+        HomeDb.Set(SharedCredsKey, JsonConvert.SerializeObject(new SharedCredentials { Login = login, SealedPassword = sealedPass }));
+        if (!string.IsNullOrEmpty(password))
+        {
+            lock (StateLock)
+            {
+                EnsureBootCheckedLocked();
+                if (breakerCache.Tripped && breakerCache.Reason == "login_rejected")
+                {
+                    breakerCache.Tripped = false;
+                    breakerCache.Reason = null;
+                    breakerCache.Slot = null;
+                    breakerCache.Until = 0;
+                    breakerCache.TransientStreak = 0;
+                    SaveBreakerLocked(breakerCache);
+                }
+            }
+        }
+        return (200, PublicStatus());
+    }
 
     static byte[] BuildAad(string host, int port, string mail)
         => Encoding.UTF8.GetBytes($"imap:{host}:{port}:{mail}");
@@ -198,6 +318,9 @@ static class KpImapAutoLogin
         string curSlot;
         lock (StateLock) curSlot = runningSlot;
 
+        var shared = LoadSharedCredentials();
+        bool hasKpPassword = HasSharedCredentials(secret);
+
         return new JObject
         {
             ["enabled"] = cfg.Enabled,
@@ -206,6 +329,8 @@ static class KpImapAutoLogin
             ["mail"] = cfg.Mail ?? "",
             ["has_app"] = hasApp,
             ["configured"] = configured,
+            ["kp_login"] = shared.Login ?? "",
+            ["has_kp_password"] = hasKpPassword,
             ["running"] = curSlot != null,
             ["current_slot"] = curSlot,
             ["breaker"] = new JObject
@@ -558,9 +683,7 @@ static class KpImapAutoLogin
                 CancellationTokenSource cts = null;
                 try
                 {
-                    var creds = KpChromeCredentials.Open(secret, binding.Device, KpChromeBindings.ReadCredentials(binding.Device));
-                    string kpLogin = (string)creds?["login"];
-                    string kpPass = (string)creds?["password"];
+                    var (kpLogin, kpPass, isShared) = ResolveSlotCredentials(secret, binding.Device);
                     if (string.IsNullOrEmpty(kpLogin) || string.IsNullOrEmpty(kpPass))
                         return;
 
@@ -573,7 +696,7 @@ static class KpImapAutoLogin
                         dequeued = true;
                     }
 
-                    await ExecuteSingleRecoveryAsync(binding, worker, secret, cfg, imapPass, kpLogin, kpPass, cts.Token).ConfigureAwait(false);
+                    await ExecuteSingleRecoveryAsync(binding, worker, secret, cfg, imapPass, kpLogin, kpPass, cts.Token, isShared).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -625,7 +748,7 @@ static class KpImapAutoLogin
     internal static async Task ExecuteSingleRecoveryAsync(
         KpChromeBindings.Binding binding, string worker, string secret,
         ImapConfig cfg, string imapPass, string kpLogin, string kpPass,
-        CancellationToken ct)
+        CancellationToken ct, bool isShared = false)
     {
         string slot = binding.Slot;
         string owner = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
@@ -729,7 +852,7 @@ static class KpImapAutoLogin
             }
             if (err == "login_rejected")
             {
-                if (submitted) KpChromeBindings.ForgetCredentials(binding.Device);
+                if (submitted && !isShared) KpChromeBindings.ForgetCredentials(binding.Device);
                 TripBreaker("login_rejected", slot, untilMs: 0);
                 return;
             }

@@ -436,10 +436,6 @@
               }).finally(function () { autoModeChk.disabled = false; });
           });
           actions.appendChild(el('label', {}, autoModeChk, 'Автологин'));
-          actions.appendChild(el('button', { type: 'button', text: 'Пароль',
-            onclick: function () { if (!slotBox.querySelector('form')) renderSlotCredentialsForm(slotBox, slot, function () {
-              box.textContent = ''; renderKino(box, profiles, models);
-            }); } }));
         }
         if (r.json.sign_in && slot.device) actions.appendChild(el('button', { type: 'button', text: 'Войти',
           onclick: function () { if (!slotBox.querySelector('form')) renderChromeSignIn(slotBox, slot, function () {
@@ -457,7 +453,7 @@
                 toast('Сессия сброшена'); box.textContent = ''; renderKino(box, profiles, models);
               }).catch(function () { toast('Сервер недоступен'); }).finally(function () { button.disabled = false; });
           } }));
-        if (slot.can_recover) actions.appendChild(el('button', { type: 'button', text: 'Удалить сохранённый пароль',
+        if (slot.has_device_credentials) actions.appendChild(el('button', { type: 'button', text: 'Удалить сохранённый пароль',
           onclick: function () {
             if (!confirm('Удалить сохранённый пароль Кинопаба у этой приставки?')) return;
             api('/kp/chrome/session', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -544,6 +540,36 @@
     };
     wrap.appendChild(el('div', { class: 'opts', style: 'margin-top:6px' }, saveBtn, testBtn));
     wrap.appendChild(st);
+
+    var kpTitle = el('strong', { text: 'Учётная запись Кинопаба (общая для всех слотов)', style: 'display:block;margin-top:12px' });
+    var kpLogin = el('input', { type: 'text', value: d.kp_login || '', placeholder: 'Логин Кинопаба', autocomplete: 'off', spellcheck: 'false' });
+    var kpPass = el('input', { type: 'password', value: '', placeholder: d.has_kp_password ? 'Пароль сохранён (оставьте пустым)' : 'Пароль Кинопаба', autocomplete: 'new-password' });
+    var kpSt = el('div', { class: 'muted', role: 'status' });
+    var kpSaveBtn = el('button', { type: 'button', text: 'Сохранить Кинопаб' });
+    kpSaveBtn.onclick = function () {
+      kpSaveBtn.disabled = true; kpSt.textContent = 'Сохраняю...';
+      api('/kp/chrome/imap/credentials', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ login: kpLogin.value.trim(), password: kpPass.value }) })
+        .then(function (ans) {
+          if (!ans.ok) { kpSt.textContent = 'Ошибка: ' + ((ans.json || {}).error || ans.status); return; }
+          kpPass.value = ''; toast('Учётная запись Кинопаба сохранена'); reload();
+        }).catch(function () { kpSt.textContent = 'Сервер недоступен'; }).finally(function () { kpSaveBtn.disabled = false; });
+    };
+    var kpActions = el('div', { class: 'opts', style: 'margin-top:6px' }, kpSaveBtn);
+    if (d.has_kp_password) {
+      kpActions.appendChild(el('button', { type: 'button', text: 'Удалить пароль', onclick: function () {
+        if (!confirm('Удалить общий логин и пароль Кинопаба?')) return;
+        api('/kp/chrome/imap/credentials', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clear: true }) })
+          .then(function (ans) {
+            if (!ans.ok) { toast('Не удалось удалить'); return; }
+            toast('Общий пароль Кинопаба удалён'); reload();
+          }).catch(function () { toast('Сервер недоступен'); });
+      } }));
+    }
+    wrap.appendChild(kpTitle);
+    wrap.appendChild(el('div', { class: 'opts', style: 'margin-top:6px' }, fld('Логин Кинопаба', kpLogin), fld('Пароль Кинопаба', kpPass)));
+    wrap.appendChild(kpActions);
+    wrap.appendChild(kpSt);
     box.appendChild(wrap);
   }
 
@@ -610,30 +636,6 @@
       });
     }
     refresh();
-  }
-
-  function renderSlotCredentialsForm(container, slot, reload) {
-    var form = el('form', { class: 'opts', style: 'margin-top:6px' });
-    var login = el('input', { required: '', maxlength: '256', placeholder: 'Логин Кинопаба', autocomplete: 'off', spellcheck: 'false' });
-    var password = el('input', { type: 'password', required: '', maxlength: '256', placeholder: 'Пароль Кинопаба', autocomplete: 'new-password' });
-    var st = el('span', { class: 'muted', role: 'status' });
-    var saveBtn = el('button', { type: 'submit', text: 'Сохранить пароль' });
-    form.appendChild(login); form.appendChild(password); form.appendChild(saveBtn);
-    form.appendChild(el('button', { type: 'button', text: 'Отмена', onclick: function () { form.remove(); } }));
-    form.appendChild(st);
-    form.addEventListener('submit', function (ev) {
-      ev.preventDefault();
-      saveBtn.disabled = true; st.textContent = 'Сохраняю...';
-      var pw = password.value; password.value = '';
-      api('/kp/chrome/session', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'save_credentials', slot: slot.slot, revision: slot.revision, login: login.value.trim(), password: pw }) })
-        .then(function (ans) {
-          if (!ans.ok) { st.textContent = 'Ошибка: ' + ((ans.json || {}).error || ans.status); return; }
-          toast('Логин и пароль сохранены'); reload();
-        }).catch(function () { st.textContent = 'Сервер недоступен'; }).finally(function () { saveBtn.disabled = false; });
-    });
-    container.appendChild(form);
-    login.focus();
   }
 
   function renderChromeSignIn(container, slot, reload, autoRecover) {

@@ -427,6 +427,25 @@ static class Program
         KpChromeBindings.Slots["slot_1"] = new KpChromeBindings.Binding("slot_1", "dev1", 1, "login_required", 0, 1080, null, false);
         KpImapAutoLogin.TrySchedule("slot_1");
         Check("TrySchedule skips slot when AutoMode is false", !KpImapAutoLogin.LoadBreaker().Tripped && KpImapAutoLogin.PublicStatus()["running"]?.Value<bool>() == false);
+
+        // 8. Shared KinoPub credentials tests
+        var (sc1, _) = KpImapAutoLogin.SaveSharedCredentials(new JObject { ["login"] = "mykp", ["password"] = "kp-secret" });
+        Check("SaveSharedCredentials saves shared login/password", sc1 == 200 && (string)KpImapAutoLogin.PublicStatus()["kp_login"] == "mykp" && (bool)KpImapAutoLogin.PublicStatus()["has_kp_password"] && KpImapAutoLogin.PublicStatus()["kp_password"] == null);
+        var (scKeep, _) = KpImapAutoLogin.SaveSharedCredentials(new JObject { ["login"] = "mykp" });
+        Check("SaveSharedCredentials keeps password when login unchanged", scKeep == 200 && KpImapAutoLogin.HasSharedCredentials(Secret));
+        var (scChg, scErr) = KpImapAutoLogin.SaveSharedCredentials(new JObject { ["login"] = "otherkp" });
+        Check("SaveSharedCredentials rejects login change without password", scChg == 400 && (string)scErr["error"] == "password_required");
+
+        var (resL, resP, resShared) = KpImapAutoLogin.ResolveSlotCredentials(Secret, "dev1");
+        Check("ResolveSlotCredentials prefers shared over per-device", resShared && resL == "mykp" && resP == "kp-secret");
+
+        KpImapAutoLogin.TripBreaker("login_rejected", "slot_1", 0);
+        KpImapAutoLogin.SaveSharedCredentials(new JObject { ["login"] = "mykp", ["password"] = "kp-secret-2" });
+        Check("Saving new shared password clears login_rejected breaker", !KpImapAutoLogin.LoadBreaker().Tripped);
+
+        KpImapAutoLogin.SaveSharedCredentials(new JObject { ["clear"] = true });
+        var (fbL, fbP, fbShared) = KpImapAutoLogin.ResolveSlotCredentials(Secret, "dev1");
+        Check("Clear shared falls back to per-device credentials", !KpImapAutoLogin.HasSharedCredentials(Secret) && !fbShared && fbL == "kplogin" && fbP == "kppass");
     }
 }
 '''
