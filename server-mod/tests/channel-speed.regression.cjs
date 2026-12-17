@@ -87,6 +87,11 @@ test('evalTorrentChannel seed thresholds and combined reasons', () => {
   assert.equal(r.color, 'red');
   assert.equal(r.reason, 'очень мало сидов');
 
+  // S<=5 -> always at least yellow regardless of bitrate
+  assert.equal(evalTorrentChannel(5, 5, 100).color, 'yellow');
+  assert.equal(evalTorrentChannel(5, 5, 100).reason, 'мало сидов');
+  assert.equal(evalTorrentChannel(15, 3, 100).color, 'yellow');
+
   // S=6 -> blue (B<=15) / yellow (B>15)
   assert.equal(evalTorrentChannel(15, 6, 100).color, 'blue');
   assert.equal(evalTorrentChannel(15, 6, 100).reason, 'сидов немного');

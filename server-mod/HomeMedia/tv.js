@@ -1336,7 +1336,8 @@
       if (S !== null) {
         if (S === 0) seedLevel = 3;
         else if (S <= 2) seedLevel = B > 25 ? 3 : 2;
-        else if (S <= 6) seedLevel = B > 15 ? 2 : 1;
+        else if (S <= 5) seedLevel = 2;
+        else if (S === 6) seedLevel = B > 15 ? 2 : 1;
         else if (S <= 14) seedLevel = B > 45 ? 1 : 0;
       }
       var level = Math.max(chLevel, seedLevel);
