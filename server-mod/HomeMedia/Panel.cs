@@ -621,18 +621,18 @@ public class PanelController : BaseController
         var rows = new JArray
         {
             Row("continue", "Продолжить просмотр", P("continue"), "wide"),
-            Row("history", "История", P("history"), "wide"),
             Row("watching", "Мои сериалы", P("watching"), "poster"),
             Row("watching_cartoons", "Мои мультсериалы", P("watching_cartoons"), "poster"),
             Row("my_cartoons", "Мои мультфильмы", P("my_cartoons"), "poster"),
+            Row("watching_anime", "Мои аниме", P("watching_anime"), "poster"),
+            Row("my_movies", "Мои фильмы", P("my_movies"), "poster"),
             Row("new_movie", "Новые фильмы", P("new_movie"), "poster"),
             Row("new_serial", "Новые сериалы", P("new_serial"), "poster"),
             // «Лучшие новинки»: рейтинг и окно времени задаются настройками устройства (mc_toprate, mc_topnew); выключается mc_top=0
             Row("top_new", "Лучшие новинки", P("top_new") + (DeviceStore.ValidId(dev) ? "&dev=" + Uri.EscapeDataString(dev) : ""), "poster"),
-            Row("watching_anime", "Мои аниме", P("watching_anime"), "poster"),
-            Row("anime", "Аниме", P("anime"), "poster"),
-            Row("ru_serial", "Отечественные сериалы", P("ru_serial"), "poster"),
             Row("ru_movie", "Отечественные фильмы", P("ru_movie"), "poster"),
+            Row("ru_serial", "Отечественные сериалы", P("ru_serial"), "poster"),
+            Row("anime", "Аниме", P("anime"), "poster"),
             Row("new_cartoon", "Мультфильмы", P("new_cartoon"), "poster"),
             Row("new_cartoon_series", "Мультсериалы", P("new_cartoon_series"), "poster")
         };
@@ -641,7 +641,7 @@ public class PanelController : BaseController
         if (Profiles.Enabled && Profiles.Current != null) { YtStore.AdoptDeviceChoice(ytPack); ytPack = YtStore.ResolvePack(null); }
         if (On("mc_yt", true) && ProfilePolicy.SourceEnabled("youtube")) rows.Add(Row("youtube", "YouTube · подписки", $"/yt/feed?n=30&profile={Uri.EscapeDataString(ytPack)}", "wide"));
         if (On("mc_vk", true) && ProfilePolicy.SourceEnabled("vk")) rows.Add(Row("vk", "VK · плейлисты", "/vk/feed?n=30", "wide"));
-        rows.Add(Row("my_movies", "Мои фильмы", P("my_movies"), "poster"));
+        rows.Add(Row("history", "История", P("history"), "wide"));
         var allRows=(JArray)rows.DeepClone();
         if(Profiles.Enabled){
             var prefs=HomeDb.With(c=>Profiles.Rows(c,"SELECT row_id,enabled,sort_order FROM profile_rows WHERE profile_id=@p",("@p",Profiles.CurrentId))).ToDictionary(x=>(string)x[0]);
