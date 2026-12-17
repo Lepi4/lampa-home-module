@@ -5,7 +5,7 @@ namespace HomeMedia;
 
 static class KpChromeBindings
 {
-    internal sealed record Binding(string Slot, string Device, long Revision, string Status, long Observed, int MaxHeight, int? SubscriptionDays);
+    internal sealed record Binding(string Slot, string Device, long Revision, string Status, long Observed, int MaxHeight, int? SubscriptionDays, bool AutoMode = true);
 
     internal static void EnsureSchema(Microsoft.Data.Sqlite.SqliteConnection connection)
     {
@@ -17,6 +17,8 @@ static class KpChromeBindings
             CREATE TABLE IF NOT EXISTS kp_device_credentials (device TEXT PRIMARY KEY, sealed TEXT NOT NULL)");
         if (!HomeDb.Query(connection, "PRAGMA table_info(kp_chrome_binding)").Any(row => (string)row[1] == "subscription_days"))
             HomeDb.Exec(connection, "ALTER TABLE kp_chrome_binding ADD COLUMN subscription_days INTEGER");
+        if (!HomeDb.Query(connection, "PRAGMA table_info(kp_chrome_binding)").Any(row => (string)row[1] == "auto_mode"))
+            HomeDb.Exec(connection, "ALTER TABLE kp_chrome_binding ADD COLUMN auto_mode INTEGER NOT NULL DEFAULT 1");
     }
 
     internal static void Seed(string slot, string device)
@@ -26,13 +28,13 @@ static class KpChromeBindings
 
     internal static Binding Read(string slot)
         => HomeDb.With(c => HomeDb.Query(c,
-            @"SELECT b.slot,b.device,b.revision,b.status,b.observed,COALESCE(q.max_height,0),b.subscription_days
+            @"SELECT b.slot,b.device,b.revision,b.status,b.observed,COALESCE(q.max_height,0),b.subscription_days,COALESCE(b.auto_mode,1)
               FROM kp_chrome_binding b LEFT JOIN kp_device_quality q ON q.device=b.device WHERE b.slot=@slot",
             ("@slot", slot)).Select(Row).SingleOrDefault());
 
     internal static Binding ForDevice(string device)
         => HomeDb.With(c => HomeDb.Query(c,
-            @"SELECT b.slot,b.device,b.revision,b.status,b.observed,COALESCE(q.max_height,0),b.subscription_days
+            @"SELECT b.slot,b.device,b.revision,b.status,b.observed,COALESCE(q.max_height,0),b.subscription_days,COALESCE(b.auto_mode,1)
               FROM kp_chrome_binding b LEFT JOIN kp_device_quality q ON q.device=b.device WHERE b.device=@device",
             ("@device", device)).Select(Row).SingleOrDefault());
 
@@ -58,6 +60,11 @@ static class KpChromeBindings
             ON CONFLICT(device) DO UPDATE SET max_height=excluded.max_height",
             ("@height", maxHeight), ("@slot", binding.Slot), ("@device", binding.Device), ("@revision", binding.Revision)) == 1);
 
+    internal static bool SetAutoMode(Binding binding, bool autoMode)
+        => HomeDb.With(c => HomeDb.Exec(c, @"UPDATE kp_chrome_binding
+            SET auto_mode=@auto WHERE slot=@slot AND revision=@revision",
+            ("@auto", autoMode ? 1 : 0), ("@slot", binding.Slot), ("@revision", binding.Revision)) == 1);
+
     internal static string ReadCredentials(string device)
         => HomeDb.With(c => HomeDb.Query(c, "SELECT sealed FROM kp_device_credentials WHERE device=@device",
             ("@device", device)).Select(r => (string)r[0]).SingleOrDefault());
@@ -71,5 +78,6 @@ static class KpChromeBindings
 
     static Binding Row(object[] row)
         => new((string)row[0], row[1] as string, Convert.ToInt64(row[2]), (string)row[3], Convert.ToInt64(row[4]),
-            Convert.ToInt32(row[5]), row[6] is long days ? checked((int)days) : null);
+            Convert.ToInt32(row[5]), row[6] is long days ? checked((int)days) : null,
+            row.Length <= 7 || Convert.ToInt64(row[7]) != 0);
 }

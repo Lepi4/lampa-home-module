@@ -418,10 +418,33 @@
         var slotBox = el('div', { class: 'dev' }, el('strong', { text: slot.slot }),
           el('div', { class: 'muted', text: slot.device ? states[slot.state] || states.unknown : 'Без привязки' }),
           actions);
+        if (r.json.sign_in && slot.device) {
+          var autoModeChk = el('input', { type: 'checkbox' });
+          autoModeChk.checked = slot.auto_mode !== false;
+          autoModeChk.addEventListener('change', function () {
+            var nextVal = autoModeChk.checked;
+            autoModeChk.disabled = true;
+            api('/kp/chrome/session', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'set_mode', slot: slot.slot, revision: slot.revision, autoMode: nextVal }) })
+              .then(function (ans) {
+                if (!ans.ok) throw new Error('mode_err');
+                slot.auto_mode = !!(ans.json || {}).auto_mode;
+                toast(slot.auto_mode ? 'Режим слота: Авто' : 'Режим слота: Ручной');
+              }).catch(function () {
+                autoModeChk.checked = !nextVal;
+                toast('Не удалось сменить режим');
+              }).finally(function () { autoModeChk.disabled = false; });
+          });
+          actions.appendChild(el('label', {}, autoModeChk, 'Автологин'));
+          actions.appendChild(el('button', { type: 'button', text: 'Пароль',
+            onclick: function () { if (!slotBox.querySelector('form')) renderSlotCredentialsForm(slotBox, slot, function () {
+              box.textContent = ''; renderKino(box, profiles, models);
+            }); } }));
+        }
         if (r.json.sign_in && slot.device) actions.appendChild(el('button', { type: 'button', text: 'Войти',
           onclick: function () { if (!slotBox.querySelector('form')) renderChromeSignIn(slotBox, slot, function () {
             box.textContent = ''; renderKino(box, profiles, models);
-          }); } }));
+          }, slot.auto_mode !== false && slot.can_recover && slot.state !== 'active'); } }));
         if (r.json.sign_in && slot.device) actions.appendChild(el('button', { type: 'button', text: 'Сбросить сессию',
           onclick: function (event) {
             if (!confirm('Сбросить сессию Кинопаба у этой приставки? Текущий просмотр завершится.')) return;
@@ -444,18 +467,12 @@
                 toast('Пароль удалён'); box.textContent = ''; renderKino(box, profiles, models);
               }).catch(function () { toast('Сервер недоступен'); });
           } }));
-        if (r.json.sign_in && slot.device && slot.can_recover && slot.state === 'login_required' && imapData && imapData.configured) {
-          actions.appendChild(el('button', { type: 'button', text: 'Автологин (IMAP)',
-            onclick: function (event) {
-              var button = event.currentTarget;
-              button.disabled = true;
-              api('/kp/chrome/imap/recover', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ slot: slot.slot, revision: slot.revision }) })
-                .then(function (answer) {
-                  var j = answer.json || {};
-                  toast(answer.ok ? 'Автологин запущен в очередь' : ('Ошибка: ' + (j.reason || j.error || answer.status)));
-                  box.textContent = ''; renderKino(box, profiles, models);
-                }).catch(function () { toast('Сервер недоступен'); button.disabled = false; });
+        if (r.json.sign_in && slot.device && slot.can_recover && slot.state !== 'active') {
+          actions.appendChild(el('button', { type: 'button', text: 'Перезайти',
+            onclick: function () {
+              if (!slotBox.querySelector('form')) renderChromeSignIn(slotBox, slot, function () {
+                box.textContent = ''; renderKino(box, profiles, models);
+              }, true);
             } }));
         }
         box.appendChild(slotBox);
@@ -595,7 +612,31 @@
     refresh();
   }
 
-  function renderChromeSignIn(container, slot, reload) {
+  function renderSlotCredentialsForm(container, slot, reload) {
+    var form = el('form', { class: 'opts', style: 'margin-top:6px' });
+    var login = el('input', { required: '', maxlength: '256', placeholder: 'Логин Кинопаба', autocomplete: 'off', spellcheck: 'false' });
+    var password = el('input', { type: 'password', required: '', maxlength: '256', placeholder: 'Пароль Кинопаба', autocomplete: 'new-password' });
+    var st = el('span', { class: 'muted', role: 'status' });
+    var saveBtn = el('button', { type: 'submit', text: 'Сохранить пароль' });
+    form.appendChild(login); form.appendChild(password); form.appendChild(saveBtn);
+    form.appendChild(el('button', { type: 'button', text: 'Отмена', onclick: function () { form.remove(); } }));
+    form.appendChild(st);
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      saveBtn.disabled = true; st.textContent = 'Сохраняю...';
+      var pw = password.value; password.value = '';
+      api('/kp/chrome/session', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'save_credentials', slot: slot.slot, revision: slot.revision, login: login.value.trim(), password: pw }) })
+        .then(function (ans) {
+          if (!ans.ok) { st.textContent = 'Ошибка: ' + ((ans.json || {}).error || ans.status); return; }
+          toast('Логин и пароль сохранены'); reload();
+        }).catch(function () { st.textContent = 'Сервер недоступен'; }).finally(function () { saveBtn.disabled = false; });
+    });
+    container.appendChild(form);
+    login.focus();
+  }
+
+  function renderChromeSignIn(container, slot, reload, autoRecover) {
     var challenge = '', busy = false;
     var form = el('form', { class: 'opts' });
     var status = el('span', { role: 'status' });
@@ -603,7 +644,10 @@
       chrome_busy: slot ? 'Завершите просмотр на этой приставке' : 'Chrome каталога занят. Повторите позже',
       chrome_catalog_rate_limited: 'Кинопаб временно ограничил запросы',
       login_rejected: 'Проверьте логин и пароль', code_rejected: 'Кинопаб не принял код',
-      challenge_expired: 'Код истёк', binding_conflict: 'Привязка изменилась', credentials_required: 'Введите логин и пароль' };
+      challenge_expired: 'Код истёк', binding_conflict: 'Привязка изменилась', credentials_required: 'Введите логин и пароль',
+      imap_auth_failed: 'Ошибка входа в почту (IMAP) — проверьте пароль приложения',
+      code_ambiguous: 'В письме найдено несколько кодов — введите вручную',
+      imap_running: 'Сейчас выполняется автологин другого слота' };
     function send(body) {
       if (slot) { body.slot = slot.slot; body.revision = slot.revision; }
       var path = slot ? '/kp/chrome/session' : '/kp/chrome/catalogue/session';
@@ -635,7 +679,10 @@
     }
     function request(body) {
       if (busy) return;
-      busy = true; status.textContent = 'Ожидаем ответ Кинопаба…';
+      busy = true;
+      status.textContent = (body.action === 'start' || body.action === 'recover')
+        ? 'Ожидаем ответ Кинопаба и код из почты…'
+        : 'Ожидаем ответ Кинопаба…';
       send(body).then(function (answer) {
         var data = answer.json || {};
         if (!form.isConnected) { if (data.state === 'code_required') cancel(data.challenge); return; }
@@ -644,7 +691,21 @@
           reload();
           return;
         }
-        if (data.state === 'code_required') { challenge = data.challenge; status.textContent = ''; paint(); return; }
+        if (data.state === 'code_required') {
+          challenge = data.challenge;
+          paint();
+          if (data.imap_code) {
+            code.value = data.imap_code;
+            status.textContent = 'Код из почты (IMAP): ' + data.imap_code + ' — нажмите «Подтвердить»';
+          } else if (data.imap_ambiguous) {
+            status.textContent = 'В письме найдено несколько кодов — введите нужный вручную';
+          } else if (data.imap_timeout) {
+            status.textContent = 'Письмо с кодом не пришло за 65с — введите код вручную';
+          } else {
+            status.textContent = '';
+          }
+          return;
+        }
         status.textContent = errors[data.error] || 'Кинопаб недоступен';
         if (challenge && !data.can_retry && data.error !== 'chrome_busy') { challenge = ''; paint(); }
       }).catch(function () { status.textContent = 'Сервер недоступен'; }).finally(function () { busy = false; });
@@ -665,7 +726,9 @@
       if (!form.isConnected || busy) return;
       if ((answer.json || {}).state === 'code_required') {
         challenge = answer.json.challenge; status.textContent = ''; paint();
-      } else if (slot && slot.can_recover && slot.state === 'login_required' && (answer.json || {}).state === 'no_challenge') request({ action: 'recover' });
+      } else if (autoRecover === true && slot && slot.can_recover && (answer.json || {}).state === 'no_challenge') {
+        request({ action: 'recover' });
+      }
     }).catch(function () {});
   }
 

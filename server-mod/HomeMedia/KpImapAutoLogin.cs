@@ -427,7 +427,7 @@ static class KpImapAutoLogin
         if (br.Tripped) return;
 
         var binding = KpChromeBindings.Read(slot);
-        if (binding?.Device == null || KpBrowser.CaptureState(binding) != "login_required" || !HasSlotCredentials(binding))
+        if (binding?.Device == null || !binding.AutoMode || KpBrowser.CaptureState(binding) != "login_required" || !HasSlotCredentials(binding))
             return;
 
         if (br.SlotSuccessAt != null && br.SlotSuccessAt.TryGetValue(slot, out long lastOk)
@@ -907,7 +907,7 @@ static class KpImapAutoLogin
         return null;
     }
 
-    static async Task<(int Status, JObject Body)> CallWorkerSessionAsync(string worker, string secret, JObject payload, CancellationToken ct)
+    internal static async Task<(int Status, JObject Body)> CallWorkerSessionAsync(string worker, string secret, JObject payload, CancellationToken ct)
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, worker + "/v1/session");
         req.Headers.Add("X-Kp-Session-Key", secret);
@@ -919,7 +919,7 @@ static class KpImapAutoLogin
         return ((int)resp.StatusCode, json);
     }
 
-    static async Task TryCancelWorkerAsync(string worker, string secret, string owner, string challenge)
+    internal static async Task TryCancelWorkerAsync(string worker, string secret, string owner, string challenge)
     {
         try
         {
@@ -934,7 +934,7 @@ static class KpImapAutoLogin
         catch { }
     }
 
-    static int? ParseDays(JObject body)
+    internal static int? ParseDays(JObject body)
         => body?["subscription_days"]?.Type == JTokenType.Integer
             && int.TryParse(body["subscription_days"].ToString(), out int d) ? d : null;
 
@@ -961,6 +961,127 @@ static class KpImapAutoLogin
                 SaveBreakerLocked(breakerCache);
             }
         }
+    }
+
+    internal sealed class ManualImapSession : IAsyncDisposable
+    {
+        public KpImapClient.Session Imap;
+        public string Slot, Host, Mail, Pass;
+        public int Port;
+        public long InboxBaseUid, InboxValidity, JunkBaseUid, JunkValidity;
+        public string JunkBox;
+        public DateTimeOffset BaselineUtc;
+        public string[] AllowedDomains;
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Imap != null)
+            {
+                try { await Imap.DisposeAsync().ConfigureAwait(false); } catch { }
+                Imap = null;
+            }
+        }
+    }
+
+    internal static async Task<(ManualImapSession Session, bool AuthFailed)> TryOpenManualSessionAsync(string slot, CancellationToken ct)
+    {
+        if (HomeDb.SandboxId != null || string.IsNullOrEmpty(slot)) return (null, false);
+        var cfg = LoadConfig();
+        if (!cfg.Enabled) return (null, false);
+        string secret = GetSecret();
+        string imapPass = OpenAppPassword(secret, cfg);
+        if (imapPass == null) return (null, false);
+        if (RefreshBreakerWindow().Tripped) return (null, false);
+
+        string normHost = KpImapClient.NormalizeHost(cfg.Host);
+        string normMail = KpImapClient.NormalizeMail(cfg.Mail);
+        if (normHost == null || normMail == null || !KpImapClient.IsAllowedTlsPort(cfg.Port)) return (null, false);
+
+        KpImapClient.Session imap = null;
+        try
+        {
+            imap = await ConnectImapAsync(normHost, cfg.Port, normMail, imapPass, ct).ConfigureAwait(false);
+            var (inboxBase, inboxVal) = await imap.ExamineAsync("INBOX", ct).ConfigureAwait(false);
+            string junkBox = await imap.FindJunkMailboxAsync(ct).ConfigureAwait(false);
+            long junkBase = 0, junkVal = 0;
+            if (!string.IsNullOrEmpty(junkBox))
+            {
+                (junkBase, junkVal) = await imap.ExamineAsync(junkBox, ct).ConfigureAwait(false);
+                await imap.ExamineAsync("INBOX", ct).ConfigureAwait(false);
+            }
+            return (new ManualImapSession
+            {
+                Imap = imap,
+                Slot = slot,
+                Host = normHost,
+                Port = cfg.Port,
+                Mail = normMail,
+                Pass = imapPass,
+                InboxBaseUid = inboxBase,
+                InboxValidity = inboxVal,
+                JunkBox = junkBox,
+                JunkBaseUid = junkBase,
+                JunkValidity = junkVal,
+                BaselineUtc = DateTimeOffset.UtcNow,
+                AllowedDomains = KpImapClient.NormalizeAllowedDomains(cfg.SenderDomains)
+            }, false);
+        }
+        catch (ImapAuthException)
+        {
+            if (imap != null) { try { await imap.DisposeAsync().ConfigureAwait(false); } catch { } }
+            TripBreaker("imap_auth_failed", slot, untilMs: 0);
+            return (null, true);
+        }
+        catch
+        {
+            if (imap != null) { try { await imap.DisposeAsync().ConfigureAwait(false); } catch { } }
+            return (null, false);
+        }
+    }
+
+    internal static async Task<(string Code, bool TimedOut, bool Ambiguous)> PollManualCodeAsync(
+        ManualImapSession sess, int timeoutMs, CancellationToken ct)
+    {
+        if (sess == null || sess.Imap == null) return (null, false, false);
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTimeOffset.UtcNow < deadline && !ct.IsCancellationRequested)
+        {
+            try
+            {
+                string code = await TryPollInboxAndJunkAsync(
+                    sess.Imap, sess.InboxBaseUid, sess.InboxValidity,
+                    sess.JunkBox, sess.JunkBaseUid, sess.JunkValidity,
+                    sess.BaselineUtc, sess.AllowedDomains, ct).ConfigureAwait(false);
+                if (code != null) return (code, false, false);
+            }
+            catch (ImapAmbiguousCodeException)
+            {
+                return (null, false, true);
+            }
+            catch (ImapTransientException te)
+            {
+                if (te.Message == "uidvalidity_changed") return (null, false, false);
+                try { await sess.Imap.DisposeAsync().ConfigureAwait(false); } catch { }
+                sess.Imap = null;
+                try
+                {
+                    sess.Imap = await ConnectImapAsync(sess.Host, sess.Port, sess.Mail, sess.Pass, ct).ConfigureAwait(false);
+                    var (_, curVal) = await sess.Imap.ExamineAsync("INBOX", ct).ConfigureAwait(false);
+                    if (curVal != sess.InboxValidity) return (null, false, false);
+                }
+                catch
+                {
+                    return (null, false, false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return (null, false, false);
+            }
+            try { await Task.Delay(PollIntervalMs, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return (null, false, false); }
+        }
+        return (null, !ct.IsCancellationRequested, false);
     }
 
     internal static void TripBreaker(string reason, string slot, long untilMs)

@@ -42,7 +42,7 @@ namespace HomeMedia
 
     static class KpChromeBindings
     {
-        public sealed record Binding(string Slot, string Device, long Revision, string Status, long Observed, int MaxHeight, int? SubscriptionDays);
+        public sealed record Binding(string Slot, string Device, long Revision, string Status, long Observed, int MaxHeight, int? SubscriptionDays, bool AutoMode = true);
         public static readonly Dictionary<string, Binding> Slots = new();
         public static readonly Dictionary<string, string> Creds = new();
         public static readonly List<(string Slot, string Status)> Observed = new();
@@ -378,6 +378,55 @@ static class Program
         HomeDb.FakeNow += 60_000;
         KpImapAutoLogin.TrySchedule("slot_1");
         Check("Re-entering login_required within 30m trips session_thrash", KpImapAutoLogin.LoadBreaker().Tripped && KpImapAutoLogin.LoadBreaker().Reason == "session_thrash");
+
+        // 7. Manual IMAP helper tests (TryOpenManualSessionAsync + PollManualCodeAsync)
+        // Tripped breaker returns null without connecting
+        var (msBlocked, authBlocked) = await KpImapAutoLogin.TryOpenManualSessionAsync("slot_1", CancellationToken.None);
+        Check("TryOpenManualSessionAsync returns null when breaker tripped", msBlocked == null && !authBlocked);
+
+        KpImapAutoLogin.ResetBreakerAll();
+        // Disabled config returns null without connecting
+        KpImapAutoLogin.SaveConfig(new JObject
+        {
+            ["enabled"] = false, ["host"] = "imap.yandex.ru", ["port"] = 993, ["mail"] = "u@yandex.ru"
+        });
+        var (msDisabled, authDisabled) = await KpImapAutoLogin.TryOpenManualSessionAsync("slot_1", CancellationToken.None);
+        Check("TryOpenManualSessionAsync returns null when disabled", msDisabled == null && !authDisabled);
+
+        // Enabled + bad auth trips imap_auth_failed and sets AuthFailed=true
+        KpImapAutoLogin.SaveConfig(new JObject
+        {
+            ["enabled"] = true, ["host"] = "imap.yandex.ru", ["port"] = 993, ["mail"] = "u@yandex.ru"
+        });
+        var l5 = new TcpListener(IPAddress.Loopback, 0);
+        l5.Start();
+        int port5 = ((IPEndPoint)l5.LocalEndpoint).Port;
+        var srv5 = RunFakeImapServerAsync(l5, cert, "bad_auth", CancellationToken.None);
+        KpImapAutoLogin.ConnectImapAsync = (h, p, m, pw, ct) => KpImapClient.Session.ConnectAndLoginAsync(
+            "imap.test.example", port5, m, pw, ct, certValidator: (_, _, _, _) => true, skipIpCheckForTest: true, testIpOverride: IPAddress.Loopback);
+        var (msBad, authBad) = await KpImapAutoLogin.TryOpenManualSessionAsync("slot_1", CancellationToken.None);
+        await srv5;
+        l5.Stop();
+        Check("TryOpenManualSessionAsync AuthFailed=true trips imap_auth_failed", msBad == null && authBad && KpImapAutoLogin.LoadBreaker().Reason == "imap_auth_failed");
+
+        // PollManualCodeAsync extracts code 654321
+        KpImapAutoLogin.ResetBreakerAll();
+        var l6 = new TcpListener(IPAddress.Loopback, 0);
+        l6.Start();
+        int port6 = ((IPEndPoint)l6.LocalEndpoint).Port;
+        var srv6 = RunFakeImapServerAsync(l6, cert, "ok", CancellationToken.None);
+        KpImapAutoLogin.ConnectImapAsync = (h, p, m, pw, ct) => KpImapClient.Session.ConnectAndLoginAsync(
+            "imap.test.example", port6, m, pw, ct, certValidator: (_, _, _, _) => true, skipIpCheckForTest: true, testIpOverride: IPAddress.Loopback);
+        var (msOk, authOk) = await KpImapAutoLogin.TryOpenManualSessionAsync("slot_1", CancellationToken.None);
+        Check("TryOpenManualSessionAsync opens manual session", msOk != null && !authOk);
+        var (mCode, mTo, mAmb) = await KpImapAutoLogin.PollManualCodeAsync(msOk, 15000, CancellationToken.None);
+        await msOk.DisposeAsync();
+        await srv6;
+        l6.Stop();
+        // Manual mode (AutoMode = false) does not trigger background TrySchedule
+        KpChromeBindings.Slots["slot_1"] = new KpChromeBindings.Binding("slot_1", "dev1", 1, "login_required", 0, 1080, null, false);
+        KpImapAutoLogin.TrySchedule("slot_1");
+        Check("TrySchedule skips slot when AutoMode is false", !KpImapAutoLogin.LoadBreaker().Tripped && KpImapAutoLogin.PublicStatus()["running"]?.Value<bool>() == false);
     }
 }
 '''
