@@ -976,16 +976,11 @@
 
   // ---------- главный экран ----------
   var DEFAULT_ROWS = [
-    { id: 'continue', title: 'Продолжить просмотр', style: 'wide' }, { id: 'watching', title: 'Мои сериалы', style: 'poster' },
-    { id: 'watching_cartoons', title: 'Мои мультсериалы', style: 'poster' }, { id: 'my_cartoons', title: 'Мои мультфильмы', style: 'poster' },
-    { id: 'watching_anime', title: 'Мои аниме', style: 'poster' }, { id: 'my_movies', title: 'Мои фильмы', style: 'poster' },
+    { id: 'continue', title: 'Продолжить просмотр', style: 'wide' }, { id: 'history', title: 'История', style: 'wide' }, { id: 'watching', title: 'Мои сериалы', style: 'poster' },
     { id: 'new_movie', title: 'Новые фильмы', style: 'poster' }, { id: 'new_serial', title: 'Новые сериалы', style: 'poster' },
-    { id: 'top_new', title: 'Лучшие новинки', style: 'poster' },
-    { id: 'ru_movie', title: 'Отечественные фильмы', style: 'poster' }, { id: 'ru_serial', title: 'Отечественные сериалы', style: 'poster' },
-    { id: 'anime', title: 'Аниме', style: 'poster' },
-    { id: 'new_cartoon', title: 'Мультфильмы', style: 'poster' }, { id: 'new_cartoon_series', title: 'Мультсериалы', style: 'poster' },
-    { id: 'youtube', title: 'YouTube · подписки', style: 'wide' }, { id: 'vk', title: 'VK · плейлисты', style: 'wide' },
-    { id: 'history', title: 'История', style: 'wide' }
+    { id: 'watching_anime', title: 'Мои аниме', style: 'poster' }, { id: 'anime', title: 'Аниме', style: 'poster' },
+    { id: 'ru_serial', title: 'Отечественные сериалы', style: 'poster' }, { id: 'ru_movie', title: 'Отечественные фильмы', style: 'poster' },
+    { id: 'new_cartoon', title: 'Мультфильмы', style: 'poster' }, { id: 'youtube', title: 'YouTube · подписки', style: 'wide' }, { id: 'vk', title: 'VK · плейлисты', style: 'wide' }, { id: 'my_movies', title: 'Мои фильмы', style: 'poster' }
   ];
 
   var MON = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
