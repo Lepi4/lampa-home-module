@@ -33,6 +33,11 @@ QUEUE_TTL_S = 40.0
 WARM_IDLE_SECONDS = max(0, int(os.environ.get("HOME_KP_CATALOG_IDLE_S", "60") or 0))
 
 
+def _format_error(error):
+    msg = re.sub(r"https?://\S+", "<url>", str(error or ""))[:160]
+    return f"{type(error).__name__}: {msg}" if msg else type(error).__name__
+
+
 class CatalogueTimeout(RuntimeError):
     pass
 
@@ -291,7 +296,7 @@ class Catalog:
         except CatalogueTimeout:
             result = ({"error": "catalogue_timeout"}, 504)
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
-            print("Chrome catalogue search:", type(error).__name__, flush=True)
+            print("Chrome catalogue search:", _format_error(error), flush=True)
             result = ({"error": "chrome_catalog_unavailable"}, 502)
         finally:
             with self.lock:
@@ -515,7 +520,7 @@ class Catalog:
         except BlockingIOError:
             result = ({"pending": True}, 202)
         except (OSError, RuntimeError, ImportError, IndexError, KeyError, TypeError, ValueError) as error:
-            print("Chrome catalogue:", type(error).__name__, flush=True)
+            print("Chrome catalogue:", _format_error(error), flush=True)
             result = ({"error": "chrome_catalog_unavailable"}, 502)
         with self.lock:
             if result[1] in (200, 401):
@@ -530,6 +535,39 @@ class Catalog:
                     self.cache.pop(next(iter(self.cache)))
             self._drain_next_locked()
         print(f"Chrome catalogue: status={result[1]} elapsed={time.monotonic() - started:.1f}s", flush=True)
+
+    def _navigate_with_retry(self, tab, browser, url, deadline):
+        for attempt in (0, 1):
+            if self._preempt_event.is_set():
+                raise CancelledByPlayback("preempted during navigate")
+            if browser.poll() is not None:
+                raise RuntimeError("catalogue browser exited")
+            nav_timeout = min(45.0, max(5.0, deadline - time.monotonic()))
+            err_text = ""
+            try:
+                res = tab.call("Page.navigate", url=url, call_timeout=nav_timeout) or {}
+                err_text = str(res.get("errorText") or "").strip()
+            except (OSError, RuntimeError, TimeoutError) as exc:
+                tab.check_catalogue_rate_limit()
+                err_text = type(exc).__name__
+            if not err_text:
+                return
+            tab.check_catalogue_rate_limit()
+            if self._preempt_event.is_set():
+                raise CancelledByPlayback("preempted during navigate")
+            if (
+                attempt == 0
+                and browser.poll() is None
+                and SITE_BACKOFF.remaining() <= 0
+                and (deadline - time.monotonic()) > 7.5
+            ):
+                safe_err = re.sub(r"https?://\S+", "<url>", err_text)[:80]
+                print(f"Chrome catalogue navigate retry: {safe_err}", flush=True)
+                if self._preempt_event.wait(2.5):
+                    raise CancelledByPlayback("preempted during navigate retry")
+                continue
+            safe_err = re.sub(r"https?://\S+", "<url>", err_text)[:80]
+            raise RuntimeError(f"catalogue page unavailable: {safe_err}")
 
     @contextmanager
     def browser_page(self, url):
@@ -574,9 +612,7 @@ class Catalog:
                 deadline = time.monotonic() + 95
                 already_home = (url == "https://kino.watch/" and entry.get("at_home") and tab.is_on_home())
                 if not already_home:
-                    if tab.call("Page.navigate", url=url).get("errorText"):
-                        tab.check_catalogue_rate_limit()
-                        raise RuntimeError("catalogue page unavailable")
+                    self._navigate_with_retry(tab, browser, url, deadline)
                 def wait_for(predicate, seconds):
                     until = min(deadline, time.monotonic() + seconds)
                     while browser.poll() is None and time.monotonic() < until:
@@ -680,9 +716,7 @@ class Catalog:
                 except Exception:
                     pass
             deadline = time.monotonic() + 95
-            if tab.call("Page.navigate", url=url).get("errorText"):
-                tab.check_catalogue_rate_limit()
-                raise RuntimeError("catalogue page unavailable")
+            self._navigate_with_retry(tab, browser, url, deadline)
             def wait_for(predicate, seconds):
                 until = min(deadline, time.monotonic() + seconds)
                 while browser.poll() is None and time.monotonic() < until:
