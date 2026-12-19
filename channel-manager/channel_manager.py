@@ -482,10 +482,8 @@ class EpgCache:
                 log.warning("EPG: пустой ответ, прежний кэш и база сохранены")
                 return
             out_path = os.path.join(self._epg_dir(db_path), "epg_filtered.xml")
-            loop = asyncio.get_event_loop()
-            ok, prog_cache, ch_count = await loop.run_in_executor(
-                None, self._parse_and_filter_file, raw_path, db_path, out_path
-            )
+            res_path = os.path.join(self._epg_dir(db_path), "epg_prog_cache.json")
+            ok, prog_cache, ch_count = await self._run_parse_subprocess(raw_path, db_path, out_path, res_path)
             raw_path = None  # уже удалён внутри _parse_and_filter_file
             if not ok or ch_count <= 0:
                 self.last_error = self.last_error or "в EPG нет каналов"
@@ -533,6 +531,39 @@ class EpgCache:
             except OSError:
                 pass
         return b"<tv></tv>"
+
+    async def _run_parse_subprocess(self, raw_path: str, db_path: str, out_path: str, res_path: str) -> tuple[bool, dict, int]:
+        """Разбор огромного XMLTV (340+ МБ) в отдельном процессе, чтобы не блокировать GIL живого ТВ-потока."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, os.path.abspath(__file__),
+                "--epg-parse", raw_path, db_path, out_path, res_path,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, err = await proc.communicate()
+            if err:
+                for line in err.decode("utf-8", errors="replace").splitlines()[-5:]:
+                    log.info(line)
+            if proc.returncode != 0 or not os.path.isfile(res_path):
+                log.warning(f"EPG parse worker exited rc={proc.returncode}")
+                return False, {}, 0
+            with open(res_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            prog_cache = {k: [(float(a), float(b), c) for a, b, c in v] for k, v in (data.get("prog_cache") or {}).items()}
+            return bool(data.get("ok")), prog_cache, int(data.get("ch_count") or 0)
+        except Exception as e:
+            log.warning(f"EPG parse subprocess error: {type(e).__name__}: {e}")
+            return False, {}, 0
+        finally:
+            try:
+                os.remove(res_path)
+            except OSError:
+                pass
+            try:
+                os.remove(raw_path)
+            except OSError:
+                pass
 
     @staticmethod
     def _parse_and_filter_file(raw_path: str, db_path: str, out_path: str) -> tuple[bool, dict, int]:
@@ -682,7 +713,7 @@ class EpgCache:
         raw_path = os.path.join(self._epg_dir(db_path), "epg_raw.tmp")
         total = 0
         try:
-            tc = aiohttp.ClientTimeout(total=120)
+            tc = aiohttp.ClientTimeout(total=600, connect=15, sock_read=30)
             async with aiohttp.ClientSession(timeout=tc) as sess:
                 async with sess.get(epg_url) as r:
                     r.raise_for_status()
@@ -699,7 +730,7 @@ class EpgCache:
             log.info(f"EPG: получено {total//1024} КБ на диск")
             return raw_path
         except Exception as e:
-            log.warning(f"EPG fetch error: {e}")
+            log.warning(f"EPG fetch error: {type(e).__name__}: {e}")
             self.last_error = type(e).__name__
             try:
                 os.remove(raw_path)
@@ -5103,9 +5134,25 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--migrate", metavar="PATH")
+    parser.add_argument("--epg-parse", nargs=4, metavar=("RAW", "DB", "OUT", "RES"))
     parser.add_argument("--port",    type=int)
     parser.add_argument("--db",      metavar="PATH")
     args = parser.parse_args()
+
+    if args.epg_parse:
+        log.setLevel(CONFIG.get("log_level", "INFO"))
+        try:
+            if hasattr(os, "nice"):
+                os.nice(10)
+        except Exception:
+            pass
+        raw_p, db_p, out_p, res_p = args.epg_parse
+        ok, pc, cnt = EPGCache._parse_and_filter_file(raw_p, db_p, out_p)
+        tmp_r = res_p + ".tmp"
+        with open(tmp_r, "w", encoding="utf-8") as f:
+            json.dump({"ok": ok, "ch_count": cnt, "prog_cache": pc}, f, ensure_ascii=False)
+        os.replace(tmp_r, res_p)
+        return
 
     if args.port: CONFIG["port"]    = args.port
     if args.db:   CONFIG["db_path"] = args.db
