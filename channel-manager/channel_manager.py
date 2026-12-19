@@ -534,6 +534,7 @@ class EpgCache:
 
     async def _run_parse_subprocess(self, raw_path: str, db_path: str, out_path: str, res_path: str) -> tuple[bool, dict, int]:
         """Разбор огромного XMLTV (340+ МБ) в отдельном процессе, чтобы не блокировать GIL живого ТВ-потока."""
+        import sys
         try:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, os.path.abspath(__file__),
