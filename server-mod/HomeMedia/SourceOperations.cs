@@ -39,10 +39,13 @@ public class SourceOperations : BaseController
             var youtube = RunCheck(YouTube);
             var jacred = RunCheck(JacRed);
             var kinopub = RunCheck(KinoPub);
+            var lift = RunCheck(Lift);
+            var cub = RunCheck(Cub);
+            var collaps = RunCheck(Collaps);
             var syncHub = RunCheck(SyncHub);
-            await Task.WhenAll(tmdb, youtube, jacred, kinopub, syncHub);
+            await Task.WhenAll(tmdb, youtube, jacred, kinopub, lift, cub, collaps, syncHub);
             Volatile.Write(ref checkedAt, HomeDb.Now());
-            latest = new { checked_at = Volatile.Read(ref checkedAt), tmdb = tmdb.Result, youtube = youtube.Result, jacred = jacred.Result, kinopub = kinopub.Result, sync_hub = syncHub.Result };
+            latest = new { checked_at = Volatile.Read(ref checkedAt), tmdb = tmdb.Result, youtube = youtube.Result, jacred = jacred.Result, kinopub = kinopub.Result, lift = lift.Result, cub = cub.Result, collaps = collaps.Result, sync_hub = syncHub.Result };
             return Reply(latest);
         }
         finally { checkGate.Release(); }
@@ -125,6 +128,51 @@ public class SourceOperations : BaseController
         return Task.FromResult(assigned
             ? new Check("degraded", "У назначенных браузеров нет свежего подтверждения входа")
             : new Check("unconfigured", "Браузер KinoPub не назначен"));
+    }
+
+    static Task<Check> Lift()
+    {
+        if (!LiftRuntime.IsConfigured) return Task.FromResult(new Check("unconfigured", "Ключ API не задан"));
+        if (HomeDb.Get("module_lift") != "1") return Task.FromResult(new Check("unconfigured", "Выключен глобально"));
+        int matched = 0;
+        try { matched = LiftBindings.GetMatchedItemIds().Count; } catch { }
+        try
+        {
+            string raw = HomeDb.Get("lift_novelty_status_v1");
+            if (!string.IsNullOrEmpty(raw))
+            {
+                var n = JObject.Parse(raw);
+                long backoff = (long?)n["backoff_until"] ?? 0;
+                if (backoff > HomeDb.Now())
+                    return Task.FromResult(new Check("degraded", "Защитная пауза обновления новинок · совпадений: " + matched));
+                string err = (string)n["last_error"];
+                if (!string.IsNullOrEmpty(err))
+                    return Task.FromResult(new Check("degraded", "Ошибка новинок · совпадений: " + matched));
+            }
+        }
+        catch { }
+        return Task.FromResult(new Check("ok", "Включён · совпадений: " + matched));
+    }
+
+    static async Task<Check> Cub()
+    {
+        var list = await CubCollections.GetListAsync();
+        if (list != null && list.Count > 0) return new("ok", "Подборки: " + list.Count + " шт.");
+        return new("unavailable", "Не отвечает или Cloudflare 403");
+    }
+
+    static async Task<Check> Collaps()
+    {
+        if (HomeDb.Get("module_online") == "0") return new("unconfigured", "Выключен глобально");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        const string path = "http://127.0.0.1:9118/lite/collaps?imdb_id=tt0133093&kinopoisk_id=301&title=%D0%9C%D0%B0%D1%82%D1%80%D0%B8%D1%86%D0%B0&original_title=The+Matrix&rjson=true";
+        using var resp = await local.GetAsync(path, cts.Token);
+        if ((int)resp.StatusCode != 200) return new("unavailable", "HTTP " + (int)resp.StatusCode);
+        string body = await resp.Content.ReadAsStringAsync(cts.Token);
+        if (string.IsNullOrWhiteSpace(body) || body.TrimStart().StartsWith('<')) return new("unavailable", "Некорректный ответ");
+        var j = JObject.Parse(body);
+        if (j["data"] is JArray arr && arr.Count > 0) return new("ok", "Отвечает · вариантов: " + arr.Count);
+        return new("unavailable", "Пустой ответ");
     }
 
     static async Task<Check> SyncHub()

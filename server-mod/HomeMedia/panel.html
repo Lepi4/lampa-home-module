@@ -1181,7 +1181,7 @@
     box.appendChild(kv('Lampac', el('span', { text: 'версия ' + (o.version || '—') })));
     box.appendChild(kv('Channel Manager', badge(cm.ok ? 'отвечает · ' + cm.ms + ' мс' : 'не отвечает', cm.ok ? 'ok' : 'bad')));
     var sourceBox = el('div'); box.appendChild(sourceBox);
-    var sourceNames = [['tmdb', 'TMDB'], ['youtube', 'YouTube'], ['jacred', 'JacRed'], ['kinopub', 'Кинопаб'], ['sync_hub', 'Синхронизация БД']];
+    var sourceNames = [['tmdb', 'TMDB'], ['youtube', 'YouTube'], ['jacred', 'JacRed'], ['kinopub', 'Кинопаб'], ['lift', 'LIFT'], ['cub', 'CUB'], ['collaps', 'Collaps'], ['sync_hub', 'Синхронизация БД']];
     function showSources(status, waiting) {
       sourceBox.textContent = '';
       sourceNames.forEach(function (item) {
