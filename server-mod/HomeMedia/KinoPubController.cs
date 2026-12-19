@@ -1885,10 +1885,12 @@ public class KinoPubController : BaseController
         if (!KpBrowser.ManagedCapture || HomeDb.SandboxId != null) return StatusCode(404);
         var slots = KpBrowser.CaptureSlots().Select(KpChromeBindings.Read).Where(slot => slot != null)
             .Select(slot => new { slot = slot.Slot, device = slot.Device, revision = slot.Revision,
-                state = KpBrowser.CaptureState(slot), observed = slot.Observed, max_height = slot.MaxHeight,
-                can_recover = HasChromeCredentials(slot), auto_mode = slot.AutoMode,
+                state = KpBrowser.CaptureState(slot), observed = slot.Observed, subscription_days = slot.SubscriptionDays,
+                max_height = slot.MaxHeight, can_recover = HasChromeCredentials(slot), auto_mode = slot.AutoMode,
                 has_device_credentials = slot.Device != null && KpChromeBindings.ReadCredentials(slot.Device) != null }).ToArray();
-        return Json(new { slots, sign_in = KpBrowser.CaptureSessionKey?.Length >= 32,
+        bool hasUsable = KpBrowser.HasAnyUsableSlot();
+        return Json(new { slots, has_usable_slot = hasUsable, kp_inactive = !hasUsable,
+            sign_in = KpBrowser.CaptureSessionKey?.Length >= 32,
             catalogue_sign_in = KpBrowser.CaptureCatalogueSignIn });
     }
 

@@ -49,8 +49,16 @@ public class AltsController : BaseController
     static readonly System.Threading.SemaphoreSlim animeBgGate = new(2, 2);
 
     static readonly ConcurrentDictionary<string, long> liftNegUntil = new();
+    static readonly System.Threading.SemaphoreSlim onlineProbeGate = new(1, 1);
     public static void InvalidateAnime(string media, long tmdb) => parts.TryRemove($"an:{media}:{tmdb}", out _);
     public static void InvalidateLift(string media, long tmdb) { parts.TryRemove($"lf:{media}:{tmdb}", out _); liftNegUntil.TryRemove($"lf:{media}:{tmdb}", out _); }
+    internal static void ClearPartsByPrefix(string prefix)
+    {
+        foreach (var k in parts.Keys)
+            if (k.StartsWith(prefix, StringComparison.Ordinal))
+                parts.TryRemove(k, out _);
+        if (prefix == "lf:") liftNegUntil.Clear();
+    }
 
     public static HashSet<(int s, int e)> AnimeEpisodesCached(long tmdb)
     {
@@ -415,7 +423,7 @@ public class AltsController : BaseController
 
     static Task<JObject> PartCollaps(string media, long tmdb)
     {
-        if (Profiles.Enabled && !ProfilePolicy.SourceEnabled("online"))
+        if (!ProfilePolicy.SourceEnabled("online"))
             return Task.FromResult(new JObject { ["ok"] = false, ["voices"] = new JArray(), ["seasons"] = new JArray() });
         return Part($"cl:{media}:{tmdb}", async () =>
         {
@@ -540,8 +548,8 @@ public class AltsController : BaseController
 
     static async Task<bool> CollapsAllowedForProfile(string media, long tmdb)
     {
-        if (!Profiles.Enabled) return true;
         if (!ProfilePolicy.SourceEnabled("online")) return false;
+        if (!Profiles.Enabled) return true;
         if (Profiles.Current?.Child != true) return true;
         var filtered = await ProfilePolicy.Filter(new JObject { ["results"] = new JArray(new JObject { ["id"] = tmdb, ["media_type"] = media }) }) as JObject;
         return (filtered?["results"] as JArray)?.Count > 0;
@@ -604,6 +612,83 @@ public class AltsController : BaseController
             ep = e,
             hash
         });
+    }
+
+    static object OnlineAdminStatus()
+    {
+        bool enabled = HomeDb.Get("module_online") != "0";
+        var profiles = new List<object>();
+        try
+        {
+            foreach (var p in Profiles.List().Children<JObject>())
+            {
+                bool ownFlag = (bool?)p["settings"]?["sources"]?["online"] ?? true;
+                profiles.Add(new { id = (string)p["id"], name = (string)p["name"] ?? (string)p["id"], online = ownFlag, effective = enabled && ownFlag });
+            }
+        }
+        catch { }
+        return new { enabled, profiles };
+    }
+
+    [HttpGet, AllowAnonymous, Route("home/admin/online")]
+    public ActionResult AdminOnlineGet()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.AdminWrite(Request, HttpContext)) return Json(new { error = "admin_required" }, 403);
+        return Json(OnlineAdminStatus());
+    }
+
+    [HttpPost, AllowAnonymous, Route("home/admin/online")]
+    public async Task<ActionResult> AdminOnlineSet()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.AdminWrite(Request, HttpContext)) return Json(new { error = "admin_required" }, 403);
+        JObject b;
+        try { using var sr = new System.IO.StreamReader(Request.Body); b = JObject.Parse(await sr.ReadToEndAsync()); }
+        catch { return Json(new { error = "bad_json" }, 400); }
+        if (b["enabled"] == null || b["enabled"].Type != JTokenType.Boolean)
+            return Json(new { error = "bad_enabled" }, 400);
+        HomeDb.Set("module_online", (bool)b["enabled"] ? "1" : "0");
+        ClearPartsByPrefix("cl:");
+        return Json(OnlineAdminStatus());
+    }
+
+    [HttpPost, AllowAnonymous, Route("home/admin/online/probe")]
+    public async Task<ActionResult> AdminOnlineProbe()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.AdminWrite(Request, HttpContext)) return Json(new { error = "admin_required" }, 403);
+        if (!await onlineProbeGate.WaitAsync(0)) return Json(new { error = "probe_busy" }, 429);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            using var cts = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted);
+            cts.CancelAfter(TimeSpan.FromSeconds(6));
+            const string path = "/lite/collaps?imdb_id=tt0133093&kinopoisk_id=301&title=%D0%9C%D0%B0%D1%82%D1%80%D0%B8%D1%86%D0%B0&original_title=The+Matrix&rjson=true";
+            using var resp = await collapsHttp.GetAsync(path, cts.Token);
+            int status = (int)resp.StatusCode;
+            string body = await resp.Content.ReadAsStringAsync(cts.Token);
+            sw.Stop();
+            int items = 0;
+            bool ok = false;
+            string err = null;
+            if (status == 200 && !string.IsNullOrWhiteSpace(body) && !body.TrimStart().StartsWith("<"))
+            {
+                try
+                {
+                    var j = JObject.Parse(body);
+                    if (j["data"] is JArray arr) { items = arr.Count; ok = items > 0; }
+                    else err = "empty_data";
+                }
+                catch (Exception ex) { err = ex.GetType().Name; }
+            }
+            else if (status != 200) err = "http_" + status;
+            else err = "invalid_body";
+            return Json(new { ok, status, ms = sw.ElapsedMilliseconds, items, error = err });
+        }
+        catch (OperationCanceledException) { return Json(new { ok = false, status = 0, ms = sw.ElapsedMilliseconds, items = 0, error = "timeout" }); }
+        catch (Exception ex) { return Json(new { ok = false, status = 0, ms = sw.ElapsedMilliseconds, items = 0, error = ex.GetType().Name }); }
+        finally { onlineProbeGate.Release(); }
     }
 
     // все части вместе (для «Продолжить»)

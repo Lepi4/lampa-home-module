@@ -491,7 +491,7 @@ public class ProfilesController : BaseController
             string pin=child?null:(b.Property("pin")!=null?Profiles.PinHash((string)b["pin"]):(string)old?["pin_hash"]);
             var cfg=(JObject)(b["settings"]??old?["settings"]??new JObject());
             if(cfg["sources"]!=null&&cfg["sources"] is not JObject)return J(new{error="bad_sources"},400);
-            if(cfg["sources"] is JObject sources)foreach(string key in new[]{"youtube","vk","lift"})if(sources[key]!=null&&sources[key].Type!=JTokenType.Boolean)return J(new{error="bad_source_flag"},400);
+            if(cfg["sources"] is JObject sources)foreach(string key in new[]{"youtube","vk","lift","online"})if(sources[key]!=null&&sources[key].Type!=JTokenType.Boolean)return J(new{error="bad_source_flag"},400);
             if(cfg["torrent_auto"]==null)cfg["torrent_auto"]=false;
             if(cfg["allow_subtitles_only"]==null)cfg["allow_subtitles_only"]=false;
             if(cfg["allow_subtitles_only"].Type!=JTokenType.Boolean)return J(new{error="bad_allow_subtitles_only"},400);

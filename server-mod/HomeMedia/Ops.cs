@@ -31,15 +31,230 @@ public static class Ops
     public static string LastClean = "ещё не требовалась";
     public static long LimitMb => long.TryParse(HomeDb.Get("ops_mem_mb"), out var v) && v >= 600 ? v : 1500;
 
-    public static void Start() => timer ??= new Timer(_ => Tick(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5));
+    static readonly object sysLock = new();
+    static long prevCpuTotal, prevCpuIdle;
+    static double prevProcCpuMs;
+    static long prevCpuSampleAt;
+    static double? lastCpuPct, lastProcCpuPct;
+
+    public static void Start() { SampleCpu(); timer ??= new Timer(_ => Tick(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5)); }
 
     public static void Stop() { timer?.Dispose(); timer = null; }
+
+    static long ParseKb(string line)
+    {
+        var parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length >= 2 && long.TryParse(parts[1], out long v) ? v : -1;
+    }
+
+    static long ReadLongFile(string p)
+    {
+        try
+        {
+            if (!File.Exists(p)) return -1;
+            string s = File.ReadAllText(p).Trim();
+            if (s == "max" || s.Length == 0) return -1;
+            return long.TryParse(s, out long v) ? v : -1;
+        }
+        catch { return -1; }
+    }
+
+    static void SampleCpu()
+    {
+        lock (sysLock)
+        {
+            long nowMs = Environment.TickCount64;
+            if (prevCpuSampleAt != 0 && nowMs - prevCpuSampleAt < 500) return;
+            try
+            {
+                if (File.Exists("/proc/stat"))
+                {
+                    var line = File.ReadLines("/proc/stat").FirstOrDefault(l => l.StartsWith("cpu ", StringComparison.Ordinal));
+                    if (line != null)
+                    {
+                        var nums = line.Split(' ', StringSplitOptions.RemoveEmptyEntries).Skip(1)
+                            .Select(x => long.TryParse(x, out long n) ? n : 0L).ToArray();
+                        if (nums.Length >= 4)
+                        {
+                            long total = nums.Sum();
+                            long idle = nums[3] + (nums.Length > 4 ? nums[4] : 0L);
+                            if (prevCpuSampleAt != 0 && total > prevCpuTotal)
+                            {
+                                long dt = total - prevCpuTotal;
+                                long di = idle - prevCpuIdle;
+                                lastCpuPct = Math.Round(Math.Clamp(100.0 * (dt - di) / dt, 0.0, 100.0), 1);
+                            }
+                            prevCpuTotal = total;
+                            prevCpuIdle = idle;
+                        }
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                using var p = Process.GetCurrentProcess();
+                double curProcMs = p.TotalProcessorTime.TotalMilliseconds;
+                if (prevCpuSampleAt != 0)
+                {
+                    double wallMs = nowMs - prevCpuSampleAt;
+                    int cores = Math.Max(1, Environment.ProcessorCount);
+                    if (wallMs > 0 && curProcMs >= prevProcCpuMs)
+                        lastProcCpuPct = Math.Round(Math.Clamp(100.0 * (curProcMs - prevProcCpuMs) / (wallMs * cores), 0.0, 100.0), 1);
+                }
+                prevProcCpuMs = curProcMs;
+            }
+            catch { }
+            prevCpuSampleAt = nowMs;
+        }
+    }
+
+    public static object SystemStats()
+    {
+        SampleCpu();
+        long? ramUsedMb = null, ramTotalMb = null, swapUsedMb = null, swapTotalMb = null;
+        double? ramPct = null;
+        long hostTotalBytes = 0;
+        try
+        {
+            if (File.Exists("/proc/meminfo"))
+            {
+                long memTotalKb = -1, memAvailKb = -1, swapTotalKb = -1, swapFreeKb = -1;
+                foreach (var l in File.ReadLines("/proc/meminfo"))
+                {
+                    if (l.StartsWith("MemTotal:", StringComparison.Ordinal)) memTotalKb = ParseKb(l);
+                    else if (l.StartsWith("MemAvailable:", StringComparison.Ordinal)) memAvailKb = ParseKb(l);
+                    else if (l.StartsWith("SwapTotal:", StringComparison.Ordinal)) swapTotalKb = ParseKb(l);
+                    else if (l.StartsWith("SwapFree:", StringComparison.Ordinal)) swapFreeKb = ParseKb(l);
+                }
+                if (memTotalKb > 0)
+                {
+                    hostTotalBytes = memTotalKb * 1024L;
+                    ramTotalMb = memTotalKb / 1024;
+                    if (memAvailKb >= 0) ramUsedMb = Math.Max(0, (memTotalKb - memAvailKb) / 1024);
+                }
+                if (swapTotalKb >= 0 && swapFreeKb >= 0)
+                {
+                    swapTotalMb = swapTotalKb / 1024;
+                    swapUsedMb = Math.Max(0, (swapTotalKb - swapFreeKb) / 1024);
+                }
+            }
+            // Prefer container cgroup limits when finite and smaller than host RAM
+            long cg2Max = ReadLongFile("/sys/fs/cgroup/memory.max");
+            long cg2Cur = ReadLongFile("/sys/fs/cgroup/memory.current");
+            if (cg2Cur >= 0 && cg2Max > 0 && (hostTotalBytes <= 0 || cg2Max < hostTotalBytes))
+            {
+                long inactiveFile = 0;
+                try
+                {
+                    if (File.Exists("/sys/fs/cgroup/memory.stat"))
+                        foreach (var l in File.ReadLines("/sys/fs/cgroup/memory.stat"))
+                            if (l.StartsWith("inactive_file ", StringComparison.Ordinal))
+                                { inactiveFile = ParseKb(l); break; }
+                }
+                catch { }
+                long usedBytes = Math.Max(0, cg2Cur - Math.Max(0, inactiveFile));
+                ramTotalMb = cg2Max / 1048576;
+                ramUsedMb = usedBytes / 1048576;
+            }
+            else
+            {
+                long cg1Max = ReadLongFile("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+                long cg1Cur = ReadLongFile("/sys/fs/cgroup/memory/memory.usage_in_bytes");
+                if (cg1Cur >= 0 && cg1Max > 0 && (hostTotalBytes <= 0 || cg1Max < hostTotalBytes))
+                {
+                    ramTotalMb = cg1Max / 1048576;
+                    ramUsedMb = cg1Cur / 1048576;
+                }
+            }
+            long cg2SwapMax = ReadLongFile("/sys/fs/cgroup/memory.swap.max");
+            long cg2SwapCur = ReadLongFile("/sys/fs/cgroup/memory.swap.current");
+            if (cg2SwapCur >= 0 && cg2SwapMax >= 0)
+            {
+                swapTotalMb = cg2SwapMax / 1048576;
+                swapUsedMb = cg2SwapCur / 1048576;
+            }
+            if (ramTotalMb is > 0 && ramUsedMb is >= 0)
+                ramPct = Math.Round(100.0 * ramUsedMb.Value / ramTotalMb.Value, 1);
+        }
+        catch { }
+
+        double? load1 = null, load5 = null, load15 = null;
+        try
+        {
+            if (File.Exists("/proc/loadavg"))
+            {
+                var p = File.ReadAllText("/proc/loadavg").Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                var ci = System.Globalization.CultureInfo.InvariantCulture;
+                if (p.Length >= 3)
+                {
+                    if (double.TryParse(p[0], System.Globalization.NumberStyles.Float, ci, out double l1)) load1 = Math.Round(l1, 2);
+                    if (double.TryParse(p[1], System.Globalization.NumberStyles.Float, ci, out double l5)) load5 = Math.Round(l5, 2);
+                    if (double.TryParse(p[2], System.Globalization.NumberStyles.Float, ci, out double l15)) load15 = Math.Round(l15, 2);
+                }
+            }
+        }
+        catch { }
+
+        long? osUptimeS = null;
+        try
+        {
+            if (File.Exists("/proc/uptime"))
+            {
+                var p = File.ReadAllText("/proc/uptime").Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (p.Length >= 1 && double.TryParse(p[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double up))
+                    osUptimeS = (long)up;
+            }
+        }
+        catch { }
+
+        double? diskUsedGb = null, diskTotalGb = null, diskFreeGb = null, diskPct = null;
+        try
+        {
+            var di = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(Directory.GetCurrentDirectory())) ?? Directory.GetCurrentDirectory());
+            if (di.IsReady && di.TotalSize > 0)
+            {
+                const double GB = 1073741824.0;
+                double total = di.TotalSize / GB;
+                double free = di.AvailableFreeSpace / GB;
+                double used = Math.Max(0, total - free);
+                diskTotalGb = Math.Round(total, 1);
+                diskFreeGb = Math.Round(free, 1);
+                diskUsedGb = Math.Round(used, 1);
+                diskPct = Math.Round(100.0 * used / total, 1);
+            }
+        }
+        catch { }
+
+        double? cpuPct, procCpuPct;
+        lock (sysLock) { cpuPct = lastCpuPct; procCpuPct = lastProcCpuPct; }
+        return new
+        {
+            ram_used_mb = ramUsedMb,
+            ram_total_mb = ramTotalMb,
+            ram_pct = ramPct,
+            swap_used_mb = swapUsedMb,
+            swap_total_mb = swapTotalMb,
+            cpu_pct = cpuPct,
+            proc_cpu_pct = procCpuPct,
+            cpu_cores = Environment.ProcessorCount,
+            load_1m = load1,
+            load_5m = load5,
+            load_15m = load15,
+            disk_used_gb = diskUsedGb,
+            disk_total_gb = diskTotalGb,
+            disk_free_gb = diskFreeGb,
+            disk_pct = diskPct,
+            os_uptime_s = osUptimeS
+        };
+    }
 
     public static void Tick()
     {
         try
         {
             AppUpdates.Cleanup();
+            SampleCpu();
             using var p = Process.GetCurrentProcess();
             long ws = p.WorkingSet64 / 1048576, heap = GC.GetTotalMemory(false) / 1048576;
             lock (sl)
@@ -383,7 +598,8 @@ public class OpsController : BaseController
             import_result = KpImport.Last,
             sources = AnimeCatalog.Status(),
             applog = Ops.AppLog(40),
-            host
+            host,
+            system = Ops.SystemStats()
         });
     }
 

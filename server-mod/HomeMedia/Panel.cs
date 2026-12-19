@@ -344,6 +344,135 @@ public static class CubCollections
         }
         finally { pageLock.Release(); }
     }
+
+    static readonly SemaphoreSlim testGate = new(1, 1);
+
+    public static object Status()
+    {
+        listLock.Wait();
+        try
+        {
+            pageLock.Wait();
+            try
+            {
+                var now = DateTime.UtcNow;
+                return new
+                {
+                    domain = Domain(),
+                    list_cached = listCache != null,
+                    list_count = listCache?.Count ?? 0,
+                    list_age_s = listCache != null && listAt != DateTime.MinValue ? (long?)Math.Round((now - listAt).TotalSeconds) : null,
+                    list_fail_age_s = listFailAt != DateTime.MinValue ? (long?)Math.Round((now - listFailAt).TotalSeconds) : null,
+                    pages_cached = pageCache.Count,
+                    page_fails = pageFailAt.Count
+                };
+            }
+            finally { pageLock.Release(); }
+        }
+        finally { listLock.Release(); }
+    }
+
+    public static void Clear()
+    {
+        listLock.Wait();
+        try
+        {
+            pageLock.Wait();
+            try
+            {
+                listCache = null;
+                listAt = DateTime.MinValue;
+                listFailAt = DateTime.MinValue;
+                pageCache.Clear();
+                pageFailAt.Clear();
+            }
+            finally { pageLock.Release(); }
+        }
+        finally { listLock.Release(); }
+    }
+
+    static async Task<(bool ok, int status, bool cfRay, long ms, int count, string firstId, string error)> ProbeCubUrlAsync(string url, string proxy, System.Threading.CancellationToken ct)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            using var handler = new SocketsHttpHandler
+            {
+                Proxy = NetworkProxy.Web(proxy),
+                UseProxy = !string.IsNullOrWhiteSpace(proxy),
+                AllowAutoRedirect = false,
+                ConnectTimeout = TimeSpan.FromSeconds(6)
+            };
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.TryAddWithoutValidation("User-Agent", "HomeMedia/1.0");
+            req.Headers.TryAddWithoutValidation("Accept", "application/json");
+            using var resp = await client.SendAsync(req, ct);
+            int code = (int)resp.StatusCode;
+            bool cfRay = resp.Headers.Contains("cf-ray");
+            string body = await resp.Content.ReadAsStringAsync(ct);
+            sw.Stop();
+            if (code != 200 || string.IsNullOrWhiteSpace(body) || body.TrimStart().StartsWith("<"))
+                return (false, code, cfRay, sw.ElapsedMilliseconds, 0, null, code == 403 && cfRay ? "cloudflare_403" : "http_" + code);
+            var j = JObject.Parse(body);
+            var arr = j["results"] as JArray;
+            int cnt = arr?.Count ?? 0;
+            string fid = null;
+            if (cnt > 0 && arr[0] is JObject first) fid = first["id"]?.ToString();
+            return (arr != null && cnt > 0, code, cfRay, sw.ElapsedMilliseconds, cnt, fid, arr == null ? "bad_json" : null);
+        }
+        catch (OperationCanceledException) { return (false, 0, false, sw.ElapsedMilliseconds, 0, null, "timeout"); }
+        catch (Exception ex) { return (false, 0, false, sw.ElapsedMilliseconds, 0, null, ex.GetType().Name); }
+    }
+
+    public static async Task<(bool busy, object result)> TestAsync(System.Threading.CancellationToken ct)
+    {
+        if (!await testGate.WaitAsync(0, ct)) return (true, null);
+        try
+        {
+            string dom = Domain();
+            string proxy = ProxyUrl();
+            string listUrl = $"https://{dom}/api/collections/list?category=new";
+            var l = await ProbeCubUrlAsync(listUrl, proxy, ct);
+            string firstId = l.firstId;
+            if (string.IsNullOrEmpty(firstId))
+            {
+                listLock.Wait();
+                try
+                {
+                    if (listCache != null && listCache.Count > 0 && listCache[0] is JObject c0)
+                        firstId = c0["id"]?.ToString();
+                }
+                finally { listLock.Release(); }
+            }
+            bool itemsOk = false, skipped = true;
+            string itemsUrl = null, itemsErr = null;
+            int itemsStatus = 0, itemsCount = 0;
+            bool itemsCf = false;
+            long itemsMs = 0;
+            if (!string.IsNullOrEmpty(firstId) && long.TryParse(firstId, out long fid) && fid > 0)
+            {
+                skipped = false;
+                itemsUrl = $"https://tmdb.{dom}/collections/{fid}?page=1&email=";
+                var it = await ProbeCubUrlAsync(itemsUrl, proxy, ct);
+                itemsOk = it.ok;
+                itemsStatus = it.status;
+                itemsCf = it.cfRay;
+                itemsMs = it.ms;
+                itemsCount = it.count;
+                itemsErr = it.error;
+            }
+            return (false, new
+            {
+                ok = l.ok && itemsOk,
+                domain = dom,
+                proxy_used = !string.IsNullOrWhiteSpace(proxy),
+                list = new { url = listUrl, ok = l.ok, status = l.status, cf_ray = l.cfRay, ms = l.ms, count = l.count, first_id = firstId, error = l.error },
+                items = new { url = itemsUrl, ok = itemsOk, status = itemsStatus, cf_ray = itemsCf, ms = itemsMs, count = itemsCount, skipped, error = itemsErr }
+            });
+        }
+        finally { testGate.Release(); }
+    }
 }
 
 [ProfileResult]
@@ -719,7 +848,24 @@ public class PanelController : BaseController
         {
             using var c = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(5) };
             string v = await c.GetStringAsync(cur + "/echo");
-            return Json(new { url = cur, ok = true, version = v });
+            int? torrentsCount = null, activeTorrents = null;
+            try
+            {
+                using var tsCts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(3));
+                using var content = new System.Net.Http.StringContent("{\"action\":\"list\"}", System.Text.Encoding.UTF8, "application/json");
+                using var tr = await c.PostAsync(cur + "/torrents", content, tsCts.Token);
+                if ((int)tr.StatusCode == 200)
+                {
+                    string raw = await tr.Content.ReadAsStringAsync(tsCts.Token);
+                    if (JToken.Parse(raw) is JArray arr)
+                    {
+                        torrentsCount = arr.Count;
+                        activeTorrents = arr.Children<JObject>().Count(t => (int?)t["stat"] is 2 or 3);
+                    }
+                }
+            }
+            catch { }
+            return Json(new { url = cur, ok = true, version = v, torrents_count = torrentsCount, active_torrents = activeTorrents });
         }
         catch (Exception ex) { return Json(new { url = cur, ok = false, error = ex.GetType().Name }); }
     }
@@ -795,6 +941,65 @@ public class PanelController : BaseController
             return new ContentResult { Content = "{\"results\":[],\"error\":\"collections_unavailable\"}", ContentType = "application/json; charset=utf-8", StatusCode = 503 };
         }
         return Json(new { results = list });
+    }
+
+    [HttpGet, AllowAnonymous, Route("home/admin/cub")]
+    public ActionResult AdminCubGet()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.AdminWrite(Request, HttpContext)) return Json(new { error = "admin_required" }, 403);
+        return Json(CubCollections.Status());
+    }
+
+    [HttpPost, AllowAnonymous, Route("home/admin/cub/test")]
+    public async Task<ActionResult> AdminCubTest()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.AdminWrite(Request, HttpContext)) return Json(new { error = "admin_required" }, 403);
+        var (busy, result) = await CubCollections.TestAsync(HttpContext.RequestAborted);
+        if (busy) return Json(new { error = "probe_busy" }, 429);
+        return Json(result);
+    }
+
+    [HttpPost, AllowAnonymous, Route("home/admin/cub/clear")]
+    public ActionResult AdminCubClear()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.AdminWrite(Request, HttpContext)) return Json(new { error = "admin_required" }, 403);
+        CubCollections.Clear();
+        return Json(CubCollections.Status());
+    }
+
+    [HttpGet, AllowAnonymous, Route("home/admin/availability")]
+    public ActionResult AdminAvailabilityGet()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.AdminWrite(Request, HttpContext)) return Json(new { error = "admin_required" }, 403);
+        return Json(Availability.Stats());
+    }
+
+    [HttpPost, AllowAnonymous, Route("home/admin/availability")]
+    public async Task<ActionResult> AdminAvailabilitySet()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.AdminWrite(Request, HttpContext)) return Json(new { error = "admin_required" }, 403);
+        JObject b;
+        try { using var sr = new StreamReader(Request.Body); b = JObject.Parse(await sr.ReadToEndAsync()); }
+        catch { return Json(new { error = "bad_json" }, 400); }
+        if (b["strict"] == null || b["strict"].Type != JTokenType.Boolean)
+            return Json(new { error = "bad_strict" }, 400);
+        HomeDb.Set("availability_strict", (bool)b["strict"] ? "1" : "0");
+        KinoPubCardsController.InvalidateStripsDebounced();
+        return Json(Availability.Stats());
+    }
+
+    [HttpPost, AllowAnonymous, Route("home/admin/availability/clear")]
+    public ActionResult AdminAvailabilityClear()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.AdminWrite(Request, HttpContext)) return Json(new { error = "admin_required" }, 403);
+        Availability.Clear();
+        return Json(Availability.Stats());
     }
 
     // состав главного экрана оболочки: ряды (порядок и адреса данных), переключаемые ряды по настройкам устройства

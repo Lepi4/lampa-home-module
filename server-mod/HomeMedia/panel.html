@@ -74,7 +74,31 @@
   .pick-card h3 { margin: 0; font-size: 16px; }
   .pick-list { display: grid; gap: 6px; }
   .pick-list button { text-align: left; }
-  @media (max-width: 560px) { .row .k { min-width: 100%; } }
+  .tabs { display: flex; gap: 6px; padding: 8px max(16px, 4vw); border-bottom: 1px solid var(--line); background: var(--bg); position: sticky; top: 69px; z-index: 4; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .tab-btn { flex: 0 0 auto; min-height: 32px; padding: 5px 12px; font-size: 13.5px; border-radius: 999px; background: var(--card); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .tab-btn.active { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+  .tab-panel { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); grid-column: 1 / -1; align-items: start; }
+  main { padding: 14px max(16px, 4vw) 60px; display: block; max-width: 1500px; margin: 0 auto; }
+  section { padding: 14px 16px; }
+  section.wide { grid-column: 1 / -1; }
+  details.fold { border-top: 1px solid var(--line); padding: 6px 0; }
+  details.fold:first-of-type { border-top: 0; }
+  details.fold > summary { cursor: pointer; font-weight: 600; font-size: 14px; padding: 4px 0; list-style: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  details.fold > summary::-webkit-details-marker { display: none; }
+  details.fold > summary::before { content: "▸"; color: var(--muted); font-size: 12px; width: 12px; display: inline-block; }
+  details.fold[open] > summary::before { content: "▾"; }
+  .bar { height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; margin-top: 6px; }
+  .bar > i { display: block; height: 100%; background: var(--ok); }
+  .bar > i.warn { background: var(--warn); }
+  .bar > i.bad { background: var(--bad); }
+  .banner { padding: 9px 12px; border-radius: 10px; font-size: 13.5px; margin-bottom: 10px; background: var(--chip); border: 1px solid var(--line); }
+  .banner.bad { border-color: var(--bad); color: var(--bad); }
+  .banner.warn { border-color: var(--warn); color: var(--warn); }
+  .row-ord { display: flex; align-items: center; gap: 8px; padding: 5px 0; border-top: 1px solid var(--line); }
+  .row-ord:first-of-type { border-top: 0; }
+  .row-ord label { flex: 1; display: flex; align-items: center; gap: 8px; cursor: pointer; }
+  .row-ord button { min-height: 28px; padding: 2px 8px; }
+  @media (max-width: 560px) { .row .k { min-width: 100%; } .tabs { top: 64px; } }
 </style>
 </head>
 <body>
@@ -83,6 +107,7 @@
   <a href="/profiles?next=/home" style="margin:8px">Профили и вход</a>
   <button id="refresh">Обновить</button>
 </header>
+<nav class="tabs" id="tabs" role="tablist" aria-label="Разделы панели"></nav>
 <main id="main"></main>
 <div class="toast" id="toast"></div>
 
@@ -287,30 +312,43 @@
     });
   }
 
-  function renderDevices(box, list) {
+  function renderDevices(box, list, apkBox) {
     box.appendChild(el('p', { class: 'muted', style: 'margin:0 0 8px;font-size:13px', text: 'Кто смотрит и возрастной ценз задаются в блоке «Зрители». Здесь «Профиль Кинопаба» выбирает только качество картинки на этой приставке.' }));
     if (!list.length) box.appendChild(el('p', { class: 'muted', text: 'Устройства появятся здесь после первого запуска Lampa Home с новой версией плагина.' }));
-    api('/home/app-updates/latest').then(function (r) {
-      if (!document.body.contains(box) || !r.ok || !r.json || !r.json.version_code) return;
-      box.insertBefore(el('p', { class: 'muted', text: 'Актуальный APK на сервере: ' + r.json.version_name + ' / ' + r.json.version_code }), box.firstChild.nextSibling);
-    }).catch(function () {});
+    var devNodes = [];
+    function verStatus(devVer, latest) {
+      if (!devVer || !latest || !latest.version_code) return null;
+      var s = String(devVer).trim();
+      var codeMatch = s.match(/\((\d+)\)/);
+      var code = codeMatch ? parseInt(codeMatch[1], 10) : (/^\d+$/.test(s) ? parseInt(s, 10) : 0);
+      if (code > 0) return code >= latest.version_code ? 'ok' : 'warn';
+      if (latest.version_name && s.indexOf(String(latest.version_name)) >= 0) return 'ok';
+      return 'warn';
+    }
     list.forEach(function (d) {
-      var head = el('div', { class: 'head' }, el('b', { text: d.name || d.id }), el('span', { class: 'muted', text: d.id }), badge('был ' + ago(d.seen), Date.now() - d.seen < 180000 ? 'ok' : ''));
-      if (d.custom_name && d.model) head.appendChild(el('span', { class: 'muted', text: d.model }));
-      if (d.version) head.appendChild(el('span', { class: 'muted', text: 'сборка ' + d.version }));
-      head.appendChild(el('button', { text: 'Переименовать', onclick: function () {
-        var name = prompt('Имя устройства (до 80 символов). Пустое поле вернёт название модели:', d.custom_name || d.name || '');
-        if (name === null) return;
-        name = name.trim();
-        if (name.length > 80 || /[\u0000-\u001f\u007f-\u009f]/.test(name)) { toast('Имя: до 80 символов, без управляющих знаков'); return; }
-        api('/home/dev/rename?dev=' + encodeURIComponent(d.id) + '&name=' + encodeURIComponent(name), { method: 'POST' })
-          .then(function (r) { toast(r.ok && r.json && r.json.ok ? 'Имя сохранено' : 'Не удалось сохранить имя'); if (r.ok && r.json && r.json.ok) load(); })
-          .catch(function () { toast('Нет связи с сервером'); });
-      } }));
-      head.appendChild(el('button', { class: 'danger', text: 'Забыть', onclick: function () {
-        if (!confirm('Убрать устройство из списка? Оно появится снова при следующем запуске.')) return;
-        api('/home/dev/forget?dev=' + encodeURIComponent(d.id)).then(function () { toast('Убрано'); load(); });
-      } }));
+      var sum = el('summary', {},
+        el('b', { text: d.name || d.id }),
+        el('span', { class: 'muted', text: d.id }),
+        badge('был ' + ago(d.seen), Date.now() - d.seen < 180000 ? 'ok' : ''));
+      if (d.custom_name && d.model) sum.appendChild(el('span', { class: 'muted', text: d.model }));
+      var verSlot = el('span');
+      if (d.version) verSlot.appendChild(el('span', { class: 'muted', text: 'сборка ' + d.version }));
+      sum.appendChild(verSlot);
+      devNodes.push({ d: d, slot: verSlot });
+      var actions = el('div', { class: 'row' },
+        el('button', { text: 'Переименовать', onclick: function () {
+          var name = prompt('Имя устройства (до 80 символов). Пустое поле вернёт название модели:', d.custom_name || d.name || '');
+          if (name === null) return;
+          name = name.trim();
+          if (name.length > 80 || /[\u0000-\u001f\u007f-\u009f]/.test(name)) { toast('Имя: до 80 символов, без управляющих знаков'); return; }
+          api('/home/dev/rename?dev=' + encodeURIComponent(d.id) + '&name=' + encodeURIComponent(name), { method: 'POST' })
+            .then(function (r) { toast(r.ok && r.json && r.json.ok ? 'Имя сохранено' : 'Не удалось сохранить имя'); if (r.ok && r.json && r.json.ok) load(); })
+            .catch(function () { toast('Нет связи с сервером'); });
+        } }),
+        el('button', { class: 'danger', text: 'Забыть', onclick: function () {
+          if (!confirm('Убрать устройство из списка? Оно появится снова при следующем запуске.')) return;
+          api('/home/dev/forget?dev=' + encodeURIComponent(d.id)).then(function () { toast('Убрано'); load(); });
+        } }));
       var opts = el('div', { class: 'opts' });
       SETTINGS.forEach(function (s) {
         var sel = el('select');
@@ -328,7 +366,45 @@
         });
         opts.appendChild(el('label', {}, s.n, sel));
       });
-      box.appendChild(el('div', { class: 'dev' }, head, opts));
+      box.appendChild(el('details', { class: 'fold' }, sum, actions, opts));
+    });
+    api('/home/app-updates/latest').then(function (r) {
+      if (!document.body.contains(box)) return;
+      var latest = r.ok && r.json && r.json.version_code ? r.json : null;
+      if (apkBox && document.body.contains(apkBox)) {
+        apkBox.textContent = '';
+        apkBox.appendChild(el('h2', {}, 'Релиз APK', el('span', { class: 'tag', text: 'обновления приставок' })));
+        if (!latest || latest.available === false) {
+          apkBox.appendChild(el('p', { class: 'muted', text: 'Актуальный APK на сервере не опубликован.' }));
+        } else {
+          var g = el('div', { class: 'grid4' });
+          [['Версия', (latest.version_name || '—') + ' (' + latest.version_code + ')'],
+            ['Размер', latest.bytes ? fmtBytes(latest.bytes) : '—'],
+            ['Файл', latest.file || '—']].forEach(function (p) {
+            g.appendChild(el('div', { class: 'stat' }, el('b', { style: 'font-size:15px;overflow-wrap:anywhere', text: p[1] }), el('span', { text: p[0] })));
+          });
+          apkBox.appendChild(g);
+          if (latest.sha256) {
+            var sha = String(latest.sha256);
+            apkBox.appendChild(kv('SHA-256', el('span', { style: 'font:12px ui-monospace,Consolas,monospace', title: sha, text: sha.length > 16 ? sha.slice(0, 16) + '…' : sha })));
+          }
+          if (latest.file) apkBox.appendChild(el('div', { class: 'row' }, el('a', { href: BASE + '/home/app-updates/apk/' + encodeURIComponent(latest.file), text: 'Скачать ' + latest.file })));
+        }
+      } else if (latest) {
+        box.insertBefore(el('p', { class: 'muted', text: 'Актуальный APK на сервере: ' + latest.version_name + ' / ' + latest.version_code }), box.firstChild.nextSibling);
+      }
+      if (latest) {
+        devNodes.forEach(function (n) {
+          var st = verStatus(n.d.version, latest);
+          if (st) n.slot.appendChild(el('span', { text: ' ' })), n.slot.appendChild(badge(st === 'ok' ? 'актуальная' : 'устарела', st));
+        });
+      }
+    }).catch(function () {
+      if (apkBox && document.body.contains(apkBox)) {
+        apkBox.textContent = '';
+        apkBox.appendChild(el('h2', {}, 'Релиз APK', el('span', { class: 'tag', text: 'обновления приставок' })));
+        apkBox.appendChild(el('p', { class: 'muted', text: 'Не удалось загрузить информацию о релизе APK.' }));
+      }
     });
   }
 
@@ -347,6 +423,9 @@
         return;
       }
       var slots = (r.json && r.json.slots) || [];
+      if (slots.length > 0 && r.json.kp_inactive) {
+        box.appendChild(el('div', { class: 'banner bad', text: 'Кинопаб неактивен: нет ни одного активного слота. Фоновый опрос и автологин приостановлены.' }));
+      }
       var states = { active: 'Сессия подтверждена', login_required: 'Кинопаб не активирован',
         unavailable: 'Кинопаб недоступен', unknown: 'Сессия требует проверки' };
       if (r.json.catalogue_sign_in) {
@@ -415,9 +494,14 @@
           });
           actions.appendChild(quality);
         }
-        var slotBox = el('div', { class: 'dev' }, el('strong', { text: slot.slot }),
-          el('div', { class: 'muted', text: slot.device ? states[slot.state] || states.unknown : 'Без привязки' }),
-          actions);
+        var slotMeta = el('div', { class: 'muted', style: 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 6px' },
+          el('span', { text: slot.device ? states[slot.state] || states.unknown : 'Без привязки' }));
+        if (slot.observed > 0) slotMeta.appendChild(el('span', { text: '· проверка ' + ago(slot.observed) }));
+        if (slot.subscription_days != null) {
+          var sdays = Number(slot.subscription_days);
+          slotMeta.appendChild(badge('подписка: ' + sdays + ' дн', sdays <= 0 ? 'bad' : sdays <= 7 ? 'warn' : 'ok'));
+        }
+        var slotBox = el('div', { class: 'dev' }, el('strong', { text: slot.slot }), slotMeta, actions);
         if (r.json.sign_in && slot.device) {
           var autoModeChk = el('input', { type: 'checkbox' });
           autoModeChk.checked = slot.auto_mode !== false;
@@ -960,6 +1044,15 @@
   // ------------------------------------------------------------------ ТВ
   function renderTv(box, st, cfg) {
     box.appendChild(kv('Channel Manager', el('span', {}, badge(st && st.ok ? 'доступен' : 'нет связи', st && st.ok ? 'ok' : 'bad'), ' ', st && st.ok ? (st.channels + ' каналов · программа для ' + st.epg_channels) : (st && st.error) || '')));
+    if (st && st.enable) {
+      var epgInfo = [];
+      if (st.epg_bytes != null) epgInfo.push('размер: ' + fmtBytes(st.epg_bytes));
+      if (st.epg_age_min != null) epgInfo.push('возраст: ' + st.epg_age_min + ' мин');
+      if (st.epg_timer_hours != null || st.epg_lazy_min != null) epgInfo.push('обновление: ' + (st.epg_timer_hours || 6) + ' ч / lazy ' + (st.epg_lazy_min || 30) + ' мин');
+      if (st.epg_loading) epgInfo.push('загружается…');
+      if (st.epg_error) epgInfo.push('ошибка: ' + st.epg_error);
+      if (epgInfo.length) box.appendChild(kv('EPG / XMLTV', el('span', { class: 'muted', text: epgInfo.join(' · ') })));
+    }
     var url = el('input', { type: 'text', value: (cfg && cfg.url) || '', placeholder: 'http://адрес:3002' });
     box.appendChild(el('div', { class: 'row' }, url, el('button', { text: 'Сохранить адрес', onclick: function () {
       api('/tv/config/set?url=' + encodeURIComponent(url.value.trim())).then(function (r) { toast(r.json && r.json.ok ? 'Подключено: ' + r.json.channels + ' каналов' : 'Не удалось подключиться'); load(); });
@@ -1040,8 +1133,44 @@
     var pl = document.createElementNS(NS, 'polyline'); pl.setAttribute('points', pts); pl.setAttribute('fill', 'none'); pl.setAttribute('stroke', 'currentColor'); pl.setAttribute('stroke-width', '2');
     svg.appendChild(pl); return svg;
   }
+  function resBar(pct) {
+    var b = el('div', { class: 'bar' });
+    var i = el('i', { class: pct == null ? '' : pct >= 85 ? 'bad' : pct >= 70 ? 'warn' : '' });
+    i.style.width = (pct == null ? 0 : Math.min(100, Math.max(0, pct))) + '%';
+    b.appendChild(i);
+    return b;
+  }
   function renderOps(box, o) {
     if (!o || (!o.version && !o.uptime_s)) { box.appendChild(el('p', { class: 'muted', text: 'Нет данных' })); return; }
+    var sys = o.system;
+    if (sys) {
+      var sg = el('div', { class: 'grid4', style: 'margin-bottom:10px' });
+      var ramStat = el('div', { class: 'stat' },
+        el('b', { text: sys.ram_used_mb != null && sys.ram_total_mb != null ? sys.ram_used_mb + ' / ' + sys.ram_total_mb + ' МБ' : '—' }),
+        el('span', { text: 'RAM контейнера' + (sys.ram_pct != null ? ' · ' + sys.ram_pct + '%' : '') }),
+        resBar(sys.ram_pct));
+      var swapPct = sys.swap_total_mb > 0 && sys.swap_used_mb != null ? Math.round(1000 * sys.swap_used_mb / sys.swap_total_mb) / 10 : null;
+      var swapStat = el('div', { class: 'stat' },
+        el('b', { text: sys.swap_total_mb > 0 ? sys.swap_used_mb + ' / ' + sys.swap_total_mb + ' МБ' : 'нет swap' }),
+        el('span', { text: 'Swap' + (swapPct != null ? ' · ' + swapPct + '%' : '') }),
+        resBar(swapPct));
+      var cpuStat = el('div', { class: 'stat' },
+        el('b', { text: sys.cpu_pct != null ? sys.cpu_pct + '%' : '—' }),
+        el('span', { text: 'CPU' + (sys.proc_cpu_pct != null ? ' · Lampac ' + sys.proc_cpu_pct + '%' : '') + (sys.cpu_cores ? ' · ' + sys.cpu_cores + ' яд.' : '') }),
+        resBar(sys.cpu_pct));
+      var diskStat = el('div', { class: 'stat' },
+        el('b', { text: sys.disk_used_gb != null && sys.disk_total_gb != null ? sys.disk_used_gb + ' / ' + sys.disk_total_gb + ' ГБ' : '—' }),
+        el('span', { text: 'Диск' + (sys.disk_free_gb != null ? ' · своб. ' + sys.disk_free_gb + ' ГБ' : '') }),
+        resBar(sys.disk_pct));
+      sg.appendChild(ramStat); sg.appendChild(swapStat); sg.appendChild(cpuStat); sg.appendChild(diskStat);
+      box.appendChild(sg);
+      if (sys.load_1m != null || sys.os_uptime_s != null) {
+        var metaParts = [];
+        if (sys.load_1m != null) metaParts.push('Load: ' + sys.load_1m + ' / ' + (sys.load_5m != null ? sys.load_5m : '—') + ' / ' + (sys.load_15m != null ? sys.load_15m : '—'));
+        if (sys.os_uptime_s != null) metaParts.push('ОС работает: ' + fmtUp(sys.os_uptime_s));
+        box.appendChild(el('p', { class: 'muted', style: 'margin:0 0 8px;font-size:12.5px', text: metaParts.join(' · ') }));
+      }
+    }
     var g = el('div', { class: 'grid4' });
     [['Работает', fmtUp(o.uptime_s)], ['Память процесса', o.mem_mb + ' МБ'], ['Порог очистки', o.limit_mb + ' МБ'], ['База', fmtBytes(o.db_bytes)], ['Кеш', fmtBytes(o.cache_bytes)]]
       .forEach(function (p) { g.appendChild(el('div', { class: 'stat' }, el('b', { text: p[1] }), el('span', { text: p[0] }))); });
@@ -1174,6 +1303,21 @@
       return body;
     }
     function setBusy(value) { busy = value; controls.forEach(function (button) { button.disabled = value; }); if (rollback) rollback.disabled = value || !state.can_rollback; }
+    function testOne(service) {
+      var body = snapshot(service); body.service = service;
+      var st = fields[service].status;
+      st.textContent = 'Проверяю без сохранения…';
+      return post('/home/admin/proxy/test', body).then(function (r) {
+        if (!r.ok || !r.json) { st.textContent = error(r); return; }
+        var j = r.json;
+        var label = j.ok ? 'OK' : (j.status === 403 && service === 'cub' ? 'CF 403' : (j.status ? 'HTTP ' + j.status : (service === 'kinopub' ? 'Инфо' : 'Ошибка')));
+        var cls = j.ok ? 'ok' : (j.status === 403 ? 'warn' : (service === 'kinopub' && !j.status ? 'warn' : 'bad'));
+        var msText = j.milliseconds != null ? ' ' + j.milliseconds + ' мс · ' : ' ';
+        st.textContent = '';
+        st.appendChild(el('span', { class: 'badge ' + cls, text: label }));
+        st.appendChild(el('span', { text: msText + (j.message || error(r)) }));
+      }).catch(function () { st.textContent = 'Нет связи с сервером.'; });
+    }
     Object.keys(names).forEach(function (service) {
       var box = targets[service]; if (!box) return; box.textContent = '';
       if (!state || !state.routes) { box.appendChild(el('p', { class: 'muted', text: 'Настройка прокси доступна администратору.' })); return; }
@@ -1185,13 +1329,14 @@
       var password = el('input', { type: 'password', autocomplete: 'new-password', 'aria-label': 'Пароль прокси ' + names[service] });
       var clear = el('input', { type: 'checkbox' });
       var status = el('p', { class: 'muted', role: 'status', 'aria-live': 'polite' });
-      fields[service] = { address: address, username: username, password: password, clear: clear };
+      fields[service] = { address: address, username: username, password: password, clear: clear, status: status };
       fill(service);
+      if (service === 'kinopub' && state.browser_route_error) status.textContent = 'Браузерный маршрут: ' + state.browser_route_error;
+      else if (service === 'kinopub' && state.browser_route_ok) status.textContent = 'Браузерный маршрут: работает';
       var direct = el('button', { text: 'Без прокси', onclick: function () { if (!busy) { address.value = 'Без прокси'; status.textContent = ''; } } });
       var test = el('button', { text: 'Проверить', onclick: function () {
-        var body = snapshot(service); body.service = service; setBusy(true); status.textContent = 'Проверяю без сохранения…';
-        post('/home/admin/proxy/test', body).then(function (r) { status.textContent = r.ok && r.json ? r.json.message || error(r) : error(r); })
-          .catch(function () { status.textContent = 'Нет связи с сервером.'; }).then(function () { setBusy(false); });
+        setBusy(true);
+        testOne(service).then(function () { setBusy(false); });
       } });
       var save = el('button', { class: 'primary', text: 'Сохранить', onclick: function () {
         var body = snapshot(service); setBusy(true); status.textContent = 'Сохраняю…';
@@ -1206,6 +1351,19 @@
       controls.push(direct, test, save);
     });
     if (!state || !state.routes) return;
+    if (targets.toolbar) {
+      targets.toolbar.textContent = '';
+      var checkAll = el('button', { text: 'Проверить все', onclick: function () {
+        if (busy) return;
+        setBusy(true);
+        var queue = Object.keys(names).filter(function (s) { return !!fields[s]; });
+        var chain = Promise.resolve();
+        queue.forEach(function (s) { chain = chain.then(function () { return testOne(s); }); });
+        chain.then(function () { setBusy(false); });
+      } });
+      targets.toolbar.appendChild(checkAll);
+      controls.push(checkAll);
+    }
     var rollback = el('button', { text: 'Вернуть предыдущие настройки прокси', onclick: function () {
       if (!state.can_rollback || !confirm('Вернуть предыдущие настройки прокси для всех сервисов?')) return;
       setBusy(true);
@@ -1412,7 +1570,13 @@
       } }),
       el('button', { text: 'Проверить', style: 'margin-left:.4em', onclick: function () {
         res.textContent = 'проверяю…';
-        api('/home/torrserver?test=true').then(function (r) { var j = r.json || {}; res.textContent = j.ok ? 'доступен: ' + String(j.version || '').slice(0, 40) : 'не отвечает (' + (j.error || '') + ')'; });
+        api('/home/torrserver?test=true').then(function (r) {
+          var j = r.json || {};
+          if (!j.ok) { res.textContent = 'не отвечает (' + (j.error || '') + ')'; return; }
+          var extra = '';
+          if (j.torrents_count != null) extra = ' · раздач: ' + j.torrents_count + (j.active_torrents != null ? ' (активных: ' + j.active_torrents + ')' : '');
+          res.textContent = 'доступен: ' + String(j.version || '').slice(0, 40) + extra;
+        });
       } }), res));
     box.appendChild(el('div', { class: 'sub', style: 'margin-top:1em', text: 'Скорость интернет-канала сервера (Мбит/с). Используется для цветных подсказок в списке торрентов (0 — отключить).' }));
     var spInp = el('input', { type: 'number', min: '0', max: '10000', value: String((ch && ch.speed_mbps) || 0), style: 'width:8em;margin-right:.5em', placeholder: '0' });
@@ -1428,6 +1592,172 @@
             else toast('Ошибка сохранения (' + r.status + ')');
           });
       } }), spMsg));
+  }
+
+  // ------------------------------------------------------------------ LIFT, OnlineRUS (Collaps), CUB & Availability, порядок рядов
+  var ROW_TITLES = {
+    continue: 'Продолжить просмотр', history: 'История', watching: 'Смотрю', watching_anime: 'Смотрю аниме',
+    watching_cartoons: 'Смотрю мультфильмы', my_movies: 'Мои фильмы', my_cartoons: 'Мои мультфильмы',
+    new_movie: 'Новинки кино', new_serial: 'Новинки сериалов', top_new: 'Лучшие новинки',
+    collections: 'Подборки', anime: 'Аниме', ru_serial: 'Отечественные сериалы', ru_movie: 'Отечественные фильмы',
+    new_cartoon: 'Новые мультфильмы', new_cartoon_series: 'Новые мультсериалы', youtube: 'YouTube', vk: 'VK'
+  };
+
+  function renderLift(box) {
+    var body = el('div'); box.appendChild(body);
+    body.appendChild(el('p', { class: 'muted', text: 'Загрузка статуса LIFT…' }));
+    function draw(d) {
+      body.textContent = '';
+      if (!d) { body.appendChild(el('p', { class: 'muted', text: 'Статус LIFT недоступен (нужен вход администратора).' })); return; }
+      body.appendChild(kv('Ключ API', badge(d.configured ? 'настроен' : 'не задан (LIFT_API_BASIC_B64)', d.configured ? 'ok' : 'warn')));
+      var tog = el('input', { type: 'checkbox' }); tog.checked = !!d.enabled;
+      tog.addEventListener('change', function () {
+        var val = tog.checked; tog.disabled = true;
+        api('/home/admin/lift', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: val }) })
+          .then(function (r) { if (r.ok && r.json) { draw(r.json); toast(val ? 'LIFT включён' : 'LIFT выключен'); } else { tog.checked = !val; toast('Ошибка переключения'); } })
+          .catch(function () { tog.checked = !val; toast('Нет связи с сервером'); })
+          .finally(function () { tog.disabled = false; });
+      });
+      body.appendChild(kv('Глобальный модуль', el('label', {}, tog, ' ', badge(d.enabled ? 'включён' : 'выключен', d.enabled ? 'ok' : 'warn'))));
+      body.appendChild(kv('Только в LIFT / совпадений', el('span', { text: String(d.lift_only_count || 0) + ' / ' + String(d.matched_refs_count || 0) })));
+      body.appendChild(kv('Профили с LIFT', el('span', { text: (d.profiles_enabled || []).join(', ') || 'нет' })));
+      var n = d.novelty;
+      if (n) {
+        var parts = [];
+        if (n.at) parts.push('обновл. ' + ago(n.at));
+        if (n.found != null) parts.push('найдено: ' + n.found);
+        if (n.errors) parts.push('ошибок: ' + n.errors);
+        if (n.backoff_until && n.backoff_until > Date.now()) parts.push('пауза до ' + new Date(n.backoff_until).toLocaleTimeString('ru'));
+        body.appendChild(kv('Обновление новинок', el('span', { text: parts.join(' · ') || '—' })));
+        if (n.last_error) body.appendChild(kv('Последняя ошибка', el('span', { class: 'muted', text: String(n.last_error).slice(0, 140) })));
+      }
+    }
+    api('/home/admin/lift').then(function (r) { if (document.body.contains(body)) draw(r.ok ? r.json : null); })
+      .catch(function () { if (document.body.contains(body)) draw(null); });
+  }
+
+  function renderOnline(box) {
+    var body = el('div'); box.appendChild(body);
+    body.appendChild(el('p', { class: 'muted', text: 'Загрузка статуса OnlineRUS (Collaps)…' }));
+    function draw(d, probeMsg) {
+      body.textContent = '';
+      if (!d) { body.appendChild(el('p', { class: 'muted', text: 'Статус онлайн-источника недоступен.' })); return; }
+      var tog = el('input', { type: 'checkbox' }); tog.checked = !!d.enabled;
+      tog.addEventListener('change', function () {
+        var val = tog.checked; tog.disabled = true;
+        api('/home/admin/online', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: val }) })
+          .then(function (r) { if (r.ok && r.json) { draw(r.json); toast(val ? 'OnlineRUS включён' : 'OnlineRUS выключен'); } else { tog.checked = !val; toast('Ошибка переключения'); } })
+          .catch(function () { tog.checked = !val; toast('Нет связи с сервером'); })
+          .finally(function () { tog.disabled = false; });
+      });
+      body.appendChild(kv('Collaps / OnlineRUS', el('label', {}, tog, ' ', badge(d.enabled ? 'включён' : 'выключен', d.enabled ? 'ok' : 'bad'))));
+      var profs = d.profiles || [];
+      if (profs.length) {
+        var pText = profs.map(function (p) { return (p.name || p.id) + ': ' + (p.online ? (p.effective ? 'вкл' : 'выкл глобально') : 'выкл'); }).join(' · ');
+        body.appendChild(kv('По профилям', el('span', { class: 'muted', text: pText })));
+      }
+      var status = el('span', { class: 'muted', text: probeMsg || '' });
+      var probeBtn = el('button', { text: 'Проверить Collaps', onclick: function () {
+        probeBtn.disabled = true; status.textContent = 'Проверяю /lite/collaps…';
+        api('/home/admin/online/probe', { method: 'POST' }).then(function (r) {
+          var j = r.json || {};
+          status.textContent = r.status === 429 ? 'Проверка уже идёт…' : (j.ok ? 'OK · ' + j.ms + ' мс · результатов: ' + j.items : 'Ошибка · ' + (j.error || r.status) + (j.ms ? ' (' + j.ms + ' мс)' : ''));
+        }).catch(function () { status.textContent = 'Нет связи с сервером'; })
+          .finally(function () { probeBtn.disabled = false; });
+      } });
+      body.appendChild(el('div', { class: 'row' }, probeBtn, status));
+    }
+    api('/home/admin/online').then(function (r) { if (document.body.contains(body)) draw(r.ok ? r.json : null); })
+      .catch(function () { if (document.body.contains(body)) draw(null); });
+  }
+
+  function renderCubAvail(box) {
+    var cubBox = el('div'), availBox = el('div');
+    box.appendChild(cubBox); box.appendChild(availBox);
+    function drawCub(d, testRes) {
+      cubBox.textContent = '';
+      if (!d) { cubBox.appendChild(el('p', { class: 'muted', text: 'Статус CUB недоступен.' })); return; }
+      cubBox.appendChild(kv('CUB подборки', el('span', {}, badge(d.list_cached ? 'в кеше: ' + d.list_count : 'кеш пуст', d.list_cached ? 'ok' : 'warn'), ' ',
+        el('span', { class: 'muted', text: 'домен: ' + (d.domain || '—') + ' · страниц: ' + (d.pages_cached || 0) + (d.list_age_s != null ? ' · ' + d.list_age_s + ' с назад' : '') }))));
+      var msg = el('div', { class: 'muted', style: 'font-size:12.5px' });
+      if (testRes) {
+        var l = testRes.list || {}, it = testRes.items || {};
+        msg.textContent = (testRes.ok ? 'OK: ' : 'Ошибка: ') + 'list=' + (l.status || 0) + (l.cf_ray ? ' (CF)' : '') + ' ' + (l.ms || 0) + ' мс (' + (l.count || 0) + ')'
+          + ' · items=' + (it.skipped ? 'пропущено' : (it.status || 0) + (it.cf_ray ? ' (CF)' : '') + ' ' + (it.ms || 0) + ' мс (' + (it.count || 0) + ')');
+      }
+      var testBtn = el('button', { text: 'Проверить подборки', onclick: function () {
+        testBtn.disabled = true; msg.textContent = 'Проверяю list и items…';
+        api('/home/admin/cub/test', { method: 'POST' }).then(function (r) {
+          if (r.status === 429) { msg.textContent = 'Проверка уже выполняется…'; return; }
+          drawCub(d, r.json || { ok: false });
+        }).catch(function () { msg.textContent = 'Нет связи с сервером'; })
+          .finally(function () { testBtn.disabled = false; });
+      } });
+      var clearBtn = el('button', { text: 'Сбросить кеш подборок', onclick: function () {
+        api('/home/admin/cub/clear', { method: 'POST' }).then(function (r) { if (r.ok) { drawCub(r.json); toast('Кеш CUB очищен'); } });
+      } });
+      cubBox.appendChild(el('div', { class: 'row' }, testBtn, clearBtn));
+      if (msg.textContent) cubBox.appendChild(msg);
+    }
+    function drawAvail(d) {
+      availBox.textContent = '';
+      if (!d) return;
+      var tog = el('input', { type: 'checkbox' }); tog.checked = !!d.strict;
+      tog.addEventListener('change', function () {
+        var val = tog.checked; tog.disabled = true;
+        api('/home/admin/availability', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ strict: val }) })
+          .then(function (r) { if (r.ok && r.json) { drawAvail(r.json); toast(val ? 'Строгий фильтр включён' : 'Строгий фильтр ослаблен'); } else { tog.checked = !val; } })
+          .finally(function () { tog.disabled = false; });
+      });
+      availBox.appendChild(kv('Фильтр доступности', el('label', {}, tog, ' Строгий режим (strict)')));
+      availBox.appendChild(kv('Кеш доступности', el('span', { class: 'muted', text: 'всего: ' + d.entries + ' · доступно: ' + d.ok + ' · отсеяно: ' + d.fail + ' · финальных: ' + d.final_count + ' · очередь: ' + d.queue + ' · ' + fmtBytes(d.cache_bytes || 0) })));
+      availBox.appendChild(el('div', { class: 'row' }, el('button', { class: 'danger', text: 'Очистить кеш доступности', onclick: function () {
+        if (!confirm('Очистить availability_cache.json и перепроверить карточки?')) return;
+        api('/home/admin/availability/clear', { method: 'POST' }).then(function (r) { if (r.ok) { drawAvail(r.json); toast('Кеш доступности очищен'); } });
+      } })));
+    }
+    api('/home/admin/cub').then(function (r) { if (document.body.contains(cubBox)) drawCub(r.ok ? r.json : null); });
+    api('/home/admin/availability').then(function (r) { if (document.body.contains(availBox)) drawAvail(r.ok ? r.json : null); });
+  }
+
+  function renderRowOrder(box, profData) {
+    var profs = (profData && profData.profiles) || [];
+    if (!profs.length) { box.appendChild(el('p', { class: 'muted', text: 'Профили не найдены.' })); return; }
+    var sel = el('select', { 'aria-label': 'Профиль для порядка рядов' });
+    profs.forEach(function (p) { sel.appendChild(el('option', { value: p.id, text: p.name || p.id })); });
+    var listBox = el('div', { style: 'margin-top:8px' });
+    var saveBtn = el('button', { class: 'primary', text: 'Сохранить порядок' });
+    var rows = [];
+    function drawRows() {
+      listBox.textContent = '';
+      rows.forEach(function (row, idx) {
+        var cb = el('input', { type: 'checkbox' }); cb.checked = row.enabled !== false;
+        cb.addEventListener('change', function () { row.enabled = cb.checked; });
+        var up = el('button', { text: '↑', title: 'Выше' }); up.disabled = idx === 0;
+        up.addEventListener('click', function () { var t = rows[idx - 1]; rows[idx - 1] = row; rows[idx] = t; drawRows(); });
+        var dn = el('button', { text: '↓', title: 'Ниже' }); dn.disabled = idx === rows.length - 1;
+        dn.addEventListener('click', function () { var t = rows[idx + 1]; rows[idx + 1] = row; rows[idx] = t; drawRows(); });
+        listBox.appendChild(el('div', { class: 'row-ord' }, el('label', {}, cb, el('span', { text: ROW_TITLES[row.id] || row.id })), up, dn));
+      });
+    }
+    function loadRows() {
+      listBox.textContent = 'Загрузка…';
+      api('/home/admin/profile-rows?profile_id=' + encodeURIComponent(sel.value)).then(function (r) {
+        rows = (r.ok && r.json && r.json.rows) ? r.json.rows.slice().sort(function (a, b) { return (a.order || 0) - (b.order || 0); }) : [];
+        drawRows();
+      });
+    }
+    sel.addEventListener('change', loadRows);
+    saveBtn.addEventListener('click', function () {
+      saveBtn.disabled = true;
+      var payload = { rows: rows.map(function (r, i) { return { id: r.id, enabled: r.enabled !== false, order: i }; }) };
+      api('/home/admin/profile-rows?profile_id=' + encodeURIComponent(sel.value), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+        .then(function (r) { toast(r.ok ? 'Порядок рядов сохранён' : 'Не удалось сохранить порядок'); })
+        .finally(function () { saveBtn.disabled = false; });
+    });
+    box.appendChild(el('div', { class: 'row' }, sel, saveBtn));
+    box.appendChild(listBox);
+    loadRows();
   }
 
   // ------------------------------------------------------------------ сборка
@@ -1500,6 +1830,54 @@
     });
   }
 
+  var PANEL_TABS = [
+    ['overview', 'Обзор'],
+    ['people', 'Зрители и устройства'],
+    ['kinopub', 'Кинопаб и видео'],
+    ['catalog', 'Каталог, ТВ и торренты'],
+    ['media', 'Ленты и оформление'],
+    ['system', 'Службы и журналы']
+  ];
+  function activeTabId() {
+    var h = (location.hash || '').replace(/^#/, '');
+    if (PANEL_TABS.some(function (t) { return t[0] === h; })) return h;
+    try {
+      var s = sessionStorage.getItem('home_panel_tab');
+      if (PANEL_TABS.some(function (t) { return t[0] === s; })) return s;
+    } catch (e) {}
+    return 'overview';
+  }
+  function makeTabs(main) {
+    var nav = document.getElementById('tabs');
+    nav.textContent = '';
+    var panels = {}, buttons = {};
+    var cur = activeTabId();
+    function select(id) {
+      cur = id;
+      PANEL_TABS.forEach(function (t) {
+        var on = t[0] === id;
+        panels[t[0]].hidden = !on;
+        buttons[t[0]].className = 'tab-btn' + (on ? ' active' : '');
+        buttons[t[0]].setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      try { sessionStorage.setItem('home_panel_tab', id); } catch (e) {}
+      if (location.hash !== '#' + id) history.replaceState(null, '', '#' + id);
+    }
+    PANEL_TABS.forEach(function (t) {
+      var btn = el('button', { type: 'button', class: 'tab-btn', role: 'tab', text: t[1], onclick: function () { select(t[0]); } });
+      var panel = el('div', { class: 'tab-panel', role: 'tabpanel' });
+      buttons[t[0]] = btn; panels[t[0]] = panel;
+      nav.appendChild(btn); main.appendChild(panel);
+    });
+    select(cur);
+    return panels;
+  }
+  function secIn(parent, title, tag, cls) {
+    var s = el('section', { class: cls || '' }, el('h2', {}, title, tag ? el('span', { class: 'tag', text: tag }) : null));
+    parent.appendChild(s);
+    return s;
+  }
+
   function load() {
     var main = document.getElementById('main');
     main.textContent = '';
@@ -1519,27 +1897,56 @@
       walls = (J(2) && J(2).files) || [];
       kpProfiles = (J(3) && J(3).profiles) || [];
       devList = (J(1) && J(1).devices) || [];
-      renderPeople(sec('Зрители', 'возраст и привязка к устройству', 'wide'), J(14), devList);
-      renderSync(sec('Синхронизация и база', 'единый источник'), J(0) || {});
-      renderDevices(sec('Устройства и профили', 'настройки хранятся на сервере', 'wide'), devList);
-      var opsBox = sec('Состояние сервера', 'память, копии, источники', 'wide'); renderOps(opsBox, J(10));
-      var kinoBox = sec('Кинопаб', 'вход и качество'); renderKino(kinoBox, kpProfiles, (J(3) && J(3).models) || []);
-      renderImport(sec('Закладки Кинопаба', 'импорт в «Мои фильмы»'), J(11));
-      var youtubeBox = sec('YouTube', 'профили и каналы'); renderYt(youtubeBox, J(12));
-      renderVk(sec('VK', 'наборы плейлистов'));
-      var proxyTargets = {};
-      [['tmdb_api',opsBox],['tmdb_images',opsBox],['cub',opsBox],['jacred',opsBox],['kinopub',kinoBox],['youtube',youtubeBox],['rollback',opsBox]].forEach(function (p) { proxyTargets[p[0]] = el('div'); p[1].appendChild(proxyTargets[p[0]]); });
-      api('/home/admin/proxy').then(function (p) { if (document.body.contains(opsBox)) renderProxy(proxyTargets, p.ok ? p.json : null); })
-        .catch(function () { if (document.body.contains(opsBox)) proxyTargets.rollback.appendChild(el('p', { text: 'Не удалось загрузить настройки прокси. Обновите панель.' })); });
-      renderTs(sec('TorrServer', 'адрес для всех устройств'), J(13), J(15));
-      renderYm(sec('Яндекс.Музыка', 'привязка'), J(4));
-      renderLocal(sec('Локальная библиотека', 'Plex и папки'), J(5), J(6));
-      renderTv(sec('Телевидение', 'Channel Manager'), J(7), J(8));
-      renderWeather(sec('Погода', 'город для часов'));
-      renderWake(sec('Пробуждение', 'оболочка после сна'));
-      renderAnime(sec('Аниме онлайн', 'источники'), J(9));
-      renderAppLog(sec('Журнал запусков приложений', 'почему приложение могло не открыться', 'wide'), J(10));
-      renderWalls(sec('Обои', 'папка database/wallpapers', 'wide'));
+      var tabs = makeTabs(main);
+
+      // 1. Обзор: ресурсы контейнера, прокси-монитор, синхронизация
+      var opsBox = secIn(tabs.overview, 'Ресурсы контейнера и состояние', 'RAM, CPU, диск, источники', 'wide');
+      renderOps(opsBox, J(10));
+      var proxyBox = secIn(tabs.overview, 'Прокси и маршруты', 'CUB отдельной строкой', 'wide');
+      var proxyToolbar = el('div', { class: 'row' }); proxyBox.appendChild(proxyToolbar);
+      var proxyTargets = { toolbar: proxyToolbar };
+      ['tmdb_api', 'tmdb_images', 'cub', 'kinopub', 'youtube', 'jacred', 'rollback'].forEach(function (k) {
+        proxyTargets[k] = el('div'); proxyBox.appendChild(proxyTargets[k]);
+      });
+      api('/home/admin/proxy').then(function (p) { if (document.body.contains(proxyBox)) renderProxy(proxyTargets, p.ok ? p.json : null); })
+        .catch(function () { if (document.body.contains(proxyBox)) proxyTargets.rollback.appendChild(el('p', { text: 'Не удалось загрузить настройки прокси. Обновите панель.' })); });
+      var syncBox = secIn(tabs.overview, 'Синхронизация и база', 'единый источник', 'wide');
+      var syncDetails = el('details', { class: 'fold' }, el('summary', { text: 'Показать счётчики базы и синхронизации' }));
+      syncBox.appendChild(syncDetails);
+      renderSync(syncDetails, J(0) || {});
+
+      // 2. Зрители и устройства
+      var apkBox = secIn(tabs.people, 'Релиз APK', 'обновления приставок', 'wide');
+      renderPeople(secIn(tabs.people, 'Зрители', 'возраст и привязка к устройству', 'wide'), J(14), devList);
+      renderRowOrder(secIn(tabs.people, 'Порядок рядов главной', 'для каждого профиля', 'wide'), J(14));
+      renderDevices(secIn(tabs.people, 'Устройства и настройки', 'хранятся на сервере', 'wide'), devList, apkBox);
+
+      // 3. Кинопаб и видео
+      var kinoBox = secIn(tabs.kinopub, 'Кинопаб', 'слоты Chrome, вход и подписка', 'wide');
+      renderKino(kinoBox, kpProfiles, (J(3) && J(3).models) || []);
+      renderImport(secIn(tabs.kinopub, 'Закладки Кинопаба', 'импорт в «Мои фильмы»'), J(11));
+      renderLift(secIn(tabs.kinopub, 'LIFT', 'статус и переключатель'));
+      renderOnline(secIn(tabs.kinopub, 'Онлайн (Collaps / OnlineRUS)', 'резервный источник'));
+      renderAnime(secIn(tabs.kinopub, 'Аниме онлайн', 'источники'), J(9));
+
+      // 4. Каталог, ТВ и торренты
+      renderCubAvail(secIn(tabs.catalog, 'CUB подборки и фильтр доступности', 'strict / кеш', 'wide'));
+      renderTs(secIn(tabs.catalog, 'TorrServer', 'адрес и канал'), J(13), J(15));
+      renderTv(secIn(tabs.catalog, 'Телевидение', 'Channel Manager / EPG'), J(7), J(8));
+      renderLocal(secIn(tabs.catalog, 'Локальная библиотека', 'Plex и папки', 'wide'), J(5), J(6));
+
+      // 5. Ленты и оформление
+      renderYt(secIn(tabs.media, 'YouTube', 'профили и каналы'), J(12));
+      renderVk(secIn(tabs.media, 'VK', 'наборы плейлистов'));
+      renderYm(secIn(tabs.media, 'Яндекс.Музыка', 'привязка'), J(4));
+      renderWeather(secIn(tabs.media, 'Погода', 'город для часов'));
+      renderWalls(secIn(tabs.media, 'Обои', 'папка database/wallpapers', 'wide'));
+
+      // 6. Службы и журналы
+      var svcHost = secIn(tabs.system, 'Службы и обновления', 'управление и откат', 'wide');
+      svcHost.id = 'service-control';
+      renderWake(secIn(tabs.system, 'Пробуждение', 'оболочка после сна'));
+      renderAppLog(secIn(tabs.system, 'Журнал запусков приложений', 'почему приложение могло не открыться', 'wide'), J(10));
       // Службы запрашиваются отдельным admin-сеансом, чтобы их обновление не
       // блокировало основные разделы панели. Раньше функция была объявлена,
       // но не вызывалась, поэтому ссылки и кнопки не отображались.

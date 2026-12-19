@@ -26,6 +26,10 @@ public static class Availability
     static readonly SemaphoreSlim gate = new(6, 6);
     static readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(12) };
     static readonly object saveLock = new();
+    static long clearEpoch;
+
+    public static bool StrictGlobal => HomeDb.Get("availability_strict") != "0";
+    static bool LiftEnabledFor(string profileId) => HomeDb.Get("module_lift") == "1" && ProfilePolicy.SourceEnabledFor("lift", profileId);
 
     class AEntry { public bool ok; public long at; public bool final; public long asked; public int tries; public bool anime; public bool kp; public bool an; public string media; public string title; public string orig; public string date; }
 
@@ -39,7 +43,7 @@ public static class Availability
     {
         var p = Profiles.Get(profileId);
         long rev = (long?)p?["policy_rev"] ?? 0;
-        return media + ":" + id + ":" + profileId + ":" + rev + (ProfilePolicy.SourceEnabledFor("lift", profileId) ? ":l1" : ":l0");
+        return media + ":" + id + ":" + profileId + ":" + rev + (LiftEnabledFor(profileId) ? ":l1" : ":l0");
     }
 
     static ConcurrentDictionary<string, AEntry> Load()
@@ -166,7 +170,7 @@ public static class Availability
         long id = (long?)c["id"] ?? 0;
         long kp = (long?)c["kp_id"] ?? KpMap.CachedKp(media, id);
         if (kp > 0) c["kp_id"] = kp;
-        if (id > 0 && ProfilePolicy.SourceEnabledFor("lift", profileId) && LiftRuntime.IsConfigured)
+        if (id > 0 && LiftEnabledFor(profileId) && LiftRuntime.IsConfigured)
         {
             var lb = LiftBindings.GetTitle(media, id);
             if ((string)lb?["status"] == "matched" && ((long?)lb?["item"] ?? 0) > 0)
@@ -188,7 +192,7 @@ public static class Availability
         }
     }
 
-    static void Remember(string key, string media, bool show, bool kp, bool an, long asked, int tries, bool anime, JObject c)
+    static void Remember(string key, string media, bool show, bool kp, bool an, long asked, int tries, bool anime, JObject c, long epoch)
     {
         var mark = new Mark
         {
@@ -197,9 +201,47 @@ public static class Availability
             orig = (string)c["original_title"] ?? (string)c["original_name"] ?? "",
             date = (string)c["release_date"] ?? (string)c["first_air_date"] ?? ""
         };
-        marks[key] = mark;
-        cache[key] = new AEntry { ok = show, final = kp && (!anime || an), kp = kp, an = an, at = mark.at, asked = asked, tries = tries, anime = anime, media = media, title = mark.title, orig = mark.orig, date = mark.date };
+        bool wrote = false;
+        lock (saveLock)
+        {
+            if (Volatile.Read(ref clearEpoch) == epoch)
+            {
+                marks[key] = mark;
+                cache[key] = new AEntry { ok = show, final = kp && (!anime || an), kp = kp, an = an, at = mark.at, asked = asked, tries = tries, anime = anime, media = media, title = mark.title, orig = mark.orig, date = mark.date };
+                wrote = true;
+            }
+        }
+        if (wrote) Save();
+    }
+
+    public static object Stats()
+    {
+        int entries = 0, ok = 0, fail = 0, finalCount = 0;
+        long bytes = 0;
+        foreach (var kv in cache)
+        {
+            entries++;
+            if (kv.Value.ok) ok++; else fail++;
+            if (kv.Value.final) finalCount++;
+        }
+        try { if (File.Exists(path)) bytes = new FileInfo(path).Length; } catch { }
+        return new { entries, ok, fail, final_count = finalCount, queue = queue.Count, pumping = Volatile.Read(ref pumping) != 0, cache_bytes = bytes, strict = StrictGlobal };
+    }
+
+    public static void Clear()
+    {
+        lock (saveLock)
+        {
+            Interlocked.Increment(ref clearEpoch);
+            probeAt = 0;
+            cache.Clear();
+            marks.Clear();
+            queued.Clear();
+            while (queue.TryDequeue(out _)) { }
+            Volatile.Write(ref hydrated, 1);
+        }
         Save();
+        KinoPubCardsController.InvalidateStripsDebounced();
     }
 
     static bool Complete(Mark m) => m.kp && (!m.anime || m.an);
@@ -297,6 +339,7 @@ public static class Availability
             return hit.show;
         }
 
+        long epoch = Volatile.Read(ref clearEpoch);
         await gate.WaitAsync();
         try
         {
@@ -368,7 +411,7 @@ public static class Availability
                 }
             }
             bool lift = false;
-            if (ProfilePolicy.SourceEnabledFor("lift", profileId) && LiftRuntime.IsConfigured)
+            if (LiftEnabledFor(profileId) && LiftRuntime.IsConfigured)
             {
                 var lb = LiftBindings.GetTitle(media, id);
                 if (lb == null && remote && !jacred && !kp && !anime)
@@ -389,7 +432,7 @@ public static class Availability
             if (!remote && !jacred && !kp && !anime && !lift) return !strict;
             bool show = jacred || kp || anime || lift || (!remote && !strict && unknown);
             if (remote && !show && unknown) return !strict;
-            Remember(key, media, show, kp, anime, remote ? Now : (hit?.asked ?? 0), remote ? (hit?.tries ?? 0) + 1 : (hit?.tries ?? 0), wasAnime, c);
+            Remember(key, media, show, kp, anime, remote ? Now : (hit?.asked ?? 0), remote ? (hit?.tries ?? 0) + 1 : (hit?.tries ?? 0), wasAnime, c, epoch);
             return show || (remote && unknown);
         }
         finally { gate.Release(); }
@@ -426,6 +469,7 @@ public static class Availability
     public static async Task<FilterResult> Filter(JArray cards, string media, string tok, string prof, int budgetMs = 2200, bool strict = false)
     {
         string profileId = Profiles.CurrentId;
+        bool effStrict = strict && StrictGlobal;
         int dropped = 0, timedOut = 0;
         try
         {
@@ -441,7 +485,7 @@ public static class Availability
             {
                 if (!long.TryParse(c["id"]?.ToString(), out long cid) || cid <= 0) return;
                 string cardMedia = (string)c["media_type"] is "movie" or "tv" ? (string)c["media_type"] : media;
-                try { resolved[(cardMedia, cid)] = await Check(c, cardMedia, tok, prof, profileId, strict); } catch { }
+                try { resolved[(cardMedia, cid)] = await Check(c, cardMedia, tok, prof, profileId, effStrict); } catch { }
             }).ToList();
 
             await Task.WhenAny(Task.WhenAll(tasks), Task.Delay(budgetMs));
@@ -454,7 +498,7 @@ public static class Availability
                 {
                     if (!ok) { c.Remove(); dropped++; }
                 }
-                else if (strict)
+                else if (effStrict)
                 {
                     c.Remove();
                     dropped++;

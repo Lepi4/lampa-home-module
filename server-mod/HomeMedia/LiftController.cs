@@ -420,4 +420,59 @@ public class LiftController : BaseController
         }
         return result;
     });
+
+    static object LiftAdminStatus()
+    {
+        JObject novelty = null;
+        try
+        {
+            string raw = HomeDb.Get("lift_novelty_status_v1");
+            if (!string.IsNullOrEmpty(raw)) novelty = JObject.Parse(raw);
+        }
+        catch { }
+        int liftOnlyCount = 0, matchedRefsCount = 0;
+        try { liftOnlyCount = LiftOnlyStore.List().Count; } catch { }
+        try { matchedRefsCount = LiftBindings.GetMatchedItemIds().Count; } catch { }
+        var profilesEnabled = new List<string>();
+        try
+        {
+            foreach (var p in Profiles.List().Children<JObject>())
+                if ((bool?)p["settings"]?["sources"]?["lift"] == true && (string)p["id"] is string pid && pid.Length > 0)
+                    profilesEnabled.Add(pid);
+        }
+        catch { }
+        return new
+        {
+            configured = LiftRuntime.IsConfigured,
+            enabled = HomeDb.Get("module_lift") == "1",
+            novelty,
+            lift_only_count = liftOnlyCount,
+            matched_refs_count = matchedRefsCount,
+            profiles_enabled = profilesEnabled
+        };
+    }
+
+    [HttpGet, AllowAnonymous, Route("home/admin/lift")]
+    public ActionResult AdminLiftGet()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.AdminWrite(Request, HttpContext)) return J(new { error = "admin_required" }, 403);
+        return J(LiftAdminStatus());
+    }
+
+    [HttpPost, AllowAnonymous, Route("home/admin/lift")]
+    public async Task<ActionResult> AdminLiftSet()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.AdminWrite(Request, HttpContext)) return J(new { error = "admin_required" }, 403);
+        JObject b;
+        try { b = await Body(); }
+        catch { return J(new { error = "bad_json" }, 400); }
+        if (b["enabled"] == null || b["enabled"].Type != JTokenType.Boolean)
+            return J(new { error = "bad_enabled" }, 400);
+        HomeDb.Set("module_lift", (bool)b["enabled"] ? "1" : "0");
+        AltsController.ClearPartsByPrefix("lf:");
+        KinoPubCardsController.InvalidateStripsDebounced();
+        return J(LiftAdminStatus());
+    }
 }

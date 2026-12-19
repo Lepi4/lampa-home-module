@@ -23,6 +23,7 @@ public static class TvStore
 {
     static readonly string cfgPath = Path.Combine(Directory.GetCurrentDirectory(), "database", "tv.json");
     static readonly string epgPath = Path.Combine(Directory.GetCurrentDirectory(), "database", "tv_epg.json");
+    public static long EpgFileBytes { get { try { return File.Exists(epgPath) ? new FileInfo(epgPath).Length : 0; } catch { return 0; } } }
     static readonly object fl = new();
     static readonly HttpClient http = new(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(8), UseProxy = false }) { Timeout = TimeSpan.FromMinutes(4) };
 
@@ -644,7 +645,8 @@ public class TvGuideController : BaseController
             {
                 enable = true, ok = ch.Count > 0, url = TvStore.BaseUrl, channels = ch.Count, keep_min = TvStore.KeepMinutes,
                 epg_channels = TvStore.EpgChannels, epg_loading = TvStore.EpgBusy, epg_error = TvStore.EpgError,
-                epg_age_min = TvStore.EpgAt == DateTime.MinValue ? (double?)null : Math.Round((DateTime.UtcNow - TvStore.EpgAt).TotalMinutes)
+                epg_age_min = TvStore.EpgAt == DateTime.MinValue ? (double?)null : Math.Round((DateTime.UtcNow - TvStore.EpgAt).TotalMinutes),
+                epg_bytes = TvStore.EpgFileBytes, epg_lazy_min = 30, epg_timer_hours = 6
             });
         }
         catch (Exception ex) { return Json(new { enable = true, ok = false, url = TvStore.BaseUrl, error = ex.GetType().Name + ": " + ex.Message }); }
