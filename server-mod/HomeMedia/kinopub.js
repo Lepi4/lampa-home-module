@@ -2106,6 +2106,7 @@
   var lastWarmAt = 0;
 
   function warmKp() {
+    if (kpInactive) return;
     var now = Date.now();
     if (now - lastWarmAt < 15000) return;
     lastWarmAt = now;
@@ -2175,6 +2176,7 @@
       url: BASE + '/kp/lookup?type=' + media + '&tmdb=' + tmdbId + '&discover=true' + (poll ? '&poll=true' : ''),
       dataType: 'json', timeout: 10000, cache: false, headers: headers,
       success: function (d) {
+        if (d && d.inactive) { kpInactive = true; window.__kp_inactive = true; }
         finish(d && d.kp || 0, !d || d.pending !== false, d && d.checking ? true : undefined, d && d.episodes_checking ? true : undefined);
       },
       error: function () { finish(0, true); }
@@ -2421,7 +2423,7 @@
           if (typeof window.HomeKpRefreshCardMeta === 'function') window.HomeKpRefreshCardMeta(media, movie.id);
         }
       }
-      lookupKp(media, movie.id, showKinoLookup);
+      if (!kpInactive) lookupKp(media, movie.id, showKinoLookup);
     });
   }
 
@@ -2846,6 +2848,7 @@
   function scanCards() {
     if (kpScanPaused()) return;
     hideShots();
+    if (kpInactive) return;
     var now = Date.now();
     var cards = document.querySelectorAll('.card:not([data-kp-scanned])');
     for (var i = 0; i < cards.length; i++) {
@@ -3066,11 +3069,14 @@
 
   // Остаток подписки берём из последнего подтверждения закреплённого Chrome.
   function dayWord(n) { var m = n % 10, h = n % 100; return (h > 10 && h < 20) ? 'дней' : m === 1 ? 'день' : (m >= 2 && m <= 4) ? 'дня' : 'дней'; }
-  var subExpiry;
+  var subExpiry, kpInactive = false, subPollTimer = null;
   function paintSub(d) {
     clearTimeout(subExpiry);
     $('#kp-sub').remove();
     if (!d || !d.has && !d.state) return;
+    kpInactive = !!(d.expired === true || d.days === 0 || d.state === 'unassigned' || d.state === 'login_required');
+    window.__kp_inactive = kpInactive;
+    if (d.state === 'unassigned') return;
     var days = d.state === 'active' && d.has && d.fresh_for_ms > 0 && Number.isInteger(d.days) ? d.days : null;
     var text = days !== null ? 'Кинопаб · ' + (days === 0 ? 'подписка истекла' : days + ' ' + dayWord(days)) :
       d.state === 'login_required' || d.state === 'unassigned' ? 'Кинопаб не активирован' :
@@ -3082,12 +3088,21 @@
     if (days !== null && d.fresh_for_ms > 0) subExpiry = setTimeout(function () { paintSub({state:'unknown'}); }, d.fresh_for_ms);
   }
   function showSub() {
+    clearTimeout(subPollTimer);
+    if (typeof document !== 'undefined' && document.hidden) {
+      subPollTimer = setTimeout(showSub, kpInactive ? 300000 : 60000);
+      return;
+    }
     var owner = window.HomeUser && HomeUser.owner;
     $.ajax({ url: BASE + '/home/kp/sub', dataType: 'json', timeout: 5000, cache: false,
-      success: function (d) { if (owner === (window.HomeUser && HomeUser.owner)) paintSub(d); },
+      success: function (d) {
+        if (owner === (window.HomeUser && HomeUser.owner)) paintSub(d);
+        subPollTimer = setTimeout(showSub, kpInactive ? 300000 : 60000);
+      },
       error: function (xhr) {
         if (owner === (window.HomeUser && HomeUser.owner))
           paintSub($('#kp-sub').length && xhr.status !== 401 && xhr.status !== 403 ? {state:'unavailable'} : null);
+        subPollTimer = setTimeout(showSub, kpInactive ? 300000 : 60000);
       }
     });
   }
@@ -3103,7 +3118,7 @@
 
   function start() {
     try { $('<style>.view--watchlist.wl-on svg{color:#F9A825}</style>').appendTo('head'); } catch (e) {}
-    setTimeout(showSub, 4000); setInterval(function () { if (!document.hidden) showSub(); }, 60000);
+    setTimeout(showSub, 4000);
     hookCardMenu();
     trimSettings();
     hookRowLong();

@@ -1328,6 +1328,8 @@ public class KinoPubCardsController : BaseController
     [Route("kp/has")]
     public ActionResult Has(string keys)
     {
+        if (KpBrowser.CaptureEnabled && !KpBrowser.HasAnyUsableSlot())
+            return Json(new JObject());
         var res = new JObject();
         foreach (var k in (keys ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Take(60))
         {
@@ -1354,6 +1356,8 @@ public class KinoPubCardsController : BaseController
         if ((type != "movie" && type != "tv") || tmdb <= 0) return Json(new { error = "bad_args" }, 400);
         if (KpBrowser.CaptureMappedCatalog)
         {
+            if (!KpBrowser.HasAnyUsableSlot())
+                return Json(new { kp = (long?)null, pending = false, inactive = true });
             var owner = HomeMedia.Profiles.Current;
             if (owner == null || owner.Child || !DeviceStore.ValidId(owner.Device))
                 return Json(new { kp = (long?)null, pending = false });

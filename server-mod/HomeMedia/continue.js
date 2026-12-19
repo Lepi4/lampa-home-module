@@ -12,8 +12,8 @@
   //
   // Источники подключаются через window.HomeSrc[имя] = { resume(rec, movie, media, ok, fail) }; запись делает общий перехват плеера.
   window.HomeSrc = window.HomeSrc || {};
-  var NAMES = { kinopub: 'Кинопаб', anime: 'Аниме', wrestling: 'Wrestling', local: 'Локальная библиотека', url: 'Торрент', lift: 'Lift' };
-  var ALT_BTN = { kinopub: '.view--kinopub', anime: '.view--anime', local: '.view--local', url: '.view--torrent', torrent: '.view--torrent', lift: '.view--lift' };
+  var NAMES = { kinopub: 'Кинопаб', anime: 'Аниме', wrestling: 'Wrestling', local: 'Локальная библиотека', url: 'Торрент', lift: 'Lift', collaps: 'Collaps' };
+  var ALT_BTN = { kinopub: '.view--kinopub', anime: '.view--anime', local: '.view--local', url: '.view--torrent', torrent: '.view--torrent', lift: '.view--lift', collaps: '.view--collaps' };
 
   function noty(t) { try { Lampa.Noty.show(t); } catch (e) {} }
   function fmt(sec) {
@@ -252,7 +252,7 @@
     try { prev = Lampa.Controller.enabled().name || 'content'; } catch (e) {}
     var failedBtn = ALT_BTN[rec.src];
     var items = [];
-    [['.view--kinopub', 'Кинопаб'], ['.view--anime', 'Аниме (AniLibria / AnimeLib)'], ['.view--local', 'Локальная библиотека'], ['.view--torrent', 'Торренты'], ['.view--lift', 'Lift']].forEach(function (a) {
+    [['.view--kinopub', 'Кинопаб'], ['.view--collaps', 'Collaps'], ['.view--anime', 'Аниме (AniLibria / AnimeLib)'], ['.view--local', 'Локальная библиотека'], ['.view--torrent', 'Торренты'], ['.view--lift', 'Lift']].forEach(function (a) {
       if (a[0] !== failedBtn && render.find(a[0]).length) items.push({ title: 'Играть · ' + a[1], sel: a[0] });
     });
     if (failedBtn && render.find(failedBtn).length) items.push({ title: 'Выбрать вручную · ' + (NAMES[rec.src] || rec.src), sel: failedBtn });
@@ -647,6 +647,7 @@
     box.empty();
     var rows = [];
     if (st.kinopub && st.kinopub.length) rows.push({ name: 'Кинопаб', q: st.kinopub_q, items: st.kinopub, max: 6 });
+    if (st.collaps && st.collaps.length) rows.push({ name: 'Collaps', q: st.collaps_q, items: st.collaps, max: 6 });
     if (st.lift && st.lift.length) rows.push({ name: 'Lift', q: st.lift_q, items: st.lift, max: 6 });
     if (st.torrents && st.torrents.length) rows.push({ name: 'Торренты', q: st.torrents_q, items: st.torrents.map(function (t) { return t.voice; }), max: 7 });
     if (st.anime && st.anime.length) rows.push({ name: 'Аниме', q: st.anime_q, items: st.anime.map(function (a) { return a.voice; }), max: 6 });
@@ -701,7 +702,7 @@
           localStorage.setItem(ck, JSON.stringify(all));
         } catch (x) {}
       };
-      var voiceParts = ['kinopub', 'anime', 'torrents'];
+      var voiceParts = window.__kp_inactive ? ['anime', 'torrents', 'collaps'] : ['kinopub', 'anime', 'torrents', 'collaps'];
       if (window.__home_lift_enabled) voiceParts.push('lift');
       voiceParts.forEach(function (part) {
         $.ajax({
@@ -747,9 +748,9 @@
     SRCQ[key]._done[source] = true;
     window.HomeKpQuality = window.HomeKpQuality || {};
     window.HomeKpQuality[key + ':' + source] = value || '';
-    if (source === 'kinopub' || source === 'lift') {
-      var sLabel = source === 'lift' ? 'Lift' : 'Кинопаб';
-      $(source === 'lift' ? '.view--lift span' : '.view--kinopub span').each(function () {
+    if (source === 'kinopub' || source === 'lift' || source === 'collaps') {
+      var sLabel = source === 'lift' ? 'Lift' : source === 'collaps' ? 'Collaps' : 'Кинопаб';
+      $(source === 'lift' ? '.view--lift span' : source === 'collaps' ? '.view--collaps span' : '.view--kinopub span').each(function () {
         var sp = $(this);
         if (srcKey() !== key) return;
         sp.text(value ? sLabel + ' · ' + value : sLabel + ' · качество не указано');
@@ -784,7 +785,7 @@
       try {
         var key=srcKey(), q=SRCQ[key]||{};
         if(p&&p.items)p.items.forEach(function(it){
-          var btn=it.btn&&$(it.btn), source=btn&&btn.is('.view--kinopub')?'kinopub':btn&&btn.is('.view--torrent')?'torrents':btn&&btn.is('.view--anime')?'anime':btn&&btn.is('.view--lift')?'lift':null;
+          var btn=it.btn&&$(it.btn), source=btn&&btn.is('.view--kinopub')?'kinopub':btn&&btn.is('.view--torrent')?'torrents':btn&&btn.is('.view--anime')?'anime':btn&&btn.is('.view--lift')?'lift':btn&&btn.is('.view--collaps')?'collaps':null;
           if(!source)return;
           var label=qualityLabel(q, source);
           var original=String(it.subtitle||'').replace(/<span class="home-source-quality"[^>]*>[^<]*<\/span>(?:<br>)?/g,'');
@@ -822,7 +823,7 @@
       var id = parseInt(movie.id, 10);
       if (!id || String(movie.id) !== String(id)) return;
       var key = media + ':' + id;
-      var srcqParts = ['kinopub', 'anime', 'torrents'];
+      var srcqParts = window.__kp_inactive ? ['anime', 'torrents', 'collaps'] : ['kinopub', 'anime', 'torrents', 'collaps'];
       if (window.__home_lift_enabled) srcqParts.push('lift');
       srcqParts.forEach(function (part) {
         $.ajax({
@@ -923,7 +924,107 @@
     });
   }
 
-  function start() { resetFlush(); hookRecorder(); hookFull(); hookVoices(); hookSourceMenu(); hookDescr(); }
+  function hookCollaps() {
+    function absUrl(u) {
+      if (!u) return '';
+      return /^https?:\/\//i.test(u) ? u : BASE + (u[0] === '/' ? u : '/' + u);
+    }
+    function playCollaps(movie, media, season, ep, ok, fail) {
+      $.ajax({
+        url: BASE + '/home/collaps/play?media=' + encodeURIComponent(media) + '&tmdb=' + movie.id + '&s=' + season + '&e=' + ep,
+        dataType: 'json', cache: false, timeout: 15000,
+        success: function (r) {
+          if (!r || !r.ok || !r.url) { if (fail) fail('поток недоступен'); return; }
+          var subs = (r.subtitles || []).map(function (s) { return { label: s.label || 'Sub', url: absUrl(s.url) }; });
+          try {
+            Lampa.Player.play({
+              url: absUrl(r.url),
+              title: r.title || movie.title || movie.name || '',
+              subtitles: subs,
+              season: media === 'tv' ? season : undefined,
+              episode: media === 'tv' ? ep : undefined,
+              timeline: r.hash ? { hash: r.hash } : undefined,
+              card: movie,
+              hs: { src: 'collaps', season: season, ep: ep }
+            });
+            if (ok) ok();
+          } catch (ex) { if (fail) fail('ошибка плеера'); }
+        },
+        error: function () { if (fail) fail('нет связи с сервером'); }
+      });
+    }
+    window.HomeSrc.collaps = {
+      resume: function (rec, movie, media, ok, fail) {
+        var s = media === 'tv' ? (rec.season || 1) : 0;
+        var e = media === 'tv' ? (rec.ep || 1) : 1;
+        playCollaps(movie, media, s, e, ok, fail);
+      }
+    };
+    function openCollapsMenu(movie, media, data) {
+      var prev = 'full_start';
+      try { prev = Lampa.Controller.enabled().name || 'full_start'; } catch (x) {}
+      if (media !== 'tv') {
+        playCollaps(movie, 'movie', 0, 1);
+        return;
+      }
+      var seasons = data.seasons || [];
+      function showEpisodes(sObj) {
+        var eps = (sObj.episodes || []).map(function (ep) {
+          return { title: 'Серия ' + ep.n + (ep.title ? ' · ' + ep.title : ''), n: ep.n };
+        });
+        Lampa.Select.show({
+          title: 'Collaps · Сезон ' + sObj.s,
+          items: eps,
+          onBack: function () { if (seasons.length > 1) showSeasons(); else Lampa.Controller.toggle(prev); },
+          onSelect: function (epItem) {
+            Lampa.Controller.toggle(prev);
+            playCollaps(movie, 'tv', sObj.s, epItem.n);
+          }
+        });
+      }
+      function showSeasons() {
+        var items = seasons.map(function (sObj) {
+          return { title: 'Сезон ' + sObj.s + ' (' + ((sObj.episodes || []).length) + ' сер.)', sObj: sObj };
+        });
+        Lampa.Select.show({
+          title: 'Collaps · Сезоны',
+          items: items,
+          onBack: function () { Lampa.Controller.toggle(prev); },
+          onSelect: function (it) { showEpisodes(it.sObj); }
+        });
+      }
+      if (seasons.length === 1) showEpisodes(seasons[0]);
+      else if (seasons.length > 1) showSeasons();
+    }
+    Lampa.Listener.follow('full', function (e) {
+      if (e.type !== 'complite' || !e.data || !e.data.movie) return;
+      var movie = e.data.movie;
+      var media = (e.object && e.object.method) || (movie.name ? 'tv' : 'movie');
+      var id = parseInt(movie.id, 10);
+      if (!id || String(movie.id) !== String(id)) return;
+      var render = e.object.activity.render();
+      $.ajax({
+        url: BASE + '/home/collaps/resolve?media=' + encodeURIComponent(media) + '&tmdb=' + id,
+        dataType: 'json', cache: false, timeout: 15000,
+        success: function (d) {
+          if (!d || !d.ok || !d.seasons || !d.seasons.length) return;
+          if (!document.body.contains(render[0]) || render.find('.view--collaps').length) return;
+          var known = window.HomeKpQuality && window.HomeKpQuality[media + ':' + id + ':collaps'];
+          var caption = known ? 'Collaps · ' + known : 'Collaps';
+          var btn = $('<div class="full-start__button selector view--collaps">' +
+            '<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>' +
+            '<span>' + caption + '</span></div>');
+          btn.on('hover:enter', function () { openCollapsMenu(movie, media, d); });
+          var after = render.find('.view--kinopub').first();
+          if (!after.length) after = render.find('.view--torrent').first();
+          if (after.length) after.after(btn); else render.find('.full-start__buttons, .buttons--container').first().append(btn);
+          try { Lampa.Controller.collectionAppend(btn); } catch (x) {}
+        }
+      });
+    });
+  }
+
+  function start() { resetFlush(); hookRecorder(); hookFull(); hookVoices(); hookSourceMenu(); hookDescr(); hookCollaps(); }
   if (window.appready) start();
   else Lampa.Listener.follow('app', function (e) { if (e.type === 'ready') start(); });
 })();

@@ -996,6 +996,13 @@ static class KpBrowser
 
     static readonly ConcurrentDictionary<string, (string Slot, DateTime At)> catalogJobSlots = new();
 
+    internal static bool IsSlotUsable(KpChromeBindings.Binding b)
+        => b != null && b.Observed > 0 && b.Status == "active"
+            && (!b.SubscriptionDays.HasValue || b.SubscriptionDays.Value > 0);
+
+    internal static bool HasAnyUsableSlot()
+        => captureWorkers != null && captureWorkers.Keys.Any(slot => IsSlotUsable(KpChromeBindings.Read(slot)));
+
     internal static bool HasFreeCatalogSlot(CatalogSlotPolicy policy)
     {
         if (captureWorkers == null || captureWorkers.Count == 0) return false;
@@ -1006,8 +1013,7 @@ static class KpBrowser
             string slot = kv.Key;
             if (policy == CatalogSlotPolicy.SecondaryOnly && IsPrimarySlot(slot)) continue;
             if (busySlots.Contains(slot) || movingSlots.Contains(slot)) continue;
-            string state = CaptureState(KpChromeBindings.Read(slot));
-            if (state is "login_required" or "unavailable") continue;
+            if (!IsSlotUsable(KpChromeBindings.Read(slot))) continue;
             return true;
         }
         return false;
@@ -1032,8 +1038,9 @@ static class KpBrowser
             string url = kv.Value;
             if (policy == CatalogSlotPolicy.SecondaryOnly && IsPrimarySlot(slot)) continue;
             if (movingSlots.Contains(slot)) continue;
-            string state = CaptureState(KpChromeBindings.Read(slot));
-            if (state is "login_required" or "unavailable") continue;
+            var binding = KpChromeBindings.Read(slot);
+            if (!IsSlotUsable(binding)) continue;
+            string state = CaptureState(binding);
             if (busySlots.Contains(slot))
             {
                 if (allowBusyCacheFallback) busyActive.Add((slot, url));
@@ -2136,8 +2143,11 @@ public class KinoPubController : BaseController
         string worker = KpBrowser.CaptureWorker(binding);
         if (binding == null || string.IsNullOrEmpty(worker)) return Json(new { status = "unassigned" });
         string state = KpBrowser.CaptureState(binding);
-        if (state == "login_required") KpImapAutoLogin.TrySchedule(binding.Slot);
-        if (state is "login_required" or "unavailable") return Json(new { status = state });
+        if (!KpBrowser.IsSlotUsable(binding))
+        {
+            if (state == "login_required" && binding.SubscriptionDays != 0) KpImapAutoLogin.TrySchedule(binding.Slot);
+            return Json(new { status = binding.SubscriptionDays == 0 ? "expired" : state });
+        }
         KpPassiveSurf.NoteLiveActivity(binding.Slot);
         lock (playbackLock)
         {

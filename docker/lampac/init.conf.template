@@ -43,7 +43,6 @@
       "OnlineGEO",
       "OnlinePaid",
       "OnlineENG",
-      "OnlineRUS",
       "WatchTogether",
       "Telemetry"
     ]
@@ -200,6 +199,37 @@
   "AnimeLib": {
     "enable": true
   },
+  "Collaps": {
+    "enable": true,
+    "streamproxy": true,
+    "dash": false
+  },
+  "Aladin": { "enable": false },
+  "CDNvideohub": { "enable": false },
+  "FanCDN": { "enable": false },
+  "FlixCDN": { "enable": false },
+  "Gencit": { "enable": false },
+  "HDVB": { "enable": false },
+  "Kinobase": { "enable": false },
+  "Kinogo": { "enable": false },
+  "Kinoteatrkg": { "enable": false },
+  "Kinotochka": { "enable": false },
+  "LeProduction": { "enable": false },
+  "LordFilm": { "enable": false },
+  "Mirage": { "enable": false },
+  "Phantom": { "enable": false },
+  "PizdatoeHD": { "enable": false },
+  "Redheadsound": { "enable": false },
+  "RuDub": { "enable": false },
+  "RutubeMovie": { "enable": false },
+  "Spectre": { "enable": false },
+  "VeoVeo": { "enable": false },
+  "Vibix": { "enable": false },
+  "VideoDB": { "enable": false },
+  "Videoseed": { "enable": false },
+  "VkMovie": { "enable": false },
+  "Zetflix": { "enable": false },
+  "ZetflixDB": { "enable": false },
   "AniLibria": {
     "enable": true
   },

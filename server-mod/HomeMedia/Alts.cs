@@ -8,6 +8,8 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Http;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace HomeMedia;
@@ -161,6 +163,7 @@ public class AltsController : BaseController
     static Task<JObject> PartKp(string media, long tmdb, string prof) => Part($"kp:{prof}:{media}:{tmdb}", async () =>
     {
         var o = new JObject { ["kinopub_eps"] = new JArray() };
+        if (KpBrowser.CaptureEnabled && !KpBrowser.HasAnyUsableSlot()) return o;
         if (KpBrowser.CaptureEnabled)
         {
             long capKp = KpMap.CachedKp(media, tmdb);
@@ -377,13 +380,239 @@ public class AltsController : BaseController
         return h >= 2160 ? 3 : h >= 1080 ? 2 : h >= 720 ? 1 : 0;
     }
 
+    static readonly HttpClient collapsHttp = new(new SocketsHttpHandler
+    {
+        UseProxy = false,
+        ConnectTimeout = TimeSpan.FromSeconds(5),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+    }) { BaseAddress = new Uri("http://127.0.0.1:9118"), Timeout = TimeSpan.FromSeconds(12) };
+
+    static string RelCollapsUrl(string u)
+    {
+        if (string.IsNullOrWhiteSpace(u)) return "";
+        return Regex.Replace(u.Trim(), @"^https?://(?:127\.0\.0\.1|localhost)(?::\d+)?", "", RegexOptions.IgnoreCase);
+    }
+
+    static List<string> ParseCollapsVoices(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return new List<string>();
+        return raw.Split(',', StringSplitOptions.RemoveEmptyEntries)
+            .Select(v => v.Trim())
+            .Where(v => !string.IsNullOrEmpty(v) && !AnimeCatalog.BadVoice(v))
+            .Distinct()
+            .Take(14)
+            .ToList();
+    }
+
+    static async Task<JObject> CollapsJsonAsync(string pathAndQuery)
+    {
+        using var resp = await collapsHttp.GetAsync(pathAndQuery);
+        if ((int)resp.StatusCode != 200) return null;
+        string body = await resp.Content.ReadAsStringAsync();
+        if (string.IsNullOrWhiteSpace(body) || body.TrimStart().StartsWith("<")) return null;
+        return JObject.Parse(body);
+    }
+
+    static Task<JObject> PartCollaps(string media, long tmdb)
+    {
+        if (Profiles.Enabled && !ProfilePolicy.SourceEnabled("online"))
+            return Task.FromResult(new JObject { ["ok"] = false, ["voices"] = new JArray(), ["seasons"] = new JArray() });
+        return Part($"cl:{media}:{tmdb}", async () =>
+        {
+        var empty = new JObject { ["ok"] = false, ["voices"] = new JArray(), ["seasons"] = new JArray() };
+        var card = await KpMap.TmdbCard(media, tmdb);
+        string ru = ((string)(card?["title"] ?? card?["name"]) ?? "").Trim();
+        string orig = ((string)(card?["original_title"] ?? card?["original_name"]) ?? ru).Trim();
+        string dateStr = (string)(card?["release_date"] ?? card?["first_air_date"]) ?? "";
+        int year = dateStr.Length >= 4 && int.TryParse(dateStr[..4], out int y) ? y : 0;
+        var ext = await KpMap.TmdbRaw($"{media}/{tmdb}/external_ids");
+        string imdb = ((string)ext?["imdb_id"] ?? "").Trim();
+        if (string.IsNullOrEmpty(imdb) && string.IsNullOrEmpty(ru) && string.IsNullOrEmpty(orig)) return empty;
+
+        string q = $"imdb_id={Uri.EscapeDataString(imdb)}&kinopoisk_id=0&title={Uri.EscapeDataString(ru)}&original_title={Uri.EscapeDataString(orig)}&rjson=true";
+        JObject top = await CollapsJsonAsync("/lite/collaps?" + q);
+        if (top == null) return empty;
+
+        long orid = 0;
+        if ((string)top["type"] == "similar" && top["data"] is JArray simArr)
+        {
+            var bases = new[] { ru, orig }.Where(x => !string.IsNullOrEmpty(x)).Select(AnimeCatalog.Norm).Where(x => x.Length > 0).ToArray();
+            JObject chosen = null;
+            foreach (var it in simArr.Children<JObject>())
+            {
+                string st = ((string)it["title"] ?? "").Trim();
+                int sy = int.TryParse((string)it["year"], out int yy) ? yy : 0;
+                if (year > 0 && sy > 0 && Math.Abs(year - sy) > 1) continue;
+                string nt = AnimeCatalog.Norm(st);
+                if (bases.Length > 0 && !bases.Any(b => nt == b || (b.Length >= 3 && nt.Contains(b)) || (nt.Length >= 3 && b.Contains(nt)))) continue;
+                chosen = it; break;
+            }
+            if (chosen == null) return empty;
+            string rel = RelCollapsUrl((string)chosen["url"]);
+            if (string.IsNullOrEmpty(rel)) return empty;
+            if (!rel.Contains("rjson=")) rel += (rel.Contains('?') ? "&" : "?") + "rjson=true";
+            var mOrid = Regex.Match(rel, @"[?&]orid=(\d+)");
+            if (mOrid.Success) long.TryParse(mOrid.Groups[1].Value, out orid);
+            top = await CollapsJsonAsync(rel);
+            if (top == null) return empty;
+        }
+
+        string tp = (string)top["type"] ?? "";
+        var voices = new List<string>();
+        var seasons = new JArray();
+        int tier = 1;
+
+        if (tp == "movie" && top["data"] is JArray mData && mData.Count > 0)
+        {
+            var first = mData[0] as JObject;
+            voices = ParseCollapsVoices((string)(first?["voice_name"] ?? first?["voice"] ?? first?["translate"]));
+            string u = (string)(first?["url"] ?? first?["stream"] ?? first?["link"]) ?? "";
+            if (u.Contains(".mpd", StringComparison.OrdinalIgnoreCase) || (int?)first?["maxquality"] >= 1080) tier = 2;
+            seasons.Add(new JObject { ["s"] = 0, ["episodes"] = new JArray(new JObject { ["n"] = 1, ["title"] = ru }) });
+        }
+        else if (tp == "season" && top["data"] is JArray sData)
+        {
+            using var gate = new SemaphoreSlim(4);
+            var seasonTasks = sData.Children<JObject>().Take(30).Select(async sObj =>
+            {
+                await gate.WaitAsync();
+                try
+                {
+                    string sUrl = RelCollapsUrl((string)sObj["url"]);
+                    int sn = (int?)(sObj["id"] ?? sObj["s"]) ?? 0;
+                    if (sn <= 0 && !string.IsNullOrEmpty(sUrl))
+                    {
+                        var ms = Regex.Match(sUrl, @"[?&]s=(\d+)");
+                        if (ms.Success) int.TryParse(ms.Groups[1].Value, out sn);
+                    }
+                    if (string.IsNullOrEmpty(sUrl)) return (sn, (JObject)null);
+                    if (!sUrl.Contains("rjson=")) sUrl += (sUrl.Contains('?') ? "&" : "?") + "rjson=true";
+                    return (sn, await CollapsJsonAsync(sUrl));
+                }
+                finally { gate.Release(); }
+            });
+            var loaded = await Task.WhenAll(seasonTasks);
+            var vset = new HashSet<string>();
+            foreach (var (sn, sj) in loaded.OrderBy(x => x.sn))
+            {
+                if (sj?["data"] is not JArray epArr || epArr.Count == 0) continue;
+                var eps = new JArray();
+                foreach (var ep in epArr.Children<JObject>())
+                {
+                    int en = (int?)(ep["e"] ?? ep["id"]) ?? (eps.Count + 1);
+                    string et = ((string)ep["name"] ?? (string)ep["title"] ?? "").Trim();
+                    eps.Add(new JObject { ["n"] = en, ["title"] = et });
+                    foreach (var v in ParseCollapsVoices((string)(ep["voice_name"] ?? ep["voice"] ?? ep["translate"])))
+                        if (vset.Add(v) && voices.Count < 14) voices.Add(v);
+                }
+                if (eps.Count > 0) seasons.Add(new JObject { ["s"] = sn, ["episodes"] = eps });
+            }
+        }
+        else if (tp == "episode" && top["data"] is JArray eData && eData.Count > 0)
+        {
+            var eps = new JArray();
+            var vset = new HashSet<string>();
+            foreach (var ep in eData.Children<JObject>())
+            {
+                int en = (int?)(ep["e"] ?? ep["id"]) ?? (eps.Count + 1);
+                string et = ((string)ep["name"] ?? (string)ep["title"] ?? "").Trim();
+                eps.Add(new JObject { ["n"] = en, ["title"] = et });
+                foreach (var v in ParseCollapsVoices((string)(ep["voice_name"] ?? ep["voice"] ?? ep["translate"])))
+                    if (vset.Add(v) && voices.Count < 14) voices.Add(v);
+            }
+            if (eps.Count > 0) seasons.Add(new JObject { ["s"] = 1, ["episodes"] = eps });
+        }
+
+        if (seasons.Count == 0) return empty;
+        return new JObject
+        {
+            ["ok"] = true,
+            ["imdb"] = imdb,
+            ["orid"] = orid,
+            ["title"] = ru,
+            ["orig"] = orig,
+            ["tier"] = tier,
+            ["voices"] = new JArray(voices),
+            ["seasons"] = seasons
+        };
+        });
+    }
+
+    static async Task<bool> CollapsAllowedForProfile(string media, long tmdb)
+    {
+        if (!Profiles.Enabled) return true;
+        if (!ProfilePolicy.SourceEnabled("online")) return false;
+        if (Profiles.Current?.Child != true) return true;
+        var filtered = await ProfilePolicy.Filter(new JObject { ["results"] = new JArray(new JObject { ["id"] = tmdb, ["media_type"] = media }) }) as JObject;
+        return (filtered?["results"] as JArray)?.Count > 0;
+    }
+
+    [HttpGet, AllowAnonymous]
+    [Route("home/collaps/resolve")]
+    public async Task<ActionResult> CollapsResolve(string media = "tv", long tmdb = 0)
+    {
+        if ((media != "tv" && media != "movie") || tmdb <= 0) return Json(new { error = "bad_args" }, 400);
+        if (!await CollapsAllowedForProfile(media, tmdb)) return Json(new { ok = false, blocked = true, voices = new JArray(), seasons = new JArray() });
+        return Json(await PartCollaps(media, tmdb));
+    }
+
+    [HttpGet, AllowAnonymous]
+    [Route("home/collaps/play")]
+    public async Task<ActionResult> CollapsPlay(string media = "tv", long tmdb = 0, int s = 0, int e = 1)
+    {
+        if ((media != "tv" && media != "movie") || tmdb <= 0) return Json(new { error = "bad_args" }, 400);
+        if (!await CollapsAllowedForProfile(media, tmdb)) return Json(new { ok = false, error = "blocked" }, 403);
+        var meta = await PartCollaps(media, tmdb);
+        if ((bool?)meta["ok"] != true) return Json(new { ok = false, error = "not_found" }, 404);
+
+        string imdb = (string)meta["imdb"] ?? "";
+        long orid = (long?)meta["orid"] ?? 0;
+        string ru = (string)meta["title"] ?? "";
+        string orig = (string)meta["orig"] ?? ru;
+        string q = $"imdb_id={Uri.EscapeDataString(imdb)}&kinopoisk_id=0&orid={orid}&title={Uri.EscapeDataString(ru)}&original_title={Uri.EscapeDataString(orig)}&s={(media == "tv" ? s : -1)}&rjson=true";
+        var top = await CollapsJsonAsync("/lite/collaps?" + q);
+        var data = top?["data"] as JArray;
+        if (data == null || data.Count == 0) return Json(new { ok = false, error = "stream_unavailable" }, 502);
+
+        JObject pick = media == "movie"
+            ? data[0] as JObject
+            : data.Children<JObject>().FirstOrDefault(d => (int?)(d["e"] ?? d["id"]) == e) ?? data.Children<JObject>().ElementAtOrDefault(Math.Max(0, e - 1));
+        if (pick == null) return Json(new { ok = false, error = "episode_not_found" }, 404);
+
+        string streamUrl = RelCollapsUrl((string)(pick["url"] ?? pick["stream"] ?? pick["link"]));
+        if (string.IsNullOrEmpty(streamUrl)) return Json(new { ok = false, error = "empty_url" }, 502);
+
+        var subs = new JArray();
+        if (pick["subtitles"] is JArray rawSubs)
+        {
+            foreach (var sub in rawSubs.Children<JObject>())
+            {
+                string su = RelCollapsUrl((string)sub["url"]);
+                if (!string.IsNullOrEmpty(su))
+                    subs.Add(new JObject { ["label"] = (string)sub["label"] ?? "Sub", ["url"] = su });
+            }
+        }
+        string hash = media == "tv" ? KpBridge.EpisodeHash(s, e, orig) : KpBridge.LampaHash(orig);
+        return Json(new
+        {
+            ok = true,
+            url = streamUrl,
+            subtitles = subs,
+            voices = meta["voices"] ?? new JArray(),
+            title = ru,
+            season = s,
+            ep = e,
+            hash
+        });
+    }
+
     // все части вместе (для «Продолжить»)
     static async Task<JObject> Collect(string media, long tmdb, string prof)
     {
         string profileId = Profiles.CurrentId;
-        var tk = PartKp(media, tmdb, prof); var ta = PartAnime(media, tmdb); var tt = PartTorrent(media, tmdb, profileId); var tl = PartLift(media, tmdb);
-        await Task.WhenAll(tk, ta, tt, tl);
-        var o = new JObject { ["kinopub_eps"] = tk.Result["kinopub_eps"] ?? new JArray(), ["anime"] = ta.Result["anime"] ?? new JArray(), ["torrent"] = tt.Result["torrent"], ["tvoices"] = tt.Result["tvoices"] ?? new JArray(), ["lift"] = tl.Result };
+        var tk = PartKp(media, tmdb, prof); var ta = PartAnime(media, tmdb); var tt = PartTorrent(media, tmdb, profileId); var tl = PartLift(media, tmdb); var tc = PartCollaps(media, tmdb);
+        await Task.WhenAll(tk, ta, tt, tl, tc);
+        var o = new JObject { ["kinopub_eps"] = tk.Result["kinopub_eps"] ?? new JArray(), ["anime"] = ta.Result["anime"] ?? new JArray(), ["torrent"] = tt.Result["torrent"], ["tvoices"] = tt.Result["tvoices"] ?? new JArray(), ["lift"] = tl.Result, ["collaps"] = tc.Result };
         if (tk.Result["kp"] != null) o["kp"] = tk.Result["kp"];
         return o;
     }
@@ -405,6 +634,12 @@ public class AltsController : BaseController
             foreach (var n in (JArray)x["eps"]) all.Add(((int?)x["season"] ?? 0, (int)n));
         foreach (var x in ((JArray)(data["lift"]?["seasons"] ?? new JArray())).Children<JObject>())
             all.Add(((int)x["s"], (int)x["e"]));
+        foreach (var sObj in ((JArray)(data["collaps"]?["seasons"] ?? new JArray())).Children<JObject>())
+        {
+            int sn = (int?)sObj["s"] ?? 0;
+            foreach (var epObj in (sObj["episodes"] as JArray ?? new JArray()).Children<JObject>())
+                all.Add((sn, (int?)epObj["n"] ?? 1));
+        }
 
         int ts = season, te = ep; bool exists = true;
         if (tv)
@@ -444,6 +679,14 @@ public class AltsController : BaseController
             if (lfTier >= 0)
                 alts.Add(new JObject { ["src"] = "lift", ["name"] = "Lift", ["tier"] = lfTier, ["item"] = lfItem, ["voices"] = lf["voices"] ?? new JArray() });
         }
+        var cl = data["collaps"] as JObject;
+        if ((bool?)cl?["ok"] == true)
+        {
+            var cSeasons = cl["seasons"] as JArray ?? new JArray();
+            bool hasTarget = !tv || cSeasons.Children<JObject>().Any(sObj => (int?)sObj["s"] == ts && (sObj["episodes"] as JArray ?? new JArray()).Children<JObject>().Any(epObj => (int?)epObj["n"] == te));
+            if (hasTarget)
+                alts.Add(new JObject { ["src"] = "collaps", ["name"] = "Collaps", ["tier"] = (int?)cl["tier"] ?? 1, ["voices"] = cl["voices"] ?? new JArray() });
+        }
         return Json(new { target = new { season = ts, ep = te, exists }, alts, torrent = data["torrent"] });
     }
 
@@ -469,6 +712,12 @@ public class AltsController : BaseController
             var lf = await PartLift(media, tmdb);
             return new JObject { ["lift"] = F(LiftTier(lf, maxHeight)) };
         }
+        if (part == "collaps")
+        {
+            var cl = await PartCollaps(media, tmdb);
+            int ct = (bool?)cl["ok"] == true ? ((int?)cl["tier"] ?? 1) : -1;
+            return new JObject { ["collaps"] = F(ct) };
+        }
         var tr = await PartTorrent(media, tmdb, Profiles.CurrentId);
         string label = (string)tr["torrent"]?["label"];
         string text = null;
@@ -486,8 +735,8 @@ public class AltsController : BaseController
     public async Task<ActionResult> SrcQ(string media = "tv", long tmdb = 0, string part = null, int max_height = 0)
     {
         if ((media != "tv" && media != "movie") || tmdb <= 0) return Json(new { error = "bad_args" }, 400);
-        if (part == "kinopub" || part == "anime" || part == "torrents" || part == "lift") return Json(await SourceQuality(part, media, tmdb, max_height));
-        var parts = await Task.WhenAll(SourceQuality("kinopub", media, tmdb, max_height), SourceQuality("anime", media, tmdb, max_height), SourceQuality("torrents", media, tmdb, max_height), SourceQuality("lift", media, tmdb, max_height));
+        if (part == "kinopub" || part == "anime" || part == "torrents" || part == "lift" || part == "collaps") return Json(await SourceQuality(part, media, tmdb, max_height));
+        var parts = await Task.WhenAll(SourceQuality("kinopub", media, tmdb, max_height), SourceQuality("anime", media, tmdb, max_height), SourceQuality("torrents", media, tmdb, max_height), SourceQuality("lift", media, tmdb, max_height), SourceQuality("collaps", media, tmdb, max_height));
         var all = new JObject();
         foreach (var one in parts) all.Merge(one);
         return Json(all);
@@ -555,6 +804,13 @@ public class AltsController : BaseController
             res["lift"] = lf["voices"] ?? new JArray();
             int lt = LiftTier(lf, max_height);
             res["lift_q"] = lt >= 0 ? CardQuality.Labels[lt] : null;
+        }
+        if (part == null || part == "collaps")
+        {
+            var cl = await PartCollaps(media, tmdb);
+            res["collaps"] = cl["voices"] ?? new JArray();
+            int ct = (bool?)cl["ok"] == true ? ((int?)cl["tier"] ?? 1) : -1;
+            res["collaps_q"] = ct >= 0 ? CardQuality.Labels[ct] : null;
         }
         return Json(res);
     }
