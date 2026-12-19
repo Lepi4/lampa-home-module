@@ -323,6 +323,8 @@ public static class CubCollections
         {
             var copy = (JObject)card.DeepClone();
             copy["source"] = "tmdb";
+            if ((string)copy["media_type"] is not ("movie" or "tv"))
+                copy["media_type"] = (copy["name"] != null || copy["first_air_date"] != null || copy["number_of_seasons"] != null) ? "tv" : "movie";
             normalized.Add(copy);
         }
         int totalPages = Math.Max(1, (int?)fetched["total_pages"] ?? 1);

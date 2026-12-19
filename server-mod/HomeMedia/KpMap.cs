@@ -666,11 +666,12 @@ public class KinoPubCardsController : BaseController
                 return new ContentResult { Content = "{\"error\":\"collection_unavailable\"}", ContentType = "application/json", StatusCode = 502 };
             if (Profiles.Enabled) colData = await ProfilePolicy.Filter(colData) as JObject ?? colData;
             var colResults = colData["results"] as JArray ?? new JArray();
+            await Availability.Filter(colResults, "movie", null, Prof(), 2200, strict: true);
             await CardQuality.Enrich(colResults);
             ReleasePolicy.DropBlocked(colResults);
             int totalPages = Math.Max(1, (int?)colData["total_pages"] ?? 1);
             int curPage = Math.Clamp(page, 1, 20);
-            return Json(new { results = colResults, page = curPage, total_pages = totalPages, has_more = curPage < totalPages });
+            return Json(new { results = colResults, page = curPage, total_pages = totalPages, has_more = curPage < totalPages, retry_page = colResults.Count == 0 && curPage < totalPages });
         }
         if (int.TryParse(Request.Query["strip"].FirstOrDefault(), out int stripN) && stripN > 0)
             return await HomeStrip(mode, Math.Clamp(stripN, 12, 30));
@@ -1321,6 +1322,55 @@ public class KinoPubCardsController : BaseController
         var map = AnimeCatalog.HasBatch(keys, maxBgWarm: 4);
         foreach (var (rc, k) in items)
             if (map.TryGetValue(k, out bool has)) rc["an_has"] = has;
+    }
+
+    // Фильтр качества и русских дорожек для штатных строк CUB («Огонь», «Сейчас смотрят»).
+    [HttpPost, AllowAnonymous]
+    [Route("home/cub/filter")]
+    public async Task<ActionResult> CubFilter()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        const int maxBytes = 262144;
+        if (Request.ContentLength > maxBytes)
+            return new ContentResult { Content = "{\"error\":\"body_too_large\"}", ContentType = "application/json; charset=utf-8", StatusCode = 413 };
+        string raw;
+        using (var ms = new System.IO.MemoryStream())
+        {
+            var buf = new byte[8192];
+            int read;
+            while ((read = await Request.Body.ReadAsync(buf, 0, buf.Length, HttpContext.RequestAborted)) > 0)
+            {
+                if (ms.Length + read > maxBytes)
+                    return new ContentResult { Content = "{\"error\":\"body_too_large\"}", ContentType = "application/json; charset=utf-8", StatusCode = 413 };
+                ms.Write(buf, 0, read);
+            }
+            raw = System.Text.Encoding.UTF8.GetString(ms.ToArray());
+        }
+        JObject body;
+        try { body = JObject.Parse(raw); }
+        catch { return new ContentResult { Content = "{\"error\":\"invalid_json\"}", ContentType = "application/json; charset=utf-8", StatusCode = 400 }; }
+        if (body["results"] is not JArray rawResults)
+            return new ContentResult { Content = "{\"error\":\"bad_results\"}", ContentType = "application/json; charset=utf-8", StatusCode = 400 };
+
+        string media = (string)body["media"] == "tv" ? "tv" : "movie";
+        var results = new JArray();
+        foreach (var item in rawResults.Children<JObject>().Take(40))
+        {
+            var copy = (JObject)item.DeepClone();
+            if ((string)copy["media_type"] is not ("movie" or "tv"))
+                copy["media_type"] = (copy["name"] != null || copy["first_air_date"] != null || copy["number_of_seasons"] != null) ? "tv" : media;
+            results.Add(copy);
+        }
+
+        if (Profiles.Enabled)
+        {
+            var filtered = await ProfilePolicy.Filter(new JObject { ["results"] = results }) as JObject;
+            results = filtered?["results"] as JArray ?? results;
+        }
+        await Availability.Filter(results, media, null, Prof(), 2500, strict: true);
+        await CardQuality.Enrich(results);
+        ReleasePolicy.DropBlocked(results);
+        return Json(new { results });
     }
 
     // Есть ли тайтлы в Кинопаб: keys=movie:603,tv:1396 -> { "movie:603": 113, "tv:1396": 0 }

@@ -6,14 +6,25 @@ const path = require('node:path');
 
 const kinopubSrc = fs.readFileSync(path.join(__dirname, '../HomeMedia/kinopub.js'), 'utf8');
 
-test('promoteFireRow moves top/fire/ immediately after now_playing on main', () => {
-  const start = kinopubSrc.indexOf('  function promoteFireRow()');
+test('promoteFireRow moves top/fire/ immediately after now_playing and wraps both with /home/cub/filter', () => {
+  const start = kinopubSrc.indexOf('  function wrapCubFilter(');
   const end = kinopubSrc.indexOf('  // Долгое удержание:', start);
   assert.ok(start > 0 && end > start);
-  const nowPlaying = function () { return '/movie/now_playing'; };
-  const other = function () { return '/other'; };
-  const fire = function () { return 'top/fire/movie'; };
+  const ajaxCalls = [];
+  const nowPlaying = function (cb) { return cb({ url: '/movie/now_playing', title: 'Сейчас смотрят', icon_svg: '<svg/>', results: [{ id: 1 }, { id: 2 }] }); };
+  const other = function (cb) { return cb({ url: '/other', results: [{ id: 3 }] }); };
+  const fire = function (cb) { return cb({ url: 'top/fire/movie', title: 'Огонь', results: [{ id: 4 }, { id: 5 }] }); };
   const ctx = {
+    BASE: 'http://server:9118',
+    hdr: () => ({ 'X-KP-Profile': 'p1' }),
+    $: {
+      ajax: opts => {
+        ajaxCalls.push(opts);
+        const parsed = JSON.parse(opts.data);
+        if (parsed.results[0].id === 1) opts.success({ results: [{ id: 1, release_quality: '4K' }] });
+        else opts.error();
+      }
+    },
     Lampa: {
       ContentRows: {
         call: function (screen, params, calls) {
@@ -26,8 +37,31 @@ test('promoteFireRow moves top/fire/ immediately after now_playing on main', () 
   vm.runInContext(kinopubSrc.slice(start, end) + '\npromoteFireRow();', ctx);
   const calls = [];
   ctx.Lampa.ContentRows.call('main', {}, calls);
-  assert.equal(calls.indexOf(nowPlaying), 0);
-  assert.equal(calls.indexOf(fire), 1);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[0].__home_avail_wrapped, true);
+  assert.equal(calls[1].__home_avail_wrapped, true);
+  assert.equal(calls[2], other);
+
+  let nowOut, fireOut, emptyOut;
+  calls[0](j => { nowOut = j; });
+  assert.equal(nowOut.title, 'Сейчас смотрят');
+  assert.equal(nowOut.icon_svg, '<svg/>');
+  assert.equal(nowOut.results.length, 1);
+  assert.equal(nowOut.results[0].release_quality, '4K');
+  assert.equal(ajaxCalls[0].url, 'http://server:9118/home/cub/filter');
+  assert.equal(ajaxCalls[0].type, 'POST');
+
+  // graceful fallback on error preserves original results
+  calls[1](j => { fireOut = j; });
+  assert.equal(fireOut.title, 'Огонь');
+  assert.equal(fireOut.results.length, 2);
+
+  // empty results skip POST
+  const emptyWrap = ctx.wrapCubFilter(cb => cb({ results: [] }), 'movie');
+  const before = ajaxCalls.length;
+  emptyWrap(j => { emptyOut = j; });
+  assert.equal(ajaxCalls.length, before);
+  assert.equal(emptyOut.results.length, 0);
 });
 
 test('kinopub row order keeps continue at 0 and moves remaining rows to >= 9', () => {

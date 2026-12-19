@@ -2929,8 +2929,38 @@
     } catch (e) {}
   }
 
+  function wrapCubFilter(origFn, mediaHint) {
+    if (!origFn || origFn.__home_avail_wrapped) return origFn;
+    var wrapped = function (cb) {
+      return origFn(function (json) {
+        if (!json || !Array.isArray(json.results) || !json.results.length) {
+          cb(json);
+          return;
+        }
+        $.ajax({
+          url: BASE + '/home/cub/filter',
+          type: 'POST',
+          contentType: 'application/json; charset=utf-8',
+          dataType: 'json',
+          timeout: 5500,
+          cache: false,
+          headers: hdr(),
+          data: JSON.stringify({ results: json.results.slice(0, 40), media: mediaHint || 'movie' }),
+          success: function (d) {
+            if (d && Array.isArray(d.results)) json.results = d.results;
+            cb(json);
+          },
+          error: function () { cb(json); }
+        });
+      });
+    };
+    wrapped.__home_avail_wrapped = true;
+    return wrapped;
+  }
+
   // На главной CUB строка «Огонь» (top/fire/) может уехать во 2-3 пакет после «Сейчас смотрят» (now_playing).
-  // Переставляем её сразу за «Сейчас смотрят», чтобы обе грузились в первом пакете (parts_limit=6).
+  // Переставляем её сразу за «Сейчас смотрят», чтобы обе грузились в первом пакете (parts_limit=6),
+  // и прогоняем обе через серверный фильтр качества и русских дорожек (/home/cub/filter).
   function promoteFireRow() {
     try {
       var CR = Lampa.ContentRows;
@@ -2940,7 +2970,7 @@
       CR.call = function (screen, params, calls) {
         var res = orig.apply(this, arguments);
         try {
-          if (screen === 'main' && Array.isArray(calls) && calls.length > 2) {
+          if (screen === 'main' && Array.isArray(calls) && calls.length > 0) {
             var nowIdx = -1, fireIdx = -1;
             for (var i = 0; i < calls.length; i++) {
               var s = String(calls[i] || '');
@@ -2950,6 +2980,16 @@
             if (nowIdx >= 0 && fireIdx > nowIdx + 1) {
               var fn = calls.splice(fireIdx, 1)[0];
               calls.splice(nowIdx + 1, 0, fn);
+              fireIdx = nowIdx + 1;
+            }
+            if (nowIdx >= 0) calls[nowIdx] = wrapCubFilter(calls[nowIdx], 'movie');
+            if (fireIdx >= 0) calls[fireIdx] = wrapCubFilter(calls[fireIdx], 'movie');
+          } else if (screen === 'category' && Array.isArray(calls)) {
+            var catMedia = (params && params.url === 'tv') ? 'tv' : 'movie';
+            for (var j = 0; j < calls.length; j++) {
+              if (String(calls[j] || '').indexOf('top/fire/') >= 0) {
+                calls[j] = wrapCubFilter(calls[j], catMedia);
+              }
             }
           }
         } catch (e) {}
