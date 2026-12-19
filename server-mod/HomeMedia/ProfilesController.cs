@@ -105,7 +105,7 @@ public class ProfilesController : BaseController
         var chosen=string.IsNullOrEmpty(id)?null:Profiles.Get(id);
         return chosen!=null&&!(bool)chosen["archived"]?chosen:Profiles.Get(Profiles.DefaultId);
     }
-    static readonly HashSet<string> RowsAllowed=new(){"continue","history","watching","watching_anime","watching_cartoons","my_movies","my_cartoons","new_movie","new_serial","top_new","anime","ru_serial","ru_movie","new_cartoon","new_cartoon_series","youtube","vk"};
+    static readonly HashSet<string> RowsAllowed=new(){"continue","history","watching","watching_anime","watching_cartoons","my_movies","my_cartoons","new_movie","new_serial","top_new","collections","anime","ru_serial","ru_movie","new_cartoon","new_cartoon_series","youtube","vk"};
 
     [HttpGet,AllowAnonymous,Route("home/profiles")]
     public ActionResult List()=>J(new {enabled=Profiles.Enabled,test_instance=Profiles.IsTest,profiles=new JArray(Profiles.List().Children<JObject>().Select(p=>new JObject { ["id"]=p["id"],["name"]=p["name"],["is_child"]=p["is_child"],["has_pin"]=p["has_pin"] }))});

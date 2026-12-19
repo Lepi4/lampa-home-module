@@ -316,10 +316,16 @@
     if (!item || !infoOn()) { box.classList.add('hidden'); return; }
     infoT = setTimeout(function () {                       // небольшая задержка: при быстрой прокрутке описание не мигает
       var yt = !!item.published || item.channel_id !== undefined || (item.thumb && !item.poster_path);
+      var col = !!item.is_collection || item.media_type === 'collection';
       var h = '', meta = [];
       var title = item.title || item.name || '';
       h += '<div class="it">' + esc(title) + '</div>';
-      if (yt) {
+      if (col) {
+        var cnt = parseInt(item.items_count, 10) || 0;
+        var label = cnt > 0 ? ('Подборка · ' + cnt + ' ' + colWord(cnt)) : 'Подборка';
+        meta.push(label);
+        if (item.username) meta.push(esc(item.username));
+      } else if (yt) {
         if (item.channel) meta.push(esc(item.channel));
         var dd = item.published ? dateLabel(item.published) : (item.ago || ''); if (dd) meta.push(dd);
         var du = fmtDur(item.duration); if (du) meta.push(du);
@@ -344,6 +350,7 @@
     }, 160);
   }
   function esc(t) { return String(t == null ? '' : t).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function colWord(n) { n = Math.abs(n) % 100; if (n > 10 && n < 20) return 'тайтлов'; var r = n % 10; return r === 1 ? 'тайтл' : (r >= 2 && r <= 4 ? 'тайтла' : 'тайтлов'); }
 
   // ---------- фокус и навигация ----------
   function focusables() { return state.nav; }
@@ -498,6 +505,10 @@
 
   function cardMenu(e, rowId) {
     var it = e._item, title = it.title || it.name || '';
+    if (rowId === 'collections' || it.is_collection || it.media_type === 'collection') {
+      menuShow(title, [['Открыть', null, function () { menuClose(); e._act(); }], ['Закрыть', null, menuClose]]);
+      return;
+    }
     if(it.history_card){
       menuShow(title,[['Открыть',null,function(){menuClose();e._act();}],['Убрать из истории',null,function(){
         writeApi('/home/history/hide',{card:it.history_card},function(d){if(!d.ok){toast('Не удалось изменить историю');return;}
@@ -1021,18 +1032,20 @@
   function cardEl(item, row) {
     var yt = row.id === 'youtube' || item.provider === 'youtube';
     var vk = row.id === 'vk' || item.provider === 'vk';
+    var col = row.id === 'collections' || !!item.is_collection || item.media_type === 'collection';
     var c = el('div', 'card ' + row.style);
     var img = document.createElement('img'); img.alt = ''; img.decoding = 'async';
     var src = '';
     if (yt) src = item.thumb ? state.server + '/yt/p?u=' + b64url(item.thumb) : '';
     else if (vk) src = item.thumb ? state.server + '/vk/p?u=' + b64url(item.thumb) : '';
+    else if (col) { var cbp = item.backdrop_path || item.poster_path; src = cbp ? state.server + '/tmdb/img/t/p/w500' + (cbp[0] === '/' ? cbp : '/' + cbp) : ''; }
     else if (item.wrestling || item.kp_legacy || item.lift_only) src = item.img || '';
     else if (row.style === 'wide') { var bp = item.backdrop_path || item.poster_path; src = bp ? state.server + '/tmdb/img/t/p/w500' + bp : ''; }
     else src = item.poster_path ? state.server + '/tmdb/img/t/p/w342' + item.poster_path : '';
     deferPoster(img, src);
     var pic = el('div', 'pic'); pic.appendChild(img);
     var title = item.title || item.name || '';
-    if (item.lift_only && !src) pic.appendChild(el('div', 'noposter', title));
+    if ((item.lift_only || col) && !src) pic.appendChild(el('div', 'noposter', title));
     c.appendChild(pic);
     c.appendChild(el('div', 'ttl', title));
     if(item.history_episode)pic.appendChild(el('div','hist',item.history_episode));
@@ -1040,6 +1053,9 @@
       var d = item.published ? dateLabel(item.published) : (item.ago || '');
       if (d) pic.appendChild(el('div', 'dt', d));
       var dur = fmtDur(item.duration); if (dur) pic.appendChild(el('div', 'dur', dur));
+    } else if (col) {
+      var cnt = parseInt(item.items_count, 10) || 0;
+      if (cnt > 0) pic.appendChild(el('div', 'dur', cnt + ' ' + colWord(cnt)));
     } else {
       var isTv = item.wrestling || item.media_type === 'tv' || !!item.name || !!item.first_air_date;
       if (isTv) pic.appendChild(el('div', 'tvl', 'TV'));
@@ -1055,7 +1071,10 @@
       if (!q && !item.wrestling && !item.kp_legacy && !item.lift_only) needQuality(item, c, isTv);
     }
     c._act = function () {
-      if (vk && item.vk_album) {
+      if (col) {
+        var openCol = '(function(a,b){window.__mc_ret=1;var n=0;var generation=window.__mc_nav_id;var t=null;function run(){if(generation!==window.__mc_nav_id)return;if(window.__kp_section){clearInterval(t);window.__kp_section(a,b,true)}else if(++n<=80)t=setTimeout(run,100)}run()})';
+        lampaGo(JSON.stringify({ js: openCol, arg: JSON.stringify(title) + ',' + JSON.stringify('collection:' + item.id), keep: false }));
+      } else if (vk && item.vk_album) {
         var open = '(function(a,b){window.__mc_ret=1;var n=0;var generation=window.__mc_nav_id;var t=null;function run(){if(generation!==window.__mc_nav_id)return;if(window.__vk&&window.__vk.openAlbum){clearInterval(t);window.__vk.openAlbum(a,b)}else if(++n<=80)t=setTimeout(run,100)}run()})';
         lampaGo(JSON.stringify({ js: open, arg: JSON.stringify(item.vk_album) + ',' + JSON.stringify(title), keep: false }));
       } else if (vk) {
@@ -1272,10 +1291,10 @@
   // ключ карточки — тип:id (в смешанных рядах фильм и сериал могут иметь один числовой id); подпись включает всё, что рисуется на карточке:
   // иначе при неизменном наборе id счётчик новых серий, качество и рейтинг навсегда оставались прежними
   function strHash(s) { var h = 0; s = String(s); for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36) + ':' + s.length; }
-  function cardKey(x) { return (x.media_type || (x.name || x.first_air_date ? 'tv' : 'movie')) + ':' + x.id; }
+  function cardKey(x) { return (x && (x.is_collection || x.media_type === 'collection') ? 'collection' : (x.media_type || (x.name || x.first_air_date ? 'tv' : 'movie'))) + ':' + x.id; }
   function sig(list) {
     return (list || []).map(function (x) {
-      return [cardKey(x), x.kp_new, x.kp_new_kp, x.kp_new_tor, x.kp_new_an, x.kp_new_lf, x.an_has === undefined ? '' : (x.an_has ? 1 : 0), x.lf_has === undefined ? '' : (x.lf_has ? 1 : 0), x.release_quality || x.cp_quality || '', x.vote_average || '', x.poster_path || x.img || x.thumb || '', x.title || x.name || '', x.wr_new || '', x.watch_pct || '', x.kp_id || '', x.backdrop_path || '', strHash(x.overview || ''), x.history_episode || '', x.published || '', x.ago || '', x.duration || '', x.channel || '', x.release_date || x.first_air_date || ''].join('~');
+      return [cardKey(x), x.kp_new, x.kp_new_kp, x.kp_new_tor, x.kp_new_an, x.kp_new_lf, x.an_has === undefined ? '' : (x.an_has ? 1 : 0), x.lf_has === undefined ? '' : (x.lf_has ? 1 : 0), x.release_quality || x.cp_quality || '', x.vote_average || '', x.poster_path || x.img || x.thumb || '', x.title || x.name || '', x.wr_new || '', x.watch_pct || '', x.kp_id || '', x.backdrop_path || '', strHash(x.overview || ''), x.history_episode || '', x.published || '', x.ago || '', x.duration || '', x.channel || '', x.release_date || x.first_air_date || '', x.items_count || '', x.is_collection ? '1' : ''].join('~');
     }).join('|');
   }
 
@@ -1315,7 +1334,7 @@
     releasePosters(strip);
     strip.innerHTML = '';
     items.forEach(function (it) { var c = cardEl(it, row); c._item = it; strip.appendChild(c); });
-    strip.appendChild(allEl(row));
+    if (row.id !== 'collections') strip.appendChild(allEl(row));
     box.classList.remove('hidden');
     rebuildNav();
     if (focusedId != null) { var idx = items.map(function (x) { return cardKey(x); }).indexOf(focusedId); if (idx >= 0) setFocus(state.r, idx, true); }
@@ -1663,7 +1682,7 @@
     rebuildNav(); setFocus(state.nav.length > 1 ? 1 : 0, 0, true);
     if (!state.setupOpen && !(userContext && userContext.profile.is_child)) promptPlaybackAccess();
     var dev = MC.deviceId();
-    api('/home/shell/config?dev=' + encodeURIComponent(dev) + '&profile=' + encodeURIComponent(state.profile), function (c) {
+    api('/home/shell/config?dev=' + encodeURIComponent(dev) + '&profile=' + encodeURIComponent(state.profile) + '&caps=collections', function (c) {
       state.dev = c.dev || {}; save('mc_dev', state.dev); try { localStorage.setItem(clockCacheKey(), String((state.dev || {}).mc_clock != null ? state.dev.mc_clock : '1')); } catch (e) {}
       state.channelSpeed = Math.max(0, parseInt(c.channel_speed_mbps, 10) || 0);
       syncAfr(); applyWall(); inheritWall(); applyClock();

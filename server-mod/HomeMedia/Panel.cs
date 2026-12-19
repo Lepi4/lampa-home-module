@@ -10,6 +10,7 @@ using System.IO;
 using System.Net.Http;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace HomeMedia;
@@ -161,6 +162,186 @@ public static class DeviceStore
             }
             return arr;
         });
+}
+
+public static class CubCollections
+{
+    static readonly SemaphoreSlim listLock = new(1, 1);
+    static readonly SemaphoreSlim pageLock = new(1, 1);
+    static JArray listCache;
+    static DateTime listAt;
+    static DateTime listFailAt;
+    static readonly Dictionary<string, (JObject data, DateTime at)> pageCache = new();
+    static readonly Dictionary<string, DateTime> pageFailAt = new();
+
+    static string Domain()
+    {
+        try
+        {
+            string initPath = Path.Combine(Directory.GetCurrentDirectory(), "init.conf");
+            if (File.Exists(initPath))
+            {
+                string d = ((string)JObject.Parse(File.ReadAllText(initPath))["cub"]?["domain"] ?? "").Trim();
+                if (!string.IsNullOrEmpty(d)) return d;
+            }
+        }
+        catch { }
+        return "cub.red";
+    }
+
+    static string ProxyUrl()
+    {
+        try { return NetworkProxy.Resolve(NetworkProxy.Load(), "cub"); }
+        catch { return ""; }
+    }
+
+    static async Task<JObject> FetchJsonAsync(string url)
+    {
+        string proxy = ProxyUrl();
+        using var handler = new SocketsHttpHandler
+        {
+            Proxy = NetworkProxy.Web(proxy),
+            UseProxy = proxy.Length > 0,
+            AllowAutoRedirect = false,
+            ConnectTimeout = TimeSpan.FromSeconds(6)
+        };
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.TryAddWithoutValidation("User-Agent", "HomeMedia/1.0");
+        using var resp = await client.SendAsync(req);
+        if ((int)resp.StatusCode != 200) return null;
+        string raw = await resp.Content.ReadAsStringAsync();
+        if (string.IsNullOrWhiteSpace(raw) || raw.TrimStart().StartsWith("<")) return null;
+        return JObject.Parse(raw);
+    }
+
+    public static async Task<JArray> GetListAsync()
+    {
+        if (listCache != null && DateTime.UtcNow - listAt < TimeSpan.FromMinutes(60))
+            return (JArray)listCache.DeepClone();
+        if (DateTime.UtcNow - listFailAt < TimeSpan.FromSeconds(60))
+            return listCache != null ? (JArray)listCache.DeepClone() : null;
+
+        await listLock.WaitAsync();
+        try
+        {
+            if (listCache != null && DateTime.UtcNow - listAt < TimeSpan.FromMinutes(60))
+                return (JArray)listCache.DeepClone();
+            if (DateTime.UtcNow - listFailAt < TimeSpan.FromSeconds(60))
+                return listCache != null ? (JArray)listCache.DeepClone() : null;
+
+            string dom = Domain();
+            var merged = new JArray();
+            var seen = new HashSet<long>();
+            foreach (string cat in new[] { "new", "top" })
+            {
+                JObject json = null;
+                try { json = await FetchJsonAsync($"https://{dom}/api/collections/list?category={cat}"); } catch { }
+                var arr = json?["results"] as JArray;
+                if (arr == null) continue;
+                foreach (var item in arr.Children<JObject>())
+                {
+                    if (!long.TryParse((string)item["id"], out long cid) || cid <= 0 || !seen.Add(cid)) continue;
+                    string title = ((string)item["title"] ?? "").Trim();
+                    if (title.Length == 0) continue;
+                    if (char.IsLower(title[0])) title = char.ToUpper(title[0]) + title.Substring(1);
+                    merged.Add(new JObject
+                    {
+                        ["id"] = cid,
+                        ["title"] = title,
+                        ["backdrop_path"] = (string)item["backdrop_path"] ?? "",
+                        ["items_count"] = (int?)item["items_count"] ?? 0,
+                        ["username"] = (string)item["username"] ?? "",
+                        ["is_collection"] = true,
+                        ["media_type"] = "collection"
+                    });
+                    if (merged.Count >= 40) break;
+                }
+                if (merged.Count >= 40) break;
+            }
+
+            if (merged.Count == 0)
+            {
+                listFailAt = DateTime.UtcNow;
+                return listCache != null ? (JArray)listCache.DeepClone() : null;
+            }
+
+            long firstId = (long)merged[0]["id"];
+            var probe = await GetItemsAsync(firstId, 1);
+            if (probe == null)
+            {
+                listFailAt = DateTime.UtcNow;
+                return listCache != null ? (JArray)listCache.DeepClone() : null;
+            }
+
+            listCache = merged;
+            listAt = DateTime.UtcNow;
+            return (JArray)listCache.DeepClone();
+        }
+        finally
+        {
+            listLock.Release();
+        }
+    }
+
+    public static async Task<JObject> GetItemsAsync(long id, int page)
+    {
+        if (id < 1 || id > 999999999) return null;
+        page = Math.Clamp(page, 1, 20);
+        string key = id + ":" + page;
+
+        await pageLock.WaitAsync();
+        try
+        {
+            if (pageCache.TryGetValue(key, out var hit) && DateTime.UtcNow - hit.at < TimeSpan.FromMinutes(60))
+                return (JObject)hit.data.DeepClone();
+            if (pageFailAt.TryGetValue(key, out var failAt) && DateTime.UtcNow - failAt < TimeSpan.FromSeconds(60))
+                return pageCache.TryGetValue(key, out hit) ? (JObject)hit.data.DeepClone() : null;
+        }
+        finally
+        {
+            pageLock.Release();
+        }
+
+        string dom = Domain();
+        JObject fetched = null;
+        try { fetched = await FetchJsonAsync($"https://tmdb.{dom}/collections/{id}?page={page}&email="); } catch { }
+        var rawResults = fetched?["results"] as JArray;
+        if (rawResults == null)
+        {
+            await pageLock.WaitAsync();
+            try
+            {
+                pageFailAt[key] = DateTime.UtcNow;
+                return pageCache.TryGetValue(key, out var hit) ? (JObject)hit.data.DeepClone() : null;
+            }
+            finally { pageLock.Release(); }
+        }
+
+        var normalized = new JArray();
+        foreach (var card in rawResults.Children<JObject>())
+        {
+            var copy = (JObject)card.DeepClone();
+            copy["source"] = "tmdb";
+            normalized.Add(copy);
+        }
+        int totalPages = Math.Max(1, (int?)fetched["total_pages"] ?? 1);
+        var result = new JObject { ["results"] = normalized, ["page"] = page, ["total_pages"] = totalPages };
+
+        await pageLock.WaitAsync();
+        try
+        {
+            pageFailAt.Remove(key);
+            pageCache[key] = (result, DateTime.UtcNow);
+            if (pageCache.Count > 200)
+            {
+                foreach (var oldKey in pageCache.Where(kv => DateTime.UtcNow - kv.Value.at > TimeSpan.FromMinutes(90)).Select(kv => kv.Key).ToList())
+                    pageCache.Remove(oldKey);
+            }
+            return (JObject)result.DeepClone();
+        }
+        finally { pageLock.Release(); }
+    }
 }
 
 [ProfileResult]
@@ -600,9 +781,27 @@ public class PanelController : BaseController
     }
     // состав главного экрана оболочки: ряды (порядок и адреса данных), переключаемые ряды по настройкам устройства
     [HttpGet, AllowAnonymous]
-    [Route("home/shell/config")]
-    public ActionResult ShellConfig(string dev = null, string profile = null)
+    [Route("home/collections")]
+    public async Task<ActionResult> Collections()
     {
+        if (Profiles.Enabled && Profiles.Current?.Child == true)
+            return Json(new { results = new JArray() });
+        var list = await CubCollections.GetListAsync();
+        if (list == null)
+        {
+            Response.Headers["Cache-Control"] = "no-store";
+            return new ContentResult { Content = "{\"results\":[],\"error\":\"collections_unavailable\"}", ContentType = "application/json; charset=utf-8", StatusCode = 503 };
+        }
+        return Json(new { results = list });
+    }
+
+    // состав главного экрана оболочки: ряды (порядок и адреса данных), переключаемые ряды по настройкам устройства
+    [HttpGet, AllowAnonymous]
+    [Route("home/shell/config")]
+    public ActionResult ShellConfig(string dev = null, string profile = null, string caps = null)
+    {
+        bool hasCollectionsCap = (caps ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Contains("collections", StringComparer.OrdinalIgnoreCase);
         string prof = string.IsNullOrEmpty(profile) ? "main" : profile;
         JObject cfg = new JObject();
         if (DeviceStore.ValidId(dev)) { try { cfg = DeviceStore.Hello(dev, null, null) ?? new JObject(); } catch { } }
@@ -637,6 +836,15 @@ public class PanelController : BaseController
             Row("new_cartoon_series", "Мультсериалы", P("new_cartoon_series"), "poster")
         };
         if (!On("mc_top", true)) { foreach (var tr in rows.Children<JObject>().Where(x => (string)x["id"] == "top_new").ToList()) tr.Remove(); }
+        if (hasCollectionsCap && !(Profiles.Enabled && Profiles.Current?.Child == true))
+        {
+            int insertAt = -1;
+            for (int i = 0; i < rows.Count; i++)
+                if ((string)rows[i]["id"] == "top_new") { insertAt = i + 1; break; }
+            var colRow = Row("collections", "Подборки", "/home/collections", "wide");
+            if (insertAt >= 0 && insertAt <= rows.Count) rows.Insert(insertAt, colRow);
+            else rows.Add(colRow);
+        }
         string ytPack = string.IsNullOrEmpty((string)cfg["ytprof"]) ? "main" : (string)cfg["ytprof"];
         if (Profiles.Enabled && Profiles.Current != null) { YtStore.AdoptDeviceChoice(ytPack); ytPack = YtStore.ResolvePack(null); }
         if (On("mc_yt", true) && ProfilePolicy.SourceEnabled("youtube")) rows.Add(Row("youtube", "YouTube · подписки", $"/yt/feed?n=30&profile={Uri.EscapeDataString(ytPack)}", "wide"));

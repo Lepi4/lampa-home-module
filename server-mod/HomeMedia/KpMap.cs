@@ -654,6 +654,24 @@ public class KinoPubCardsController : BaseController
         using var _sb = sb;
         // Hiding/clearing history must be visible on the very next request.
         if(mode=="history")return await CardsCore(mode,page);
+        if (mode != null && mode.StartsWith("collection:", StringComparison.Ordinal))
+        {
+            if (Profiles.Enabled && Profiles.Current?.Child == true)
+                return Json(new { results = new JArray(), page = 1, total_pages = 1, has_more = false });
+            var m = System.Text.RegularExpressions.Regex.Match(mode, @"^collection:(\d{1,9})$");
+            if (!m.Success || !long.TryParse(m.Groups[1].Value, out long colId) || colId < 1)
+                return new ContentResult { Content = "{\"error\":\"bad_collection\"}", ContentType = "application/json", StatusCode = 400 };
+            var colData = await CubCollections.GetItemsAsync(colId, page);
+            if (colData == null)
+                return new ContentResult { Content = "{\"error\":\"collection_unavailable\"}", ContentType = "application/json", StatusCode = 502 };
+            if (Profiles.Enabled) colData = await ProfilePolicy.Filter(colData) as JObject ?? colData;
+            var colResults = colData["results"] as JArray ?? new JArray();
+            await CardQuality.Enrich(colResults);
+            ReleasePolicy.DropBlocked(colResults);
+            int totalPages = Math.Max(1, (int?)colData["total_pages"] ?? 1);
+            int curPage = Math.Clamp(page, 1, 20);
+            return Json(new { results = colResults, page = curPage, total_pages = totalPages, has_more = curPage < totalPages });
+        }
         if (int.TryParse(Request.Query["strip"].FirstOrDefault(), out int stripN) && stripN > 0)
             return await HomeStrip(mode, Math.Clamp(stripN, 12, 30));
         string key = $"{Profiles.CurrentId}|{Profiles.Current?.PolicyRev}|{sbx}|{mode}|{page}|{Prof()}|{Request.Query["dev"].FirstOrDefault()}|{Request.Query["months"].FirstOrDefault()}";

@@ -1672,7 +1672,7 @@
       // Глубина после открытия раздела. Иначе «Назад» снимает главную Lampa, которая была на экране до пуша.
       if (fromShell) { window.__mc_base = Lampa.Activity.all().length; window.__mc_ret = 2; }
     };
-    if(window.HomeUser&&!/^fresh_|^bookmark:/.test(mode))show();else ensureAuth(show);
+    if(/^collection:/.test(mode)||(window.HomeUser&&!/^fresh_|^bookmark:/.test(mode)))show();else ensureAuth(show);
   }
 
   // ---------- закладки ----------
