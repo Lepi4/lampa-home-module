@@ -245,11 +245,15 @@ public static class CubCollections
                     string title = ((string)item["title"] ?? "").Trim();
                     if (title.Length == 0) continue;
                     if (char.IsLower(title[0])) title = char.ToUpper(title[0]) + title.Substring(1);
+                    string bp = ((string)item["backdrop_path"] ?? (string)item["poster_path"] ?? (string)item["img"] ?? "").Trim();
+                    var tmdbMatch = Regex.Match(bp, @"^https?://(?:image\.tmdb\.org|imagetmdb\.com)/t/p/[^/]+(/.+)$", RegexOptions.IgnoreCase);
+                    if (tmdbMatch.Success) bp = tmdbMatch.Groups[1].Value;
+                    else if (bp.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || bp.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) bp = "";
                     merged.Add(new JObject
                     {
                         ["id"] = cid,
                         ["title"] = title,
-                        ["backdrop_path"] = (string)item["backdrop_path"] ?? "",
+                        ["backdrop_path"] = bp,
                         ["items_count"] = (int?)item["items_count"] ?? 0,
                         ["username"] = (string)item["username"] ?? "",
                         ["is_collection"] = true,
@@ -272,6 +276,28 @@ public static class CubCollections
             {
                 listFailAt = DateTime.UtcNow;
                 return listCache != null ? (JArray)listCache.DeepClone() : null;
+            }
+
+            // Backfill missing/non-TMDB cover paths from first item (up to 8 collections per cache refresh)
+            int backfilled = 0;
+            foreach (var col in merged.Children<JObject>())
+            {
+                if (!string.IsNullOrEmpty((string)col["backdrop_path"])) continue;
+                if (backfilled >= 8) break;
+                long cid = (long)col["id"];
+                JObject items = cid == firstId ? probe : null;
+                if (items == null)
+                {
+                    try { items = await GetItemsAsync(cid, 1); } catch { }
+                    backfilled++;
+                }
+                var firstWithImg = (items?["results"] as JArray)?.Children<JObject>()
+                    .FirstOrDefault(x => !string.IsNullOrEmpty((string)x["backdrop_path"]) || !string.IsNullOrEmpty((string)x["poster_path"]));
+                if (firstWithImg != null)
+                {
+                    string fb = ((string)firstWithImg["backdrop_path"] ?? (string)firstWithImg["poster_path"] ?? "").Trim();
+                    if (fb.StartsWith("/")) col["backdrop_path"] = fb;
+                }
             }
 
             listCache = merged;
@@ -327,7 +353,7 @@ public static class CubCollections
                 copy["media_type"] = (copy["name"] != null || copy["first_air_date"] != null || copy["number_of_seasons"] != null) ? "tv" : "movie";
             normalized.Add(copy);
         }
-        int totalPages = Math.Max(1, (int?)fetched["total_pages"] ?? 1);
+        int totalPages = Math.Clamp((int?)fetched["total_pages"] ?? 1, 1, 20);
         var result = new JObject { ["results"] = normalized, ["page"] = page, ["total_pages"] = totalPages };
 
         await pageLock.WaitAsync();

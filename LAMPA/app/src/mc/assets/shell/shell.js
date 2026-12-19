@@ -370,7 +370,7 @@
     state.r = r; state.c = c; state.mem[nav[r].id] = c;
     var e = items[c];
     e.classList.add('focus');
-    for (var near = Math.max(0, c - 1); near <= Math.min(items.length - 1, c + 2); near++) loadCardPoster(items[near]);
+    for (var near = Math.max(0, c - 2); near <= Math.min(items.length - 1, c + 6); near++) loadCardPoster(items[near]);
     showInfo(e._item || null);
     var strip = nav[r].strip;
     if (strip && strip.scrollWidth > strip.clientWidth) {
@@ -1020,7 +1020,7 @@
     if (!window.IntersectionObserver) { img.src = src; return; }
     if (!posterObserver) posterObserver = new IntersectionObserver(function (entries) {
       entries.forEach(function (entry) { if (entry.isIntersecting) loadPoster(entry.target); });
-    }, { rootMargin: '250px 150px' });
+    }, { rootMargin: '400px 900px' });
     img.setAttribute('data-poster-src', src);
     posterObserver.observe(img);
   }
@@ -1038,13 +1038,20 @@
     var src = '';
     if (yt) src = item.thumb ? state.server + '/yt/p?u=' + b64url(item.thumb) : '';
     else if (vk) src = item.thumb ? state.server + '/vk/p?u=' + b64url(item.thumb) : '';
-    else if (col) { var cbp = item.backdrop_path || item.poster_path; src = cbp ? state.server + '/tmdb/img/t/p/w500' + (cbp[0] === '/' ? cbp : '/' + cbp) : ''; }
+    else if (col) {
+      var cbp = String(item.backdrop_path || item.poster_path || '').trim();
+      var tmMatch = cbp.match(/^https?:\/\/(?:image\.tmdb\.org|imagetmdb\.com)\/t\/p\/[^/]+(\/.+)$/i);
+      if (tmMatch) src = state.server + '/tmdb/img/t/p/w500' + tmMatch[1];
+      else if (/^https?:\/\//i.test(cbp)) src = cbp;
+      else src = cbp ? state.server + '/tmdb/img/t/p/w500' + (cbp[0] === '/' ? cbp : '/' + cbp) : '';
+    }
     else if (item.wrestling || item.kp_legacy || item.lift_only) src = item.img || '';
     else if (row.style === 'wide') { var bp = item.backdrop_path || item.poster_path; src = bp ? state.server + '/tmdb/img/t/p/w500' + bp : ''; }
     else src = item.poster_path ? state.server + '/tmdb/img/t/p/w342' + item.poster_path : '';
     deferPoster(img, src);
     var pic = el('div', 'pic'); pic.appendChild(img);
     var title = item.title || item.name || '';
+    if (col) img.onerror = function () { img.style.display = 'none'; if (!pic.querySelector('.noposter')) pic.appendChild(el('div', 'noposter', title)); };
     if ((item.lift_only || col) && !src) pic.appendChild(el('div', 'noposter', title));
     c.appendChild(pic);
     c.appendChild(el('div', 'ttl', title));
@@ -1333,7 +1340,8 @@
     row._sig = s;
     releasePosters(strip);
     strip.innerHTML = '';
-    items.forEach(function (it) { var c = cardEl(it, row); c._item = it; strip.appendChild(c); });
+    var eagerLimit = row.id === 'collections' ? 12 : 8;
+    items.forEach(function (it, idx) { var c = cardEl(it, row); c._item = it; strip.appendChild(c); if (idx < eagerLimit && typeof loadCardPoster === 'function') loadCardPoster(c); });
     if (row.id !== 'collections') strip.appendChild(allEl(row));
     box.classList.remove('hidden');
     rebuildNav();

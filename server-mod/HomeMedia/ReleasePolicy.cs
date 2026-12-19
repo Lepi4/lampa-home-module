@@ -187,32 +187,44 @@ public static class ReleasePolicy
         return (ruName, origName, ruOrig, firstYear, counts);
     }
 
-    public static bool BlockedQuality(JObject r, string profileId)
+    static HashSet<string> MergeBlocked(string profileId, IEnumerable<string> extraBlocked)
+    {
+        var set = BlockedFor(profileId);
+        if (extraBlocked != null)
+            foreach (var x in extraBlocked)
+            {
+                string norm = NormType(x);
+                if (norm.Length > 0) set.Add(norm);
+            }
+        return set;
+    }
+
+    public static bool BlockedQuality(JObject r, string profileId, IEnumerable<string> extraBlocked = null)
     {
         string type = NormType(CardQuality.TypeLabel((string)r["Title"] ?? ""));
-        return type.Length > 0 && BlockedFor(profileId).Contains(type);
+        return type.Length > 0 && MergeBlocked(profileId, extraBlocked).Contains(type);
     }
 
     // Метка на постере («TS», «TS HD») принадлежит скрытому типу. Карточка уже попала в список,
     // если проверка раздачи не успела: из ленты её убираем по самой метке.
-    public static bool LabelBlocked(string label, string profileId)
+    public static bool LabelBlocked(string label, string profileId, IEnumerable<string> extraBlocked = null)
     {
         if (string.IsNullOrWhiteSpace(label)) return false;
-        var blocked = BlockedFor(profileId);
+        var blocked = MergeBlocked(profileId, extraBlocked);
         if (blocked.Count == 0) return false;
         foreach (var tok in label.Split(' ', StringSplitOptions.RemoveEmptyEntries))
             if (blocked.Contains(NormType(tok))) return true;
         return false;
     }
 
-    public static void DropBlocked(JArray cards)
+    public static void DropBlocked(JArray cards, IEnumerable<string> extraBlocked = null)
     {
         string profileId = Profiles.CurrentId;
-        if (cards == null || BlockedFor(profileId).Count == 0) return;
+        if (cards == null || MergeBlocked(profileId, extraBlocked).Count == 0) return;
         foreach (var c in cards.Children<JObject>().ToList())
         {
             string q = (string)c["release_quality"] ?? (string)c["cp_quality"] ?? "";
-            if (LabelBlocked(q, profileId)) c.Remove();
+            if (LabelBlocked(q, profileId, extraBlocked)) c.Remove();
         }
     }
 

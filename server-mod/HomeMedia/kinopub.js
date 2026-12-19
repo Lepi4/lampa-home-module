@@ -431,9 +431,12 @@
 
   // Штатное открытие страницы карточки Lampa
   function nativeOpen(card) {
+    var method = (card.media_type === 'tv' || card.media_type === 'movie')
+      ? card.media_type
+      : ((card.name || card.original_name || card.first_air_date || card.number_of_seasons) ? 'tv' : 'movie');
     Lampa.Activity.push({
       url: '', component: 'full', id: card.id,
-      method: card.name ? 'tv' : 'movie', card: card, source: card.source || 'tmdb'
+      method: method, card: card, source: card.source || 'tmdb'
     });
   }
 
@@ -1646,18 +1649,21 @@
       cards.push(card);
       var prevFocus=card.onFocus;
       card.onFocus=function(){focused=index;if(typeof prevFocus==='function')prevFocus.apply(card,arguments);pump();};
-      if(element.provider==='youtube'){
-        card.onEnter=function(){if(window.__yt)window.__yt.play(element.video_id,element.title);};
-        try{card.render().find('img').attr('src',element.thumb);}catch(e){}
-      }
       if(element.history_card)card.onMenu=function(){rowMenu('history',card.render(),element);};
-      if (element.source === 'kinopub') {
+      if (element.provider === 'youtube') {
+        card.onEnter = function () { if (window.__yt) window.__yt.play(element.video_id, element.title); };
+        try { card.render().find('img').attr('src', element.thumb); } catch (e) {}
+      } else if (element.source === 'kinopub') {
         card.onMenu = function () { openCardMenu(element); };
         card.onEnter = function () {
           var tmdb = parseInt(element.id, 10);
           if (String(element.id) === String(tmdb) && tmdb > 0) nativeOpen(element);
           else openItem(element);
         };
+      } else if (element.source === 'wrestling') {
+        card.onEnter = function () { if (window.__wr_open) window.__wr_open(element); };
+      } else if (element && element.id) {
+        card.onEnter = function () { nativeOpen(element); };
       }
     };
 
@@ -1873,7 +1879,7 @@
       screen: ['main'],
       call: function () {
         if (!noAuth && authState === false) return;
-        return function (callback) {
+        var rowFn = function (callback) {
           // в «Продолжить просмотр» — начатые выпуски Wrestling, в «Мои сериалы» — сериал Wrestling (их позиции хранит таймлайн Lampa)
           var wr = [];
           var step = function (res) {
@@ -1897,6 +1903,8 @@
           else if (mode === 'watching' && window.__wr_watching) window.__wr_watching(function (cards) { wr = cards || []; go(); });
           else go();
         };
+        rowFn.__home_own_row = true;
+        return rowFn;
       }
     });
   }
@@ -2942,7 +2950,37 @@
           type: 'POST',
           contentType: 'application/json; charset=utf-8',
           dataType: 'json',
-          timeout: 5500,
+          timeout: 9000,
+          cache: false,
+          headers: hdr(),
+          data: JSON.stringify({ results: json.results.slice(0, 40), media: mediaHint || 'movie' }),
+          success: function (d) {
+            if (d && Array.isArray(d.results)) json.results = d.results;
+            cb(json);
+          },
+          error: function () { cb(json); }
+        });
+      });
+    };
+    wrapped.__home_avail_wrapped = true;
+    return wrapped;
+  }
+
+  function wrapCubAuto(origFn, mediaHint) {
+    if (!origFn || origFn.__home_avail_wrapped || origFn.__home_own_row) return origFn;
+    var reUrl = /now_playing|on_the_air|top\/fire\//i;
+    var reTitle = /сейчас\s+смотрят|now\s+playing|в\s+эфире|on\s+the\s+air|огонь/i;
+    var wrapped = function (cb) {
+      return origFn(function (json) {
+        if (!json || !Array.isArray(json.results) || !json.results.length) { cb(json); return; }
+        var match = (json.url && reUrl.test(String(json.url))) || (json.title && reTitle.test(String(json.title)));
+        if (!match) { cb(json); return; }
+        $.ajax({
+          url: BASE + '/home/cub/filter',
+          type: 'POST',
+          contentType: 'application/json; charset=utf-8',
+          dataType: 'json',
+          timeout: 9000,
           cache: false,
           headers: hdr(),
           data: JSON.stringify({ results: json.results.slice(0, 40), media: mediaHint || 'movie' }),
@@ -2971,9 +3009,10 @@
         var res = orig.apply(this, arguments);
         try {
           if (screen === 'main' && Array.isArray(calls) && calls.length > 0) {
-            var nowIdx = -1, fireIdx = -1;
+            var nowIdx = -1, fireIdx = -1, hasNative = false;
             for (var i = 0; i < calls.length; i++) {
               var s = String(calls[i] || '');
+              if (s.indexOf('[native code]') >= 0) hasNative = true;
               if (nowIdx < 0 && (s.indexOf('now_playing') >= 0 || s.indexOf('/movie/now_playing') >= 0)) nowIdx = i;
               if (fireIdx < 0 && s.indexOf('top/fire/') >= 0) fireIdx = i;
             }
@@ -2984,11 +3023,29 @@
             }
             if (nowIdx >= 0) calls[nowIdx] = wrapCubFilter(calls[nowIdx], 'movie');
             if (fireIdx >= 0) calls[fireIdx] = wrapCubFilter(calls[fireIdx], 'movie');
+            if (nowIdx < 0 || hasNative) {
+              for (var k = 0; k < calls.length; k++) {
+                if (calls[k] && !calls[k].__home_avail_wrapped && !calls[k].__home_own_row)
+                  calls[k] = wrapCubAuto(calls[k], 'movie');
+              }
+            }
           } else if (screen === 'category' && Array.isArray(calls)) {
             var catMedia = (params && params.url === 'tv') ? 'tv' : 'movie';
+            var foundNow = false, catNative = false;
             for (var j = 0; j < calls.length; j++) {
-              if (String(calls[j] || '').indexOf('top/fire/') >= 0) {
+              var cs = String(calls[j] || '');
+              if (cs.indexOf('[native code]') >= 0) catNative = true;
+              if (cs.indexOf('top/fire/') >= 0) {
                 calls[j] = wrapCubFilter(calls[j], catMedia);
+              } else if (cs.indexOf('now_playing') >= 0 || cs.indexOf('on_the_air') >= 0) {
+                foundNow = true;
+                calls[j] = wrapCubFilter(calls[j], catMedia);
+              }
+            }
+            if (!foundNow || catNative) {
+              for (var m = 0; m < calls.length; m++) {
+                if (calls[m] && !calls[m].__home_avail_wrapped && !calls[m].__home_own_row)
+                  calls[m] = wrapCubAuto(calls[m], catMedia);
               }
             }
           }

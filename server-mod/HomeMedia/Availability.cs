@@ -39,11 +39,14 @@ public static class Availability
     static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     static bool Fresh(AEntry e) => Now - e.at < (e.ok ? 12 * 3600 : 3 * 3600);
 
-    static string CacheKey(string media, long id, string profileId)
+    static readonly string[] CamBlock = { "TS" };
+    static bool KpAvailable(string prof) => KpStore.HasToken(prof) || (KpBrowser.CaptureEnabled && (!KpBrowser.ManagedCapture || KpBrowser.HasAnyUsableSlot()));
+
+    static string CacheKey(string media, long id, string profileId, bool noCam = false)
     {
         var p = Profiles.Get(profileId);
         long rev = (long?)p?["policy_rev"] ?? 0;
-        return media + ":" + id + ":" + profileId + ":" + rev + (LiftEnabledFor(profileId) ? ":l1" : ":l0");
+        return media + ":" + id + ":" + profileId + ":" + rev + (LiftEnabledFor(profileId) ? ":l1" : ":l0") + (noCam ? "_nc1" : "");
     }
 
     static ConcurrentDictionary<string, AEntry> Load()
@@ -107,7 +110,7 @@ public static class Availability
     }
 
     // живая раздача с русской озвучкой: сиды > 0 и (язык rus, озвучка в данных или в названии)
-    static async Task<bool?> TorrentRu(JObject c, string profileId)
+    static async Task<bool?> TorrentRu(JObject c, string profileId, bool noCam = false)
     {
         string ru = (string)c["title"] ?? (string)c["name"] ?? "";
         string orig = (string)c["original_title"] ?? (string)c["original_name"] ?? "";
@@ -137,7 +140,7 @@ public static class Availability
                 string date = ((string)c["release_date"] ?? "").Split('-')[0];
                 if (movie && int.TryParse(date, out int cardYear) && !ReleasePolicy.MovieYearFits(title, cardYear, ru + " " + orig)) continue;
                 if (ReleasePolicy.Hide(r, profileId)) continue;
-                if (ReleasePolicy.BlockedQuality(r, profileId)) continue;
+                if (ReleasePolicy.BlockedQuality(r, profileId, noCam ? CamBlock : null)) continue;
                 if (!ruOrig && !ReleasePolicy.HasRuAudio(r)) continue;
                 if (DateTimeOffset.TryParse((string)r["PublishDate"], System.Globalization.CultureInfo.InvariantCulture,
                         System.Globalization.DateTimeStyles.AssumeUniversal, out var published)
@@ -161,7 +164,8 @@ public static class Availability
     }
 
     static readonly ConcurrentDictionary<string, Mark> marks = new();
-    static readonly ConcurrentQueue<(string media, long id, string prof, string profileId, bool force)> queue = new();
+    readonly record struct QueueJob(string media, long id, string prof, string profileId, bool force, bool noCam, string title, string orig, string date, bool anime);
+    static readonly ConcurrentQueue<QueueJob> queue = new();
     static readonly ConcurrentDictionary<string, byte> queued = new();
     static int pumping;
 
@@ -275,17 +279,21 @@ public static class Availability
         {
             if (force ? Complete(kv.Value) : Settled(kv.Value)) continue;
             var p = kv.Key.Split(':');
-            if (p.Length is 4 or 5 && long.TryParse(p[1], out long id) && kv.Key == CacheKey(p[0], id, p[2]))
-                Enqueue(p[0], id, prof, p[2], force);
+            if (p.Length is 4 or 5 && long.TryParse(p[1], out long id))
+            {
+                bool noCam = p.Length == 5 && p[4].EndsWith("_nc1", StringComparison.Ordinal);
+                if (kv.Key == CacheKey(p[0], id, p[2], noCam))
+                    Enqueue(p[0], id, prof, p[2], force, noCam, kv.Value.title, kv.Value.orig, kv.Value.date, kv.Value.anime);
+            }
         }
         Pump();
     }
 
-    static void Enqueue(string media, long id, string prof, string profileId, bool force = false)
+    static void Enqueue(string media, long id, string prof, string profileId, bool force = false, bool noCam = false, string title = null, string orig = null, string date = null, bool anime = false)
     {
         if (id <= 0) return;
-        if (!queued.TryAdd(CacheKey(media, id, profileId), 0)) return;
-        queue.Enqueue((media, id, string.IsNullOrEmpty(prof) ? KpStore.DefaultProfile : prof, profileId, force));
+        if (!queued.TryAdd(CacheKey(media, id, profileId, noCam), 0)) return;
+        queue.Enqueue(new QueueJob(media, id, string.IsNullOrEmpty(prof) ? KpStore.DefaultProfile : prof, profileId, force, noCam, title, orig, date, anime));
     }
 
     static void Pump()
@@ -298,7 +306,7 @@ public static class Availability
                 bool gap = false;
                 while (queue.TryDequeue(out var job))
                 {
-                    string key = CacheKey(job.media, job.id, job.profileId);
+                    string key = CacheKey(job.media, job.id, job.profileId, job.noCam);
                     queued.TryRemove(key, out _);
                     if (!job.force && marks.TryGetValue(key, out var have) && Settled(have)) continue;
                     if (gap) await Task.Delay(TimeSpan.FromSeconds(5));
@@ -311,7 +319,20 @@ public static class Availability
                         if (named.anime) card["genre_ids"] = new JArray(16);
                         if (job.media == "tv") { card["name"] = named.title; card["original_name"] = named.orig; card["first_air_date"] = named.date; }
                     }
-                    try { await Resolve(card, job.media, job.prof, job.profileId, remote: true, force: job.force); }
+                    else
+                    {
+                        if (!string.IsNullOrEmpty(job.title)) card["title"] = job.title;
+                        if (!string.IsNullOrEmpty(job.orig)) card["original_title"] = job.orig;
+                        if (!string.IsNullOrEmpty(job.date)) card["release_date"] = job.date;
+                        if (job.anime) card["genre_ids"] = new JArray(16);
+                        if (job.media == "tv")
+                        {
+                            if (!string.IsNullOrEmpty(job.title)) card["name"] = job.title;
+                            if (!string.IsNullOrEmpty(job.orig)) card["original_name"] = job.orig;
+                            if (!string.IsNullOrEmpty(job.date)) card["first_air_date"] = job.date;
+                        }
+                    }
+                    try { await Resolve(card, job.media, job.prof, job.profileId, remote: true, force: job.force, strict: false, noCam: job.noCam); }
                     catch { }
                     if (!was && marks.TryGetValue(key, out var now) && now.show)
                     {
@@ -324,14 +345,14 @@ public static class Availability
         });
     }
 
-    static async Task<bool> Resolve(JObject c, string media, string prof, string profileId, bool remote, bool force = false, bool strict = false)
+    static async Task<bool> Resolve(JObject c, string media, string prof, string profileId, bool remote, bool force = false, bool strict = false, bool noCam = false)
     {
         long id = (long?)c["id"] ?? 0;
         if (id <= 0) return false;
         Hydrate();
-        string key = CacheKey(media, id, profileId);
+        string key = CacheKey(media, id, profileId, noCam);
         bool allowKp = KpStore.HasToken(prof);
-        bool kpAvailable = allowKp || KpBrowser.CaptureEnabled;
+        bool kpAvailable = KpAvailable(prof);
         marks.TryGetValue(key, out var hit);
         if (!force && hit != null && (kpAvailable || !hit.kp) && Settled(hit) && !(remote && BadgeDue(hit)))
         {
@@ -371,7 +392,7 @@ public static class Availability
                 {
                     try
                     {
-                        var torrent = await TorrentRu(c, profileId);
+                        var torrent = await TorrentRu(c, profileId, noCam);
                         jacred = torrent == true;
                         unknown = torrent == null;
                     }
@@ -429,7 +450,12 @@ public static class Availability
                     c["lf_has"] = true;
                 }
             }
-            if (!remote && !jacred && !kp && !anime && !lift) return !strict;
+            if (!remote && !jacred && !kp && !anime && !lift)
+            {
+                if (!unknown && !allowKp && !wasAnime && !(LiftEnabledFor(profileId) && LiftRuntime.IsConfigured))
+                    Remember(key, media, false, kp, anime, hit?.asked ?? 0, hit?.tries ?? 0, wasAnime, c, epoch);
+                return !strict;
+            }
             bool show = jacred || kp || anime || lift || (!remote && !strict && unknown);
             if (remote && !show && unknown) return !strict;
             Remember(key, media, show, kp, anime, remote ? Now : (hit?.asked ?? 0), remote ? (hit?.tries ?? 0) + 1 : (hit?.tries ?? 0), wasAnime, c, epoch);
@@ -438,27 +464,35 @@ public static class Availability
         finally { gate.Release(); }
     }
 
-    static async Task<bool> Check(JObject c, string media, string tok, string prof, string profileId, bool strict = false)
+    static async Task<bool> Check(JObject c, string media, string tok, string prof, string profileId, bool strict = false, bool noCam = false)
     {
         _ = tok;
         string kind = (string)c["media_type"];
         if (kind == "movie" || kind == "tv") media = kind;
         long id = (long?)c["id"] ?? 0;
         Hydrate();
-        string key = CacheKey(media, id, profileId);
-        if (marks.TryGetValue(key, out var hit) && (!hit.kp || KpStore.HasToken(prof)) && Settled(hit))
+        string key = CacheKey(media, id, profileId, noCam);
+        if (marks.TryGetValue(key, out var hit) && (!hit.kp || KpAvailable(prof)) && Settled(hit))
         {
             Stamp(c, media, profileId);
             if (hit.show && Now - hit.at >= 3 * 3600)
             {
-                Enqueue(media, id, prof, profileId, force: true);
+                Enqueue(media, id, prof, profileId, force: true, noCam: noCam,
+                    title: (string)c["title"] ?? (string)c["name"] ?? "",
+                    orig: (string)c["original_title"] ?? (string)c["original_name"] ?? "",
+                    date: (string)c["release_date"] ?? (string)c["first_air_date"] ?? "",
+                    anime: CardKind.IsAnime(c));
                 Pump();
             }
             return hit.show;
         }
-        bool local = await Resolve(c, media, prof, profileId, remote: false, strict: strict);
+        bool local = await Resolve(c, media, prof, profileId, remote: false, strict: strict, noCam: noCam);
         if (!marks.TryGetValue(key, out var saved) || !Settled(saved))
-            Enqueue(media, id, prof, profileId);
+            Enqueue(media, id, prof, profileId, force: false, noCam: noCam,
+                title: (string)c["title"] ?? (string)c["name"] ?? "",
+                orig: (string)c["original_title"] ?? (string)c["original_name"] ?? "",
+                date: (string)c["release_date"] ?? (string)c["first_air_date"] ?? "",
+                anime: CardKind.IsAnime(c));
         Pump();
         return local;
     }
@@ -466,7 +500,7 @@ public static class Availability
     public readonly record struct FilterResult(int Dropped, int TimedOut);
 
     // Убирает из списка карточки без русского названия и без русской озвучки. budgetMs — сколько ждём проверку.
-    public static async Task<FilterResult> Filter(JArray cards, string media, string tok, string prof, int budgetMs = 2200, bool strict = false)
+    public static async Task<FilterResult> Filter(JArray cards, string media, string tok, string prof, int budgetMs = 2200, bool strict = false, bool noCam = false)
     {
         string profileId = Profiles.CurrentId;
         bool effStrict = strict && StrictGlobal;
@@ -485,7 +519,7 @@ public static class Availability
             {
                 if (!long.TryParse(c["id"]?.ToString(), out long cid) || cid <= 0) return;
                 string cardMedia = (string)c["media_type"] is "movie" or "tv" ? (string)c["media_type"] : media;
-                try { resolved[(cardMedia, cid)] = await Check(c, cardMedia, tok, prof, profileId, effStrict); } catch { }
+                try { resolved[(cardMedia, cid)] = await Check(c, cardMedia, tok, prof, profileId, effStrict, noCam); } catch { }
             }).ToList();
 
             await Task.WhenAny(Task.WhenAll(tasks), Task.Delay(budgetMs));

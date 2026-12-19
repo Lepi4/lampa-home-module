@@ -666,12 +666,12 @@ public class KinoPubCardsController : BaseController
                 return new ContentResult { Content = "{\"error\":\"collection_unavailable\"}", ContentType = "application/json", StatusCode = 502 };
             if (Profiles.Enabled) colData = await ProfilePolicy.Filter(colData) as JObject ?? colData;
             var colResults = colData["results"] as JArray ?? new JArray();
-            await Availability.Filter(colResults, "movie", null, Prof(), 2200, strict: true);
+            await Availability.Filter(colResults, "movie", null, Prof(), 2200, strict: false);
             await CardQuality.Enrich(colResults);
             ReleasePolicy.DropBlocked(colResults);
-            int totalPages = Math.Max(1, (int?)colData["total_pages"] ?? 1);
+            int totalPages = Math.Clamp((int?)colData["total_pages"] ?? 1, 1, 20);
             int curPage = Math.Clamp(page, 1, 20);
-            return Json(new { results = colResults, page = curPage, total_pages = totalPages, has_more = curPage < totalPages, retry_page = colResults.Count == 0 && curPage < totalPages });
+            return Json(new { results = colResults, page = curPage, total_pages = totalPages, has_more = curPage < totalPages, retry_page = false });
         }
         if (int.TryParse(Request.Query["strip"].FirstOrDefault(), out int stripN) && stripN > 0)
             return await HomeStrip(mode, Math.Clamp(stripN, 12, 30));
@@ -1367,9 +1367,9 @@ public class KinoPubCardsController : BaseController
             var filtered = await ProfilePolicy.Filter(new JObject { ["results"] = results }) as JObject;
             results = filtered?["results"] as JArray ?? results;
         }
-        await Availability.Filter(results, media, null, Prof(), 2500, strict: true);
-        await CardQuality.Enrich(results);
-        ReleasePolicy.DropBlocked(results);
+        await Availability.Filter(results, media, null, Prof(), 2800, strict: true, noCam: true);
+        await CardQuality.Enrich(results, budgetMs: 1800);
+        ReleasePolicy.DropBlocked(results, new[] { "TS" });
         return Json(new { results });
     }
 

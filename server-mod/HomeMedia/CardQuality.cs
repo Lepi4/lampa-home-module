@@ -184,7 +184,7 @@ public static class CardQuality
         return Better(quality, AnimeLabel(tv, id));
     }
 
-    public static async Task Enrich(JArray cards)
+    public static async Task Enrich(JArray cards, int budgetMs = 400)
     {
         try
         {
@@ -214,7 +214,7 @@ public static class CardQuality
             var tasks = todo.Select(t => Lookup(long.Parse(t.card["id"].ToString()), t.title, t.year, t.tv)).ToList();
 
             // не задерживаем список: остальное дойдёт в кэш и появится при следующем открытии
-            await Task.WhenAny(Task.WhenAll(tasks), Task.Delay(400));
+            await Task.WhenAny(Task.WhenAll(tasks), Task.Delay(budgetMs));
             foreach (var t in todo)
             {
                 if (cache.TryGetValue(t.key, out var e) && Fresh(e))
