@@ -296,7 +296,7 @@
     }
     var txt = n > 0 ? 'LF+' + n : 'LF';
     if (old) {
-      old.textContent = txt;
+      if (old.textContent !== txt) old.textContent = txt;
       if (old.parentNode !== stack) stack.appendChild(old);
       return;
     }
@@ -305,21 +305,36 @@
     b.textContent = txt;
     stack.appendChild(b);
   }
+  var lfHasInflight = false, lfHasFailAt = {};
+  function lfVisible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    var r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 &&
+      r.bottom >= -120 && r.top <= (window.innerHeight || 1080) + 120 &&
+      r.right >= -120 && r.left <= (window.innerWidth || 1920) + 120;
+  }
+  function lfScanPaused() {
+    return (typeof document !== 'undefined' && document.hidden) ||
+      !!(window.Lampa && Lampa.Player && Lampa.Player.opened && Lampa.Player.opened());
+  }
   function flushLfHas() {
     lfHasTimer = null;
+    if (lfHasInflight) return;
     var keys = Object.keys(lfHasQueue).slice(0, 40);
     if (!keys.length) return;
     var batch = {}; keys.forEach(function (k) { batch[k] = lfHasQueue[k]; delete lfHasQueue[k]; });
+    lfHasInflight = true;
     $.ajax({
-      url: BASE + '/home/lift/has?keys=' + encodeURIComponent(keys.join(',')), dataType: 'json', timeout: 20000, cache: false,
+      url: BASE + '/home/lift/has?keys=' + encodeURIComponent(keys.join(',')), dataType: 'json', timeout: 15000, cache: false,
       success: function (d) {
         keys.forEach(function (k) {
+          delete lfHasFailAt[k];
           var v = d && d[k];
           if (v === null || v === undefined) {
             lfHasRetries[k] = (lfHasRetries[k] || 0) + 1;
             if (lfHasRetries[k] <= 2) setTimeout(function () {
               (lfHasQueue[k] = lfHasQueue[k] || []).push.apply(lfHasQueue[k], batch[k] || []);
-              if (!lfHasTimer) lfHasTimer = setTimeout(flushLfHas, 300);
+              if (!lfHasTimer && !lfHasInflight) lfHasTimer = setTimeout(flushLfHas, 300);
             }, 7000);
             return;
           }
@@ -330,28 +345,44 @@
           lfHasCache[k] = { has: true, n: v.new || 0, t: Date.now() };
           (batch[k] || []).forEach(function (el) { lfBadge(el, v.new || 0); });
         });
-        if (Object.keys(lfHasQueue).length) lfHasTimer = setTimeout(flushLfHas, 300);
+      },
+      error: function () {
+        var now = Date.now();
+        keys.forEach(function (k) {
+          lfHasFailAt[k] = now;
+          (batch[k] || []).forEach(function (el) {
+            try { if (el && el.removeAttribute) el.removeAttribute('data-lf-scanned'); } catch (e) {}
+          });
+        });
+      },
+      complete: function () {
+        lfHasInflight = false;
+        if (Object.keys(lfHasQueue).length && !lfHasTimer) lfHasTimer = setTimeout(flushLfHas, 300);
       }
     });
   }
   function scanLfCards() {
-    if (!window.__home_lift_enabled || typeof document === 'undefined') return;
+    if (!window.__home_lift_enabled || typeof document === 'undefined' || lfScanPaused()) return;
+    var now = Date.now();
     var cards = document.querySelectorAll('.card:not([data-lf-scanned])');
     for (var i = 0; i < cards.length; i++) {
       var el = cards[i], d = el.card_data;
       if (!d) continue;
+      if (!lfVisible(el)) continue;
+      var id = parseInt(d.id, 10);
+      var key = (id && String(d.id) === String(id) && d.source !== 'wrestling')
+        ? ((d.name || d.original_name ? 'tv' : 'movie') + ':' + id) : '';
+      if (key && lfHasFailAt[key] && (now - lfHasFailAt[key] < 60000)) continue;
       el.setAttribute('data-lf-scanned', '1');
       if (d.lf_has) { lfBadge(el, d.kp_new_lf || d.lf_new || 0); continue; }
-      var id = parseInt(d.id, 10);
-      if (!id || String(d.id) !== String(id) || d.source === 'wrestling') continue;
-      var key = (d.name || d.original_name ? 'tv' : 'movie') + ':' + id;
+      if (!key) continue;
       if (lfHasCache[key] && Date.now() - lfHasCache[key].t < 6 * 3600 * 1000) {
         if (lfHasCache[key].has) lfBadge(el, lfHasCache[key].n);
         continue;
       }
       (lfHasQueue[key] = lfHasQueue[key] || []).push(el);
     }
-    if (Object.keys(lfHasQueue).length && !lfHasTimer) lfHasTimer = setTimeout(flushLfHas, 400);
+    if (Object.keys(lfHasQueue).length && !lfHasTimer && !lfHasInflight) lfHasTimer = setTimeout(flushLfHas, 400);
   }
   function hookLfBadges() {
     if (typeof document === 'undefined' || !document.head || !document.body) return;
@@ -363,6 +394,11 @@
     if (typeof MutationObserver !== 'undefined') {
       new MutationObserver(function () { if (!t) t = setTimeout(function () { t = null; scanLfCards(); }, 350); })
         .observe(document.body, { childList: true, subtree: true });
+    }
+    if (!window.__lf_scan_timer) {
+      window.__lf_scan_timer = setInterval(function () {
+        if (!lfScanPaused()) scanLfCards();
+      }, 900);
     }
     scanLfCards();
   }

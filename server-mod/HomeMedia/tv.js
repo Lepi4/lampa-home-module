@@ -1564,51 +1564,59 @@
   }
 
   // ---------- автоповтор постеров ----------
-  // Картинка с сервера не загрузилась (сервер перезапускался, сеть мигнула) — Lampa сама её не перезапрашивает и на постере остаётся
-  // подпись с адресом. Перезапрашиваем через 1,5 / 4 / 9 секунд.
+  // Картинка с сервера или внешнего TMDB не загрузилась — Lampa сама её не перезапрашивает и на постере остаётся
+  // подпись с адресом. Перезапрашиваем через 1,5 / 4 / 9 секунд (внешний TMDB сразу переводим на локальный /tmdb/img/).
   (function imgRetry() {
     if (window.plugin_imgretry_ready) return;
     window.plugin_imgretry_ready = true;
+    function stripRetryParam(u) {
+      return u.replace(/([?&])r=\d+(&|$)/g, function (_, sep, tail) { return tail ? sep : ''; }).replace(/[?&]$/, '');
+    }
+    function normalizeRetrySrc(u) {
+      var clean = stripRetryParam(u);
+      var m = clean.match(/^https?:\/\/(?:image\.tmdb\.org|imagetmdb\.com)(\/t\/p\/[^?#]+)(.*)$/i);
+      if (m) clean = BASE + '/tmdb/img' + m[1] + (m[2] || '');
+      return clean.indexOf('/tmdb/img/') >= 0 ? canonicalTmdbImageUrl(clean) : clean;
+    }
     window.addEventListener('error', function (e) {
       try {
         var t = e.target;
         if (!t || t.tagName !== 'IMG') return;
-        var src = t.getAttribute('data-home-src') || t.currentSrc || t.src || '';
-        if (src.indexOf('/tmdb/img/') < 0) return;
+        var raw = t.currentSrc || t.src || '';
+        if (!raw || /^(data:|blob:)/i.test(raw)) return;
+        var base = normalizeRetrySrc(raw);
+        if (base.indexOf('/tmdb/img/') < 0) return;
+        var prev = t.getAttribute('data-home-src');
+        if (prev && prev !== base) {
+          t.removeAttribute('data-home-try');
+          t.removeAttribute('data-home-src');
+        }
         var n = parseInt(t.getAttribute('data-home-try') || '0', 10);
         if (n >= 3) return;
-        t.setAttribute('data-home-src', canonicalTmdbImageUrl(src.split('?')[0]));
+        t.setAttribute('data-home-src', base);
         t.setAttribute('data-home-try', String(n + 1));
         setTimeout(function () {
           if (!document.body.contains(t)) return;
-          t.src = t.getAttribute('data-home-src') + '?r=' + (n + 1);
+          var target = t.getAttribute('data-home-src');
+          t.src = target + (target.indexOf('?') >= 0 ? '&' : '?') + 'r=' + (n + 1);
         }, [1500, 4000, 9000][n]);
       } catch (x) {}
     }, true);
   })();
 
   // ---------- постеры и данные TMDB через сервер Lampac ----------
-  // Устройство брало картинки и описания прямо из интернета (десятки запросов на старте). Сервер отдаёт их по локальной сети
-  // и держит на диске: первый запрос ~0,2 с, повторные ~10 мс. Включается только если сервер на пробную картинку ответил.
+  // Сам tv.js уже загружен с BASE, поэтому переключаем Lampa.TMDB на локальный прокси сразу, без 6-секундной пробы.
   (function tmdbLocal() {
     if (window.plugin_tmdblocal_ready) return;
     window.plugin_tmdblocal_ready = true;
     try {
       if (!(window.Lampa && Lampa.TMDB && Lampa.TMDB.image && Lampa.TMDB.api)) return;
       var oImg = Lampa.TMDB.image, oApi = Lampa.TMDB.api;
-      var probe = new Image(), done = false;
-      var enable = function () {
-        if (done) return; done = true;
-        Lampa.TMDB.image = function (u) {
-          u = String(u == null ? '' : u);
-          return canonicalTmdbImageUrl(BASE + '/tmdb/img/' + u.replace(/^\/+/, ''));
-        };
-        Lampa.TMDB.api = function (u) { u = String(u == null ? '' : u); return BASE + '/tmdb/api/3/' + u.replace(/^\/+/, ''); };
+      Lampa.TMDB.image = function (u) {
+        u = String(u == null ? '' : u);
+        return canonicalTmdbImageUrl(BASE + '/tmdb/img/' + u.replace(/^\/+/, ''));
       };
-      probe.onload = enable;
-      probe.onerror = function () { done = true; };
-      setTimeout(function () { done = true; }, 6000);
-      probe.src = BASE + '/tmdb/img/t/p/w92/qvktm0BHcnmDpul4Hz01GIazWPr.jpg';
+      Lampa.TMDB.api = function (u) { u = String(u == null ? '' : u); return BASE + '/tmdb/api/3/' + u.replace(/^\/+/, ''); };
       window.__tmdbOrig = { image: oImg, api: oApi };
     } catch (e) {}
   })();

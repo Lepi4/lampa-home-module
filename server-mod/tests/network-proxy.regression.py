@@ -17,7 +17,7 @@ def start(args,*pargs,**kwargs):
  if any(str(x).endswith('/Core.dll') for x in args):
   p=pathlib.Path(kwargs['cwd'])/'init.conf'
   import json
-  cfg=json.loads(p.read_text());cfg['tmdb']={'sentinel':'preserve-me'};p.write_text(json.dumps(cfg))
+  cfg=json.loads(p.read_text());cfg['tmdb']={'sentinel':'preserve-me'};cfg['cub']={'domain':'cub.best','cache_api':180};p.write_text(json.dumps(cfg))
  return launch(args,*pargs,**kwargs)
 service_catalog.subprocess.Popen=start
 with tempfile.TemporaryDirectory(prefix='lmpc-proxy-contract-') as name:

@@ -41,7 +41,8 @@ check('secrets never returned',not any(x in json.dumps(saved) for x in ['do-not-
 check('auth marker retained',saved['connections'][0]['has_auth'] is True)
 check('TMDB changes request reload',saved['tmdb_reload'] is True)
 check('stale browser cannot overwrite newer settings',req('/home/admin/proxy',admin,body)[0]==409)
-check('unchanged save succeeds',req('/home/admin/proxy',admin,saved)[0]==200)
+unchanged_code,unchanged_res=req('/home/admin/proxy',admin,saved)
+check('unchanged save succeeds without false reload',unchanged_code==200 and unchanged_res.get('tmdb_reload') is False)
 check('test-only auth and route checks pass',req('/home/admin/proxy-fixture',admin)[1]['ok'] is True)
 deadline=time.monotonic()+70
 while True:
@@ -75,8 +76,8 @@ for service in saved['routes']:
     check(service+' can disable proxy independently',code==200 and saved['routes'][service]=='direct')
     check(service+' does not change other routes',all(saved['routes'][s]==body['routes'][s] for s in body['routes']))
 code,state=req('/home/admin/proxy-fixture',admin)
-check('all direct route consumers agree',code==200 and state['youtube_direct'] and not state.get('tmdb_api_enabled',False) and not state.get('tmdb_images_enabled',False) and state['same_search_client'])
-check('TMDB unrelated configuration preserved',state['native_sentinel']=='preserve-me')
+check('all direct route consumers agree',code==200 and state['youtube_direct'] and not state.get('tmdb_api_enabled',False) and not state.get('tmdb_images_enabled',False) and not state.get('cub_enabled',False) and state['same_search_client'])
+check('TMDB and CUB unrelated configuration preserved',state['native_sentinel']=='preserve-me' and state.get('cub_domain')=='cub.best')
 req('/home/admin/proxy-fixture?drift=true',admin)
 state=req('/home/admin/proxy',admin)[1]
 code,repaired=req('/home/admin/proxy',admin,state)

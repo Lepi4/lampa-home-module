@@ -312,7 +312,7 @@
     if (!Lampa.ContentRows || window.__vk_row) return;
     window.__vk_row = true;
     Lampa.ContentRows.add({
-      name: 'vk_row_feed', title: 'Мой VK', index: 7.96, screen: ['main'],
+      name: 'vk_row_feed', title: 'Мой VK', index: 41, screen: ['main'],
       call: function () {
         return function (callback) {
           api('/vk/feed', function (d) {

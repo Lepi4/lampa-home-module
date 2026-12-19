@@ -22,23 +22,34 @@ test('native and web use the same canonical image hook and retain explicit sizes
  const once=c.Lampa.Api.img;vm.runInContext(hooks[0],c);assert.equal(c.Lampa.Api.img,once);
 });
 
-test('TMDB image URLs and retries collapse the duplicate separator without changing the requested size',()=>{
+test('TMDB image URLs switch synchronously without probe and retries rewrite external TMDB URLs',()=>{
  const code=fs.readFileSync('server-mod/HomeMedia/tv.js','utf8');
  const start=code.indexOf('  function canonicalTmdbImageUrl(');
  const end=code.indexOf('    } catch (e) {}\n  })();',code.indexOf('  (function tmdbLocal()',start));
  assert.ok(start>=0&&end>start);
- let listener,probe,queued=[];
+ let listener,queued=[];
  const BASE='http://server:9118',Lampa={TMDB:{image:x=>x,api:x=>x}};
  const context={BASE,Lampa,window:{Lampa,addEventListener:(name,fn)=>{if(name==='error')listener=fn}},
-  document:{body:{contains:()=>true}},Image:class{constructor(){probe=this;}},setTimeout:f=>queued.push(f)};
+  document:{body:{contains:()=>true}},setTimeout:f=>queued.push(f)};
  vm.createContext(context);
  vm.runInContext(code.slice(start,end)+'    } catch (e) {}\n  })();',context);
- probe.onload();
  assert.equal(Lampa.TMDB.image('/t/p/w500//poster.jpg'),BASE+'/tmdb/img/t/p/w500/poster.jpg');
  assert.equal(Lampa.TMDB.image('t/p/original///poster.jpg?x=1'),BASE+'/tmdb/img/t/p/original/poster.jpg?x=1');
- const attrs={},img={tagName:'IMG',src:BASE+'/tmdb/img/t/p/w500//poster.jpg',
-  getAttribute:k=>attrs[k],setAttribute:(k,v)=>attrs[k]=v};
- listener({target:img});
+ const makeImg=src=>{const attrs={};return{tagName:'IMG',src,getAttribute:k=>attrs[k],setAttribute:(k,v)=>attrs[k]=v,removeAttribute:k=>delete attrs[k],attrs};};
+ const img1=makeImg(BASE+'/tmdb/img/t/p/w500//poster.jpg');
+ listener({target:img1});
  queued.at(-1)();
- assert.equal(img.src,BASE+'/tmdb/img/t/p/w500/poster.jpg?r=1');
+ assert.equal(img1.src,BASE+'/tmdb/img/t/p/w500/poster.jpg?r=1');
+ const img2=makeImg('https://image.tmdb.org/t/p/w300//ext.jpg?foo=1');
+ listener({target:img2});
+ queued.at(-1)();
+ assert.equal(img2.src,BASE+'/tmdb/img/t/p/w300/ext.jpg?foo=1&r=1');
+ img2.src=BASE+'/tmdb/img/t/p/w300/other.jpg';
+ listener({target:img2});
+ queued.at(-1)();
+ assert.equal(img2.src,BASE+'/tmdb/img/t/p/w300/other.jpg?r=1');
+ const countBefore=queued.length;
+ listener({target:makeImg('data:image/png;base64,AAAA')});
+ listener({target:makeImg('https://cub.red/img/background/video.mp4')});
+ assert.equal(queued.length,countBefore);
 });

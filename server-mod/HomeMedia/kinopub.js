@@ -406,10 +406,12 @@
 
   // mode: watching | fresh_movie | fresh_serial | bookmark:<id>
   // Сервер сопоставляет элементы kino.pub с TMDB и отдаёт штатные карточки Lampa (с полями kp_*).
-  function fetchItems(mode, pg, ok, fail, session) {
+  function fetchItems(mode, pg, ok, fail, session, opts) {
+    var strip = opts && opts.strip ? '&strip=' + encodeURIComponent(opts.strip) : '';
+    var reqTimeout = (opts && opts.timeout) || 35000;
     $.ajax({
-      url: BASE + '/kp/cards?mode=' + encodeURIComponent(mode) + '&page=' + (pg || 1) + (session ? '&catalog_session='+encodeURIComponent(session) : '') + (mode === 'top_new' ? '&dev=' + encodeURIComponent((window.AndroidJS && AndroidJS.mcDeviceId && AndroidJS.mcDeviceId()) || '') : ''),
-      dataType: 'json', timeout: 35000, cache: false, headers: hdr(),
+      url: BASE + '/kp/cards?mode=' + encodeURIComponent(mode) + '&page=' + (pg || 1) + strip + (session ? '&catalog_session='+encodeURIComponent(session) : '') + (mode === 'top_new' ? '&dev=' + encodeURIComponent((window.AndroidJS && AndroidJS.mcDeviceId && AndroidJS.mcDeviceId()) || '') : ''),
+      dataType: 'json', timeout: reqTimeout, cache: false, headers: hdr(),
       success: function (d) {
         var results = (d.results || []).map(function (r) { return r.kp_legacy ? toCard(r.kp) : r; });
         if (!window.HomeUser && mode === 'history' && (pg || 1) === 1) {
@@ -1856,8 +1858,13 @@
     });
   }
 
+  function isPersonalRowMode(mode) {
+    return mode === 'continue' || mode === 'history' || mode === 'watching' || mode === 'watching_anime' ||
+      mode === 'watching_cartoons' || mode === 'my_movies' || mode === 'my_cartoons';
+  }
+
   function addRow(name, title, mode, index, noAuth) {
-    if(window.HomeUser){var rule=(HomeUser.owner.profile.rows||{})[mode];if(rule){if(rule.enabled===false)return;index=rule.order;}}
+    if(window.HomeUser){var rule=(HomeUser.owner.profile.rows||{})[mode];if(rule){if(rule.enabled===false)return;}}
 
     Lampa.ContentRows.add({
       name: name,
@@ -1883,7 +1890,8 @@
             if (mode === 'history' || mode === 'continue' || mode === 'watching' || mode === 'watching_anime' || mode === 'my_movies') ev.onMenu = function (target, card) { if (card && card.source === 'wrestling') { if (window.__wr_menu) window.__wr_menu(card); return; } rowMenu(mode, target, card); };
             callback({ results: results, title: title, nomore: true, card_events: ev });
           };
-          var go = function () { fetchItems(mode, 1, step, function () { step({ results: [] }); }); };
+          var rowTimeout = isPersonalRowMode(mode) ? 10000 : 22000;
+          var go = function () { fetchItems(mode, 1, step, function () { step({ results: [] }); }, null, { strip: 24, timeout: rowTimeout }); };
           // начатые выпуски Wrestling в «Продолжить просмотр» не показываем: там только фильмы, а сериал Wrestling живёт в «Мои сериалы»
           if (mode === 'continue') go();
           else if (mode === 'watching' && window.__wr_watching) window.__wr_watching(function (cards) { wr = cards || []; go(); });
@@ -2763,7 +2771,7 @@
     var b = stack.querySelector('.card__kp') || view.querySelector('.card__kp');
     if (b) {
       if (preserveCounts && b.textContent.indexOf('+') >= 0 && text === 'KP') return;
-      b.textContent = text;
+      if (b.textContent !== text) b.textContent = text;
       if (b.parentNode !== stack) stack.insertBefore(b, stack.firstChild);
       return;
     }
@@ -2778,17 +2786,33 @@
     setBadgeText(el, formatSourceBadge(el.card_data, kp), true);
   }
 
+  var hasInflight = false, hasFailAt = {};
+  function kpVisible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    var r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 &&
+      r.bottom >= -120 && r.top <= (window.innerHeight || 1080) + 120 &&
+      r.right >= -120 && r.left <= (window.innerWidth || 1920) + 120;
+  }
+  function kpScanPaused() {
+    return (typeof document !== 'undefined' && document.hidden) ||
+      !!(window.Lampa && Lampa.Player && Lampa.Player.opened && Lampa.Player.opened());
+  }
+
   function flushHas() {
     hasTimer = null;
+    if (hasInflight) return;
     var keys = Object.keys(hasQueue).slice(0, 40);
     if (!keys.length) return;
     var batch = {};
     keys.forEach(function (k) { batch[k] = hasQueue[k]; delete hasQueue[k]; });
+    hasInflight = true;
     $.ajax({
-      url: BASE + '/kp/has?keys=' + encodeURIComponent(keys.join(',')), dataType: 'json', timeout: 60000, cache: false, headers: hdr(),
+      url: BASE + '/kp/has?keys=' + encodeURIComponent(keys.join(',')), dataType: 'json', timeout: 15000, cache: false, headers: hdr(),
       success: function (d) {
         keys.forEach(function (k) {
-          var kp = d[k] || 0;
+          delete hasFailAt[k];
+          var kp = d && d[k] ? d[k] : 0;
           if (!kp) return;
           hasCache[k] = { kp: kp, t: Date.now() };
           (batch[k] || []).forEach(function (el) {
@@ -2796,7 +2820,19 @@
           });
         });
         saveHasCache();
-        if (Object.keys(hasQueue).length) hasTimer = setTimeout(flushHas, 300);
+      },
+      error: function () {
+        var now = Date.now();
+        keys.forEach(function (k) {
+          hasFailAt[k] = now;
+          (batch[k] || []).forEach(function (el) {
+            try { if (el && el.removeAttribute) el.removeAttribute('data-kp-scanned'); } catch (e) {}
+          });
+        });
+      },
+      complete: function () {
+        hasInflight = false;
+        if (Object.keys(hasQueue).length && !hasTimer) hasTimer = setTimeout(flushHas, 300);
       }
     });
   }
@@ -2808,23 +2844,28 @@
   }
 
   function scanCards() {
+    if (kpScanPaused()) return;
     hideShots();
+    var now = Date.now();
     var cards = document.querySelectorAll('.card:not([data-kp-scanned])');
     for (var i = 0; i < cards.length; i++) {
       var el = cards[i];
       var d = el.card_data;
       if (!d) continue;
+      if (!kpVisible(el)) continue;
+      var id = parseInt(d.id, 10);
+      var key = (id && String(d.id) === String(id) && d.source !== 'wrestling')
+        ? ((d.name || d.original_name ? 'tv' : 'movie') + ':' + id) : '';
+      if (key && hasFailAt[key] && (now - hasFailAt[key] < 60000)) continue;
       el.setAttribute('data-kp-scanned', '1');
       var srcBadge = formatSourceBadge(d, d.kp_id || 0);
       if (d.kp_id) { setBadgeText(el, srcBadge, false); continue; }
       if (srcBadge) setBadgeText(el, srcBadge, false);
-      var id = parseInt(d.id, 10);
-      if (!id || String(d.id) !== String(id) || d.source === 'wrestling') continue;
-      var key = (d.name || d.original_name ? 'tv' : 'movie') + ':' + id;
+      if (!key) continue;
       if (hasCache[key]) { if (hasCache[key].kp) setBadgeText(el, formatSourceBadge(d, hasCache[key].kp), true); continue; }
       (hasQueue[key] = hasQueue[key] || []).push(el);
     }
-    if (Object.keys(hasQueue).length && !hasTimer) hasTimer = setTimeout(flushHas, 400);
+    if (Object.keys(hasQueue).length && !hasTimer && !hasInflight) hasTimer = setTimeout(flushHas, 400);
   }
 
   function hookBadges() {
@@ -2834,10 +2875,16 @@
     document.head.appendChild(style);
     loadHasCache();
     var t = null;
-    new MutationObserver(function () {
+    function scheduleScan() {
       if (t) return;
       t = setTimeout(function () { t = null; scanCards(); }, 350);
-    }).observe(document.body, { childList: true, subtree: true });
+    }
+    new MutationObserver(scheduleScan).observe(document.body, { childList: true, subtree: true });
+    if (!window.__kp_scan_timer) {
+      window.__kp_scan_timer = setInterval(function () {
+        if (!kpScanPaused()) scanCards();
+      }, 900);
+    }
     scanCards();
   }
 
@@ -2875,6 +2922,35 @@
         var t = row ? String(row.name || '') + ' ' + String(row.title || '') : '';
         if (/shots/i.test(t)) return;
         return orig.apply(this, arguments);
+      };
+    } catch (e) {}
+  }
+
+  // На главной CUB строка «Огонь» (top/fire/) может уехать во 2-3 пакет после «Сейчас смотрят» (now_playing).
+  // Переставляем её сразу за «Сейчас смотрят», чтобы обе грузились в первом пакете (parts_limit=6).
+  function promoteFireRow() {
+    try {
+      var CR = Lampa.ContentRows;
+      if (!CR || typeof CR.call !== 'function' || CR.__home_fire_promoted) return;
+      CR.__home_fire_promoted = true;
+      var orig = CR.call;
+      CR.call = function (screen, params, calls) {
+        var res = orig.apply(this, arguments);
+        try {
+          if (screen === 'main' && Array.isArray(calls) && calls.length > 2) {
+            var nowIdx = -1, fireIdx = -1;
+            for (var i = 0; i < calls.length; i++) {
+              var s = String(calls[i] || '');
+              if (nowIdx < 0 && (s.indexOf('now_playing') >= 0 || s.indexOf('/movie/now_playing') >= 0)) nowIdx = i;
+              if (fireIdx < 0 && s.indexOf('top/fire/') >= 0) fireIdx = i;
+            }
+            if (nowIdx >= 0 && fireIdx > nowIdx + 1) {
+              var fn = calls.splice(fireIdx, 1)[0];
+              calls.splice(nowIdx + 1, 0, fn);
+            }
+          }
+        } catch (e) {}
+        return res;
       };
     } catch (e) {}
   }
@@ -3032,6 +3108,7 @@
     trimSettings();
     hookRowLong();
     blockShotsRow();
+    promoteFireRow();
     window.__kp_placeMenu = placeMenu;
     setInterval(placeMenu, 3000);
     addPlexMenu();
@@ -3124,21 +3201,34 @@
     setTimeout(placeMenu, 1500);
     setTimeout(placeMenu, 4000);
     checkAuth(function () {});
-    addRow('kp_row_continue', 'Продолжить просмотр', 'continue', 0, true);
-    addRow('kp_row_history', 'История', 'history', 0.5, true);
-    addRow('kp_row_watching', 'Мои сериалы', 'watching', 1);
-    addRow('kp_row_movies', 'Новые фильмы', 'new_movie', 2, true);
-    addRow('kp_row_serials', 'Новые сериалы', 'new_serial', 3, true);
-    addRow('kp_row_top', 'Лучшие новинки', 'top_new', 4, true);
-    addRow('kp_row_watching_anime', 'Мои аниме', 'watching_anime', 4);
-    addRow('kp_row_anime', 'Аниме', 'anime', 5, true);
-    addRow('kp_row_ru_serial', 'Отечественные сериалы', 'ru_serial', 6, true);
-    addRow('kp_row_ru_movie', 'Отечественные фильмы', 'ru_movie', 7, true);
-    addRow('kp_row_mymovies', 'Мои фильмы', 'my_movies', 8, true);
-    addRow('kp_row_cartoon', 'Мультфильмы', 'new_cartoon', 7.9, true);
-    addRow('kp_row_mycartoons','Мои мультфильмы','my_cartoons',8.1,true);
-    addRow('kp_row_cartoonseries','Мультсериалы','new_cartoon_series',7.95,true);
-    addRow('kp_row_mycartoonseries','Мои мультсериалы','watching_cartoons',1.1,true);   // над Wrestling (индекс 8)
+    var rowDefs = [
+      { name: 'kp_row_continue', title: 'Продолжить просмотр', mode: 'continue', noAuth: true },
+      { name: 'kp_row_history', title: 'История', mode: 'history', noAuth: true },
+      { name: 'kp_row_watching', title: 'Мои сериалы', mode: 'watching', noAuth: false },
+      { name: 'kp_row_mycartoonseries', title: 'Мои мультсериалы', mode: 'watching_cartoons', noAuth: true },
+      { name: 'kp_row_movies', title: 'Новые фильмы', mode: 'new_movie', noAuth: true },
+      { name: 'kp_row_serials', title: 'Новые сериалы', mode: 'new_serial', noAuth: true },
+      { name: 'kp_row_top', title: 'Лучшие новинки', mode: 'top_new', noAuth: true },
+      { name: 'kp_row_watching_anime', title: 'Мои аниме', mode: 'watching_anime', noAuth: false },
+      { name: 'kp_row_anime', title: 'Аниме', mode: 'anime', noAuth: true },
+      { name: 'kp_row_ru_serial', title: 'Отечественные сериалы', mode: 'ru_serial', noAuth: true },
+      { name: 'kp_row_ru_movie', title: 'Отечественные фильмы', mode: 'ru_movie', noAuth: true },
+      { name: 'kp_row_cartoon', title: 'Мультфильмы', mode: 'new_cartoon', noAuth: true },
+      { name: 'kp_row_cartoonseries', title: 'Мультсериалы', mode: 'new_cartoon_series', noAuth: true },
+      { name: 'kp_row_mymovies', title: 'Мои фильмы', mode: 'my_movies', noAuth: true },
+      { name: 'kp_row_mycartoons', title: 'Мои мультфильмы', mode: 'my_cartoons', noAuth: true }
+    ];
+    var rowsMap = window.HomeUser && HomeUser.owner && HomeUser.owner.profile && HomeUser.owner.profile.rows ? HomeUser.owner.profile.rows : null;
+    var enabledRows = rowDefs.map(function (r, idx) {
+      var rule = rowsMap ? rowsMap[r.mode] : null;
+      return { def: r, defIdx: idx, order: rule && typeof rule.order === 'number' ? rule.order : idx, enabled: !rule || rule.enabled !== false };
+    }).filter(function (x) { return x.enabled; });
+    enabledRows.sort(function (a, b) { return a.order !== b.order ? a.order - b.order : a.defIdx - b.defIdx; });
+    var otherIdx = 9;
+    enabledRows.forEach(function (x) {
+      var idx = x.def.mode === 'continue' ? 0 : otherIdx++;
+      addRow(x.def.name, x.def.title, x.def.mode, idx, x.def.noAuth);
+    });
     window.__kp_rows_registered = true;
     if (window.__wr_registerRow) window.__wr_registerRow();
   }

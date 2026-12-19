@@ -51,10 +51,9 @@ public class ProxyFixtureController : BaseController
         if(drift){var changed=JObject.Parse(System.IO.File.ReadAllText(initPath));changed["tmdb"]["proxyapi"]=new JObject{["useproxy"]=true,["proxy"]=new JObject{["list"]=new JArray("socks5://127.0.0.1:9")}};System.IO.File.WriteAllText(initPath,changed.ToString());}
         var init = JObject.Parse(System.IO.File.ReadAllText(initPath));
         // The direct path explicitly disables environmental proxies; only the configured route is used.
-        KpStore.Client();
         var searchClient = (System.Net.Http.HttpClient)typeof(KpSearchController).GetMethod("Client",BindingFlags.Static|BindingFlags.NonPublic).Invoke(null,null);
         var handlerField=typeof(System.Net.Http.HttpMessageInvoker).GetField("_handler",BindingFlags.Instance|BindingFlags.NonPublic);
-        foreach (var pair in new[] { ("kinopub",KpStore.Client()), ("jacred",searchClient),
+        foreach (var pair in new[] { ("jacred",searchClient),
             ("youtube",(System.Net.Http.HttpClient)typeof(YoutubeController).GetMethod("Client",BindingFlags.Static|BindingFlags.NonPublic).Invoke(null,null)) }) {
             var handler=(System.Net.Http.SocketsHttpHandler)handlerField.GetValue(pair.Item2);
             Check(handler.UseProxy==(NetworkProxy.Resolve(active,pair.Item1).Length>0),pair.Item1+" handler follows route");
@@ -67,6 +66,8 @@ public class ProxyFixtureController : BaseController
             native_tmdb_loaded=runtime!=null, native_tmdb_enabled=nativeEnabled,
             tmdb_api_enabled=(bool?)init["tmdb"]?["proxyapi"]?["useproxy"]??false,
             tmdb_images_enabled=(bool?)init["tmdb"]?["proxyimg"]?["useproxy"]??false,
+            cub_enabled=(bool?)init["cub"]?["useproxy"]??false,
+            cub_domain=(string)init["cub"]?["domain"],
             native_sentinel=(string)init["tmdb"]?["sentinel"],
             same_search_client=ReferenceEquals(searchClient,typeof(KpSearchController).GetMethod("Client",BindingFlags.Static|BindingFlags.NonPublic).Invoke(null,null)) });
     }

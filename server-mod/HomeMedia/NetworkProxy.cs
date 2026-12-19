@@ -22,7 +22,7 @@ namespace HomeMedia;
 // without rewriting their settings until the administrator explicitly saves.
 public static class NetworkProxy
 {
-    public static readonly string[] Services = { "tmdb_api", "tmdb_images", "kinopub", "youtube", "jacred" };
+    public static readonly string[] Services = { "tmdb_api", "tmdb_images", "cub", "kinopub", "youtube", "jacred" };
     static readonly object gate = new();
     static bool browserRouteOk;
     static string browserRouteError;
@@ -31,32 +31,77 @@ public static class NetworkProxy
     static string InitPath => Path.Combine(Directory.GetCurrentDirectory(), "init.conf");
     static JObject Init() => JObject.Parse(File.ReadAllText(InitPath));
     static string Hash(string raw) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
-    static string Revision(JObject config) => Hash(config.ToString(Formatting.None) + "\n" + (Init()["tmdb"]?.ToString(Formatting.None) ?? ""));
-    static string NativeRoute(JObject init, string part)
+    static string Revision(JObject config)
     {
-        var block = (init["tmdb"] as JObject)?[part] as JObject;
+        var init = Init();
+        return Hash(config.ToString(Formatting.None) + "\n" + (init["tmdb"]?.ToString(Formatting.None) ?? "") + "\n" + (init["cub"]?.ToString(Formatting.None) ?? ""));
+    }
+    static string NativeRoute(JObject init, JToken blockToken)
+    {
+        var block = blockToken as JObject;
         if ((bool?)block?["useproxy"] != true) return "";
         var list = block?["proxy"]?["list"] as JArray;
         if (list == null && block?["globalnameproxy"] != null)
             list = (init["globalproxy"] as JArray)?.Children<JObject>().FirstOrDefault(p => (string)p["name"] == (string)block["globalnameproxy"])?["list"] as JArray;
         return (string)list?.FirstOrDefault() ?? "";
     }
+    static JObject TryInit()
+    {
+        try { return File.Exists(InitPath) ? Init() : new JObject(); }
+        catch { return new JObject(); }
+    }
+    static string ProxyName(string url, int index)
+    {
+        var uri = new Uri(url);
+        return uri.Host == "192.168.1.61" ? "Mihomo · " + (uri.Scheme == "socks5" ? "SOCKS5" : "HTTP") : "Прокси " + index;
+    }
     public static JObject Load()
     {
         string raw = HomeDb.Get(Key);
-        if (!string.IsNullOrEmpty(raw)) return JObject.Parse(raw);
-        var init = Init(); var connections = new JArray(); var routes = new JObject();
+        if (!string.IsNullOrEmpty(raw))
+        {
+            var saved = JObject.Parse(raw);
+            var savedConnections = saved["connections"] as JArray ?? new JArray();
+            var savedRoutes = saved["routes"] as JObject ?? new JObject();
+            saved["connections"] = savedConnections;
+            saved["routes"] = savedRoutes;
+            if (savedRoutes["cub"] == null)
+            {
+                string cubUrl = NativeRoute(TryInit(), TryInit()["cub"]);
+                if (string.IsNullOrWhiteSpace(cubUrl))
+                    savedRoutes["cub"] = "direct";
+                else
+                {
+                    var found = savedConnections.Children<JObject>().FirstOrDefault(p => (string)p["url"] == cubUrl);
+                    if (found != null)
+                        savedRoutes["cub"] = (string)found["id"];
+                    else
+                    {
+                        var usedIds = new HashSet<string>(savedConnections.Children<JObject>().Select(p => (string)p["id"]).Where(x => !string.IsNullOrEmpty(x)));
+                        string id = "service_cub";
+                        int n = 2;
+                        while (usedIds.Contains(id)) { id = "service_cub_" + n; n++; }
+                        savedConnections.Add(new JObject { ["id"] = id, ["name"] = ProxyName(cubUrl, savedConnections.Count + 1), ["url"] = cubUrl });
+                        savedRoutes["cub"] = id;
+                    }
+                }
+            }
+            foreach (string s in Services)
+                if (savedRoutes[s] == null) savedRoutes[s] = "direct";
+            return saved;
+        }
+        var init = TryInit(); var connections = new JArray(); var routes = new JObject();
         string Add(string url)
         {
             if (string.IsNullOrWhiteSpace(url)) return "direct";
             var found = connections.Children<JObject>().FirstOrDefault(p => (string)p["url"] == url);
             if (found != null) return (string)found["id"];
-            string id = "p" + (connections.Count + 1); var uri = new Uri(url);
-            string name = uri.Host == "192.168.1.61" ? "Mihomo · " + (uri.Scheme == "socks5" ? "SOCKS5" : "HTTP") : "Прокси " + (connections.Count + 1);
-            connections.Add(new JObject { ["id"] = id, ["name"] = name, ["url"] = url }); return id;
+            string id = "p" + (connections.Count + 1);
+            connections.Add(new JObject { ["id"] = id, ["name"] = ProxyName(url, connections.Count + 1), ["url"] = url }); return id;
         }
-        routes["tmdb_api"] = Add(NativeRoute(init, "proxyapi"));
-        routes["tmdb_images"] = Add(NativeRoute(init, "proxyimg"));
+        routes["tmdb_api"] = Add(NativeRoute(init, init["tmdb"]?["proxyapi"]));
+        routes["tmdb_images"] = Add(NativeRoute(init, init["tmdb"]?["proxyimg"]));
+        routes["cub"] = Add(NativeRoute(init, init["cub"]));
         string kp = Path.Combine(Directory.GetCurrentDirectory(), "database", "kinopub.json");
         routes["kinopub"] = Add(File.Exists(kp) ? (string)JObject.Parse(File.ReadAllText(kp))["proxy"] : Environment.GetEnvironmentVariable("HOME_KP_PROXY"));
         routes["youtube"] = Add(string.IsNullOrWhiteSpace(HomeDb.Get("yt_proxy")) ? Environment.GetEnvironmentVariable("HOME_YT_PROXY") : HomeDb.Get("yt_proxy"));
@@ -155,39 +200,88 @@ public static class NetworkProxy
             File.Move(temp, InitPath, true);
         } finally { if (File.Exists(temp)) File.Delete(temp); }
     }
+    static readonly string[] ProxyBlockKeys = { "useproxy", "globalnameproxy", "proxy" };
+    static JToken CubSnapshot(JObject cubObj)
+    {
+        if (cubObj == null) return JValue.CreateNull();
+        var snap = new JObject();
+        foreach (string k in ProxyBlockKeys)
+            if (cubObj.Property(k) != null) snap[k] = cubObj[k].DeepClone();
+        return snap.Count > 0 ? snap : JValue.CreateNull();
+    }
+    static void ApplyProxyBlock(JObject block, string newUrl)
+    {
+        block["useproxy"] = newUrl.Length > 0;
+        block["globalnameproxy"] = null;
+        block["proxy"] = newUrl.Length > 0 ? new JObject { ["list"] = new JArray(newUrl) } : null;
+    }
     public static JObject Save(JObject body, bool rollback = false)
     {
         lock (gate) {
             var old = Load();
             if ((string)body["revision"] != Revision(old)) throw new InvalidOperationException("settings_changed");
             var init = Init(); var before = init.ToString(Formatting.Indented);
-            JObject next; var tmdb = (init["tmdb"] as JObject)?.DeepClone() as JObject ?? new JObject();
+            JObject next;
+            var tmdb = (init["tmdb"] as JObject)?.DeepClone() as JObject ?? new JObject();
+            var cub = (init["cub"] as JObject)?.DeepClone() as JObject;
             if (rollback) {
                 string raw = HomeDb.Get(Previous); if (string.IsNullOrEmpty(raw)) throw new InvalidOperationException("no_previous_settings");
                 var saved = JObject.Parse(raw); next = (JObject)saved["config"];
                 foreach (string part in new[] { "proxyapi", "proxyimg" }) {
                     if (saved["tmdb"]?[part] == null || saved["tmdb"][part].Type == JTokenType.Null) tmdb.Remove(part); else tmdb[part] = saved["tmdb"][part].DeepClone();
                 }
+                if (saved.Property("cub") != null) {
+                    if (saved["cub"].Type == JTokenType.Null) {
+                        if (cub != null) {
+                            foreach (string k in ProxyBlockKeys) cub.Remove(k);
+                            if (cub.Count == 0) cub = null;
+                        }
+                    } else if (saved["cub"] is JObject savedCub) {
+                        cub ??= new JObject();
+                        foreach (string k in ProxyBlockKeys) {
+                            if (savedCub.Property(k) == null) cub.Remove(k);
+                            else cub[k] = savedCub[k].DeepClone();
+                        }
+                        if (cub.Count == 0) cub = null;
+                    }
+                }
             } else {
                 next = Validate(body, old);
                 foreach (var pair in new[] { ("tmdb_api", "proxyapi"), ("tmdb_images", "proxyimg") }) {
-                    string oldUrl = NativeRoute(init, pair.Item2), newUrl = Resolve(next, pair.Item1);
+                    string oldUrl = NativeRoute(init, init["tmdb"]?[pair.Item2]), newUrl = Resolve(next, pair.Item1);
                     if (oldUrl == newUrl) continue;
                     var block = tmdb[pair.Item2] as JObject ?? new JObject();
-                    block["useproxy"] = newUrl.Length > 0; block["globalnameproxy"] = null;
-                    block["proxy"] = newUrl.Length > 0 ? new JObject { ["list"] = new JArray(newUrl) } : null;
+                    ApplyProxyBlock(block, newUrl);
                     tmdb[pair.Item2] = block;
+                }
+                string oldCubUrl = NativeRoute(init, init["cub"]), newCubUrl = Resolve(next, "cub");
+                if (oldCubUrl != newCubUrl) {
+                    if (newCubUrl.Length > 0) {
+                        cub ??= new JObject();
+                        ApplyProxyBlock(cub, newCubUrl);
+                    } else if (cub != null && ProxyBlockKeys.Any(k => cub.Property(k) != null)) {
+                        ApplyProxyBlock(cub, "");
+                    }
                 }
             }
             var previous = new JObject { ["config"] = old, ["tmdb"] = new JObject {
                 ["proxyapi"] = init["tmdb"]?["proxyapi"]?.DeepClone(), ["proxyimg"] = init["tmdb"]?["proxyimg"]?.DeepClone()
-            }};
-            bool initChanged = !JToken.DeepEquals(init["tmdb"] ?? new JObject(), tmdb);
+            }, ["cub"] = CubSnapshot(init["cub"] as JObject) };
+            bool tmdbChanged = !JToken.DeepEquals(init["tmdb"] ?? new JObject(), tmdb);
+            bool cubChanged = cub == null ? init.Property("cub") != null : !JToken.DeepEquals(init["cub"] ?? new JObject(), cub);
+            bool initChanged = tmdbChanged || cubChanged;
             if (!rollback && !initChanged && JToken.DeepEquals(old, next) && !string.IsNullOrEmpty(HomeDb.Get(Key))) {
                 PublishBrowser();
                 var unchanged = PublicState(); unchanged["ok"] = true; unchanged["tmdb_reload"] = false; return unchanged;
             }
-            if (initChanged) { init["tmdb"] = tmdb; AtomicInit(init.ToString(Formatting.Indented)); }
+            if (initChanged) {
+                if (tmdbChanged) init["tmdb"] = tmdb;
+                if (cubChanged) {
+                    if (cub == null) init.Remove("cub");
+                    else init["cub"] = cub;
+                }
+                AtomicInit(init.ToString(Formatting.Indented));
+            }
             try {
                 HomeDb.With(c => {
                     using var transaction = c.BeginTransaction();
@@ -340,9 +434,20 @@ public class NetworkProxyController : BaseController
                 return J(new { ok = false, message = "Прокси KinoPub проверяется при открытии страницы в назначенном Chrome." });
             if (!await probes.WaitAsync(0, HttpContext.RequestAborted)) return J(new { error = "probe_busy" }, 429);
             held = true; string proxy = NetworkProxy.Resolve(config, service);
+            string cubTestUrl = "https://tmdb.cub.red/top/fire/movie?email=";
+            if (service == "cub") {
+                try {
+                    string initFile = Path.Combine(Directory.GetCurrentDirectory(), "init.conf");
+                    if (System.IO.File.Exists(initFile)) {
+                        string dom = ((string)JObject.Parse(System.IO.File.ReadAllText(initFile))["cub"]?["domain"] ?? "").Trim();
+                        if (!string.IsNullOrEmpty(dom)) cubTestUrl = "https://tmdb." + dom + "/top/fire/movie?email=";
+                    }
+                } catch { }
+            }
             string url = service switch {
                 "tmdb_api" => "https://api.themoviedb.org/3/configuration",
                 "tmdb_images" => "https://image.tmdb.org/t/p/w92/8Gxv8gSFCU0XGDykEGv7zR1n2ua.jpg",
+                "cub" => cubTestUrl,
                 "youtube" => "https://www.youtube.com/generate_204",
                 _ => "https://jacred.su/api/v2.0/indexers/all/results?query=Matrix"
             };
@@ -369,6 +474,8 @@ public class NetworkProxyController : BaseController
             request.Headers.TryAddWithoutValidation("User-Agent", "HomeMedia proxy connection test");
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, HttpContext.RequestAborted);
             int code = (int)response.StatusCode;
+            if (code == 403 && service == "cub" && response.Headers.Contains("cf-ray"))
+                return J(new { ok = false, status = code, milliseconds = watch.ElapsedMilliseconds, message = "Соединение есть, но Cloudflare отклонил запрос (403)." });
             // API 401 proves connectivity without using an account token; it does not prove playback.
             bool reachable = code is >= 200 and < 400 || code == 401 && service == "tmdb_api";
             return J(new { ok = reachable, status = code, milliseconds = watch.ElapsedMilliseconds,

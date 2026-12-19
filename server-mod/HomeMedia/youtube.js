@@ -516,7 +516,7 @@
     Lampa.ContentRows.add({
       name: 'yt_row_feed',
       title: 'YouTube · подписки',
-      index: 7.95,      // над «Мои фильмы» (8), под «Мультфильмы» (7.9)
+      index: 40,
       screen: ['main'],
       call: function () {
         return function (callback) {

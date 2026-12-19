@@ -133,7 +133,14 @@ public class ModInit : IModuleLoaded
     }
 
     // Корень кэшируется Staticache без учёта cookie. Пока кэш жив, браузер без сеанса получает чужой HTML и плагины отвечают 401.
-    static bool AllowShellCache(EventStaticache e) => (e.httpContext.Request.Path.Value ?? "") != "/";
+    // Запросы /cub/* тоже нельзя кэшировать в Staticache: при временном 403/5xx Cloudflare ошибка залипает на ~15 минут.
+    static bool AllowShellCache(EventStaticache e)
+    {
+        string p = e.httpContext.Request.Path.Value ?? "";
+        return p != "/"
+            && !string.Equals(p, "/cub", StringComparison.OrdinalIgnoreCase)
+            && !p.StartsWith("/cub/", StringComparison.OrdinalIgnoreCase);
+    }
 
     public void Loaded(InitspaceModel baseconf)
     {

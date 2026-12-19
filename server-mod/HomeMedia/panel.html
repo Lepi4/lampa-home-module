@@ -1148,7 +1148,7 @@
 
   // ------------------------------------------------------------------ Proxy connections and independent service routes
   function renderProxy(targets, state) {
-    var names = { tmdb_api: 'TMDB — описания и поиск', tmdb_images: 'TMDB — постеры', kinopub: 'Кинопаб', youtube: 'YouTube', jacred: 'JacRed — поиск раздач' };
+    var names = { tmdb_api: 'TMDB — описания и поиск', tmdb_images: 'TMDB — постеры', cub: 'CUB — каталог Lampa', kinopub: 'Кинопаб', youtube: 'YouTube', jacred: 'JacRed — поиск раздач' };
     var fields = {}, controls = [], busy = false;
     function error(r) {
       return { invalid_proxy_url: 'Введите адрес HTTP, HTTPS или SOCKS5 без пути и параметров.', username_required: 'Укажите логин.', settings_changed: 'Настройки изменились в другом окне. Обновите панель.', admin_required: 'Нужен вход администратора.', probe_busy: 'Подождите завершения другой проверки.' }[r.json && r.json.error] || 'Не удалось выполнить запрос. Проверьте адрес и авторизацию.';
@@ -1175,7 +1175,7 @@
     }
     function setBusy(value) { busy = value; controls.forEach(function (button) { button.disabled = value; }); if (rollback) rollback.disabled = value || !state.can_rollback; }
     Object.keys(names).forEach(function (service) {
-      var box = targets[service]; box.textContent = '';
+      var box = targets[service]; if (!box) return; box.textContent = '';
       if (!state || !state.routes) { box.appendChild(el('p', { class: 'muted', text: 'Настройка прокси доступна администратору.' })); return; }
       var listId = 'proxy-addresses-' + service;
       var address = el('input', { type: 'text', list: listId, autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Прокси ' + names[service], placeholder: 'Без прокси или адрес: http://… / socks5://…', style: 'min-width:230px;flex:1' });
@@ -1196,7 +1196,7 @@
       var save = el('button', { class: 'primary', text: 'Сохранить', onclick: function () {
         var body = snapshot(service); setBusy(true); status.textContent = 'Сохраняю…';
         post('/home/admin/proxy', body).then(function (r) {
-          if (r.ok && r.json && r.json.ok) { state = r.json; fill(service); status.textContent = r.json.tmdb_reload ? 'Сохранено. TMDB перечитает конфигурацию.' : 'Сохранено'; rollback.disabled = !state.can_rollback; }
+          if (r.ok && r.json && r.json.ok) { state = r.json; fill(service); status.textContent = r.json.tmdb_reload ? 'Сохранено. TMDB/CUB перечитает конфигурацию.' : 'Сохранено'; rollback.disabled = !state.can_rollback; }
           else status.textContent = error(r);
         }).catch(function () { status.textContent = 'Нет связи с сервером. Обновите панель для проверки результата.'; }).then(function () { setBusy(false); });
       } });
@@ -1528,7 +1528,7 @@
       var youtubeBox = sec('YouTube', 'профили и каналы'); renderYt(youtubeBox, J(12));
       renderVk(sec('VK', 'наборы плейлистов'));
       var proxyTargets = {};
-      [['tmdb_api',opsBox],['tmdb_images',opsBox],['jacred',opsBox],['kinopub',kinoBox],['youtube',youtubeBox],['rollback',opsBox]].forEach(function (p) { proxyTargets[p[0]] = el('div'); p[1].appendChild(proxyTargets[p[0]]); });
+      [['tmdb_api',opsBox],['tmdb_images',opsBox],['cub',opsBox],['jacred',opsBox],['kinopub',kinoBox],['youtube',youtubeBox],['rollback',opsBox]].forEach(function (p) { proxyTargets[p[0]] = el('div'); p[1].appendChild(proxyTargets[p[0]]); });
       api('/home/admin/proxy').then(function (p) { if (document.body.contains(opsBox)) renderProxy(proxyTargets, p.ok ? p.json : null); })
         .catch(function () { if (document.body.contains(opsBox)) proxyTargets.rollback.appendChild(el('p', { text: 'Не удалось загрузить настройки прокси. Обновите панель.' })); });
       renderTs(sec('TorrServer', 'адрес для всех устройств'), J(13), J(15));

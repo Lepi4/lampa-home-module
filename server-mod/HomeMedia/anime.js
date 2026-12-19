@@ -70,19 +70,34 @@
     stack.appendChild(b);
   }
 
-  var queue = {}, timer = null, retries = {};
+  var queue = {}, timer = null, retries = {}, inflight = false, failAt = {};
+  function alVisible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    var r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 &&
+      r.bottom >= -120 && r.top <= (window.innerHeight || 1080) + 120 &&
+      r.right >= -120 && r.left <= (window.innerWidth || 1920) + 120;
+  }
+  function alScanPaused() {
+    return (typeof document !== 'undefined' && document.hidden) ||
+      !!(window.Lampa && Lampa.Player && Lampa.Player.opened && Lampa.Player.opened());
+  }
   function flush() {
     timer = null;
+    if (inflight) return;
     var keys = Object.keys(queue).slice(0, 40);
     if (!keys.length) return;
     var batch = {};
     keys.forEach(function (k) { batch[k] = queue[k]; delete queue[k]; });
+    inflight = true;
     api('/anime/has?keys=' + encodeURIComponent(keys.join(',')), function (d) {
+      inflight = false;
       keys.forEach(function (k) {
-        var v = d[k];
+        delete failAt[k];
+        var v = d && d[k];
         if (v === null || v === undefined) {                       // сервер ещё проверяет — спросим позже
           retries[k] = (retries[k] || 0) + 1;
-          if (retries[k] <= 4) setTimeout(function () { (queue[k] = queue[k] || []).push.apply(queue[k], batch[k] || []); if (!timer) timer = setTimeout(flush, 300); }, 7000);
+          if (retries[k] <= 4) setTimeout(function () { (queue[k] = queue[k] || []).push.apply(queue[k], batch[k] || []); if (!timer && !inflight) timer = setTimeout(flush, 300); }, 7000);
           return;
         }
         has[k] = { v: v ? 1 : 0, t: Date.now() };
@@ -90,25 +105,39 @@
       });
       saveHas();
       if (Object.keys(queue).length && !timer) timer = setTimeout(flush, 300);
-    }, function () { /* нет связи — молча */ });
+    }, function () {
+      inflight = false;
+      var now = Date.now();
+      keys.forEach(function (k) {
+        failAt[k] = now;
+        (batch[k] || []).forEach(function (el) {
+          try { if (el && el.removeAttribute) el.removeAttribute('data-al-scanned'); } catch (e) {}
+        });
+      });
+      if (Object.keys(queue).length && !timer) timer = setTimeout(flush, 300);
+    });
   }
 
   function scan() {
+    if (alScanPaused()) return;
+    var now = Date.now();
     var cards = document.querySelectorAll('.card:not([data-al-scanned])');
     for (var i = 0; i < cards.length; i++) {
       var el = cards[i], d = el.card_data;
       if (!d) continue;
-      el.setAttribute('data-al-scanned', '1');
+      if (!alVisible(el)) continue;
       var id = parseInt(d.id, 10);
-      if (!id || String(d.id) !== String(id) || d.source === 'wrestling') continue;
-      if (!animeLike(d)) continue;
+      var key = (id && String(d.id) === String(id) && d.source !== 'wrestling' && animeLike(d))
+        ? (((d.name || d.original_name) ? 'tv' : 'movie') + ':' + id) : '';
+      if (key && failAt[key] && (now - failAt[key] < 60000)) continue;
+      el.setAttribute('data-al-scanned', '1');
+      if (!key) continue;
       if (d.an_has === true) { addBadge(el); continue; }
       if (d.an_has === false) continue;
-      var key = ((d.name || d.original_name) ? 'tv' : 'movie') + ':' + id;
       if (fresh(has[key])) { if (has[key].v) addBadge(el); continue; }
       (queue[key] = queue[key] || []).push(el);
     }
-    if (Object.keys(queue).length && !timer) timer = setTimeout(flush, 400);
+    if (Object.keys(queue).length && !timer && !inflight) timer = setTimeout(flush, 400);
   }
 
   function hookBadges() {
@@ -121,6 +150,11 @@
       if (t) return;
       t = setTimeout(function () { t = null; scan(); }, 400);
     }).observe(document.body, { childList: true, subtree: true });
+    if (!window.__al_scan_timer) {
+      window.__al_scan_timer = setInterval(function () {
+        if (!alScanPaused()) scan();
+      }, 900);
+    }
     scan();
   }
 

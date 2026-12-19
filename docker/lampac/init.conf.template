@@ -137,6 +137,14 @@
       }
     ]
   },
+  "cub": {
+    "useproxy": false,
+    "proxy": {
+      "list": [
+        "__TMDB_PROXY__"
+      ]
+    }
+  },
   "tmdb": {
     "proxyapi": {
       "useproxy": false,
