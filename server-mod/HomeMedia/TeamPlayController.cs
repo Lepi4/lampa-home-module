@@ -285,6 +285,39 @@ public class TeamPlayController : BaseController
         return J(AdminStatus());
     }
 
+    [HttpGet, AllowAnonymous, Route("home/tp/pair/status")]
+    public async Task<ActionResult> PairStatus()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        var auth = (JObject)JObject.FromObject(TeamPlayStore.AuthPublicStatus());
+        var slotSt = await TeamPlaySlots.TotalStatusAsync(Profiles.Current?.Device);
+        return J(new
+        {
+            enabled = TeamPlayRuntime.IsEnabled,
+            paired = (bool?)auth["paired"] == true,
+            account = (string)auth["account"] ?? "",
+            slots_used = slotSt.used,
+            max_slots = slotSt.maxSlots
+        });
+    }
+
+    [HttpPost, AllowAnonymous, Route("home/tp/pair")]
+    public async Task<ActionResult> PairFromApp()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        var cur = Profiles.Current;
+        if (Profiles.Enabled && (cur == null || cur.Child))
+            return J(new { ok = false, error = "profile_forbidden" }, 403);
+        JObject b;
+        try { b = await BodyAsync(); } catch { return J(new { ok = false, error = "bad_json" }, 400); }
+        string code = ((string)b["code"] ?? "").Trim();
+        if (!Regex.IsMatch(code, @"^\d{6}$")) return J(new { ok = false, error = "bad_code" }, 400);
+        var (ok, session, err) = await TeamPlayClient.ExchangeCodeAsync(code, "TeamPlay Web", HttpContext.RequestAborted);
+        if (!ok) return J(new { ok = false, error = err ?? "pair_failed" }, 502);
+        _ = Task.Run(() => TeamPlayScanner.RunIfDueAsync(force: true));
+        return J(new { ok = true, account = session?.UserLogin ?? "" });
+    }
+
     [HttpPost, AllowAnonymous, Route("home/admin/teamplay/pair")]
     public async Task<ActionResult> AdminPair()
     {

@@ -51,6 +51,7 @@ body{margin:0;height:100vh;overflow:hidden;color:#fff;font-family:Roboto,Arial,s
 .card .kpb{padding:.1rem .45rem;border-radius:.3rem;background:#f9a825;color:#111;font-size:.9rem;line-height:1.15;font-weight:800;white-space:normal;text-align:right;max-width:100%}
 .card .alb{padding:.1rem .45rem;border-radius:.3rem;background:#29b6f6;color:#06202e;font-size:.9rem;line-height:1.15;font-weight:800;white-space:nowrap}
 .card .lfb{padding:.1rem .45rem;border-radius:.3rem;background:#7cb342;color:#0e1f05;font-size:.9rem;line-height:1.15;font-weight:800;white-space:nowrap}
+.card .ttb{padding:.1rem .45rem;border-radius:.3rem;background:#0b84f3;color:#fff;font-size:.9rem;line-height:1.15;font-weight:800;white-space:nowrap}
 .card.wide .dt{top:.4rem}
 .app.sys .glyph{width:5rem;height:5rem;border-radius:1rem;margin:0 auto .25rem;background:rgba(255,255,255,.12);display:flex;align-items:center;justify-content:center;font-size:2.6rem}
 .app.sys.focus .glyph{background:rgba(0,0,0,.12)}

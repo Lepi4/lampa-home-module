@@ -1075,6 +1075,7 @@
       if (!item.kp_id && !item.wrestling && !item.lift_only) needKp(item, c);
       if (item.an_has === undefined && !item.wrestling && !item.lift_only && isAnimeLike(item)) needAl(item, c);
       if (item.lf_has === undefined && !item.wrestling && !item.lift_only) needLf(item, c);
+      if (item.tt_has === undefined && !item.wrestling && !item.lift_only) needTt(item, c);
       if (!q && !item.wrestling && !item.kp_legacy && !item.lift_only) needQuality(item, c, isTv);
     }
     c._act = function () {
@@ -1149,25 +1150,28 @@
     if (d.kp_new_tor > 0) parts.push('TOR+' + d.kp_new_tor);
     if (d.kp_new_an > 0) parts.push('AN+' + d.kp_new_an);
     if (d.kp_new_lf > 0) parts.push('LF+' + d.kp_new_lf);
+    if (d.kp_new_tt > 0) parts.push('TT+' + d.kp_new_tt);
     if (parts.length) return parts.join(' ');
-    var hasSplit = d.kp_new_kp !== undefined || d.kp_new_tor !== undefined || d.kp_new_an !== undefined || d.kp_new_lf !== undefined;
+    var hasSplit = d.kp_new_kp !== undefined || d.kp_new_tor !== undefined || d.kp_new_an !== undefined || d.kp_new_lf !== undefined || d.kp_new_tt !== undefined;
     var id = kpId !== undefined ? kpId : (d.kp_id || 0);
     if (!hasSplit && id && d.kp_new > 0) return 'KP +' + d.kp_new;
     return id ? 'KP' : '';
   }
-  function updateBadges(card, item, kpOverride, alOverride, lfOverride) {
+  function updateBadges(card, item, kpOverride, alOverride, lfOverride, ttOverride) {
     if (!card || !item) return;
     if (kpOverride !== undefined) card._kp = kpOverride;
     if (alOverride !== undefined) card._al = !!alOverride;
     if (lfOverride !== undefined) card._lf = !!lfOverride;
+    if (ttOverride !== undefined) card._tt = !!ttOverride;
     var kpId = card._kp !== undefined ? card._kp : (item.kp_id || 0);
     var hasAl = card._al !== undefined ? card._al : (item.an_has === true);
     var hasLf = card._lf !== undefined ? card._lf : (item.lf_has === true);
+    var hasTt = card._tt !== undefined ? card._tt : (item.tt_has === true);
     var kpText = formatSourceBadge(item, kpId);
     var pic = picOf(card);
     if (!pic) return;
     var st = pic.querySelector('.kstack');
-    if (!kpText && !hasAl && !hasLf) { if (st) st.remove(); return; }
+    if (!kpText && !hasAl && !hasLf && !hasTt) { if (st) st.remove(); return; }
     if (!st) { st = el('div', 'kstack'); pic.appendChild(st); }
     var kpb = st.querySelector('.kpb');
     if (kpText) {
@@ -1183,6 +1187,10 @@
     if (hasLf && !hasSeriesCounter) {
       if (!lfb) st.appendChild(el('div', 'lfb', 'LF'));
     } else if (lfb) lfb.remove();
+    var ttb = st.querySelector('.ttb');
+    if (hasTt && !hasSeriesCounter) {
+      if (!ttb) st.appendChild(el('div', 'ttb', 'TT'));
+    } else if (ttb) ttb.remove();
   }
   function needKp(item, card) {
     var tv = item.media_type === 'tv' || !!item.name, k = keyOf(item, tv);
@@ -1265,6 +1273,41 @@
       save(ck, ctrim(m)); if (Object.keys(lfQ).length) lfT = setTimeout(flushLf, 300);
     }, function () { if (Object.keys(lfQ).length) lfT = setTimeout(flushLf, 5000); });
   }
+  var ttQ = {}, ttT = null;
+  function needTt(item, card) {
+    var tv = item.media_type === 'tv' || !!item.name, k = keyOf(item, tv);
+    var m = load(scopedKey('tt_has_v1'), {}), e = m[k];
+    var ts = e ? (e.at || 0) : 0;
+    if (e && Date.now() - ts < (e.v ? 6 * 3600 * 1000 : 5 * 60 * 1000)) {
+      if (e.v) {
+        if (e.n > 0) item.kp_new_tt = e.n;
+        updateBadges(card, item, undefined, undefined, undefined, true);
+      }
+      return;
+    }
+    (ttQ[k] = ttQ[k] || []).push({ c: card, i: item });
+    if (!ttT) ttT = setTimeout(flushTt, 600);
+  }
+  function flushTt() {
+    ttT = null; var keys = Object.keys(ttQ).slice(0, 40); if (!keys.length) return;
+    var batch = {}; keys.forEach(function (k) { batch[k] = ttQ[k]; delete ttQ[k]; });
+    var cx = ctxOf(), ck = scopedFor('tt_has_v1', cx);
+    api('/home/tp/has?keys=' + encodeURIComponent(keys.join(',')), function (d) {
+      var m = load(ck, {}), here = sameCtx(cx);
+      keys.forEach(function (k) {
+        var v = d && d[k];
+        if (!v) return;
+        var has = !!v.has, nw = v.new || 0;
+        m[k] = { v: has ? 1 : 0, n: nw, at: Date.now() };
+        if (here && has) (batch[k] || []).forEach(function (x) {
+          x.i.tt_has = true;
+          if (nw > 0) x.i.kp_new_tt = nw;
+          updateBadges(x.c, x.i, undefined, undefined, undefined, true);
+        });
+      });
+      save(ck, ctrim(m)); if (Object.keys(ttQ).length) ttT = setTimeout(flushTt, 300);
+    }, function () { if (Object.keys(ttQ).length) ttT = setTimeout(flushTt, 5000); });
+  }
   function needQuality(item, card, tv) {
     var yr = String(item.release_date || item.first_air_date || '').slice(0, 4), title = item.title || item.name;
     if (!title || !yr) return;
@@ -1301,7 +1344,7 @@
   function cardKey(x) { return (x && (x.is_collection || x.media_type === 'collection') ? 'collection' : (x.media_type || (x.name || x.first_air_date ? 'tv' : 'movie'))) + ':' + x.id; }
   function sig(list) {
     return (list || []).map(function (x) {
-      return [cardKey(x), x.kp_new, x.kp_new_kp, x.kp_new_tor, x.kp_new_an, x.kp_new_lf, x.an_has === undefined ? '' : (x.an_has ? 1 : 0), x.lf_has === undefined ? '' : (x.lf_has ? 1 : 0), x.release_quality || x.cp_quality || '', x.vote_average || '', x.poster_path || x.img || x.thumb || '', x.title || x.name || '', x.wr_new || '', x.watch_pct || '', x.kp_id || '', x.backdrop_path || '', strHash(x.overview || ''), x.history_episode || '', x.published || '', x.ago || '', x.duration || '', x.channel || '', x.release_date || x.first_air_date || '', x.items_count || '', x.is_collection ? '1' : ''].join('~');
+      return [cardKey(x), x.kp_new, x.kp_new_kp, x.kp_new_tor, x.kp_new_an, x.kp_new_lf, x.kp_new_tt, x.an_has === undefined ? '' : (x.an_has ? 1 : 0), x.lf_has === undefined ? '' : (x.lf_has ? 1 : 0), x.tt_has === undefined ? '' : (x.tt_has ? 1 : 0), x.release_quality || x.cp_quality || '', x.vote_average || '', x.poster_path || x.img || x.thumb || '', x.title || x.name || '', x.wr_new || '', x.watch_pct || '', x.kp_id || '', x.backdrop_path || '', strHash(x.overview || ''), x.history_episode || '', x.published || '', x.ago || '', x.duration || '', x.channel || '', x.release_date || x.first_air_date || '', x.items_count || '', x.is_collection ? '1' : ''].join('~');
     }).join('|');
   }
 
@@ -1855,6 +1898,17 @@
         return !MC.shieldEthernetGranted() ? 'нужен доступ ADB' : MC.shieldEthernetRequested() ? 'включён' : 'выключен';
       }, null, function () { openShieldEthernetAccess(openSettings); });
     if(userContext&&userContext.profiles_enabled){row('Ленты профиля','Порядок и видимость',function(){return '›';},null,profileRowsSettings);if(!userContext.profile.is_child)row('Автовыбор торрентов','Выключен по умолчанию; удержание открывает ручной выбор',function(){return '›';},null,autoTorrentSettings);}
+    if(!userContext||!userContext.profile||!userContext.profile.is_child){
+      var tpState = 'проверка…';
+      var tpRow = row('TV.TEAM (привязка кодом)','Введите 6-значный код из teamplay.city/beta',function(){return tpState;},null,openTeamPlayPair);
+      api('/home/tp/pair/status', function(d){
+        if(!d) { tpState = 'недоступно'; }
+        else if(!d.enabled) { tpState = 'выключен'; }
+        else if(d.paired) { tpState = (d.account || 'привязан') + ' · ' + (d.slots_used || 0) + '/' + (d.max_slots || 2); }
+        else { tpState = 'не привязан'; }
+        if(tpRow && tpRow._repaint) tpRow._repaint();
+      }, function(){ tpState = '›'; if(tpRow && tpRow._repaint) tpRow._repaint(); });
+    }
     group('Звук — все источники');
     function audioPassthrough() { try { return !!MC.audioPassthrough(); } catch (e) { return false; } }
     var drcRow;
@@ -1925,6 +1979,73 @@
       view.appendChild(go);
       view.appendChild(backBtn);
       view.appendChild(kb.el);
+      box.appendChild(view);
+      setupShow(true);
+      state._kbBack = function () { state._kbBack = null; openSettings(); return true; };
+      state.setupItems = [go, backBtn].concat(kb.buttons());
+      state.setupIdx = 0;
+      setupFocus();
+    }
+    function openTeamPlayPair() {
+      var view = el('div', 'sbox');
+      view.appendChild(el('h1', null, 'Привязка TV.TEAM'));
+      view.appendChild(el('div', 'smsg', 'Откройте личный кабинет teamplay.city/beta и введите 6-значный код'));
+      var inp = document.createElement('input');
+      inp.type = 'text';
+      inp.placeholder = '6-значный код';
+      inp.value = '';
+      inp.inputMode = 'none';
+      inp.maxLength = 6;
+      view.appendChild(inp);
+      var status = el('div', 'smsg', 'Ожидаю код…');
+      view.appendChild(status);
+      function submit() {
+        var clean = String(inp.value || '').replace(/\D+/g, '');
+        inp.value = clean;
+        if (clean.length !== 6) { status.textContent = 'Нужно ровно 6 цифр'; return; }
+        status.textContent = 'Привязываю…';
+        var xhr = new XMLHttpRequest();
+        var pairUrl = state.server + '/home/tp/pair';
+        xhr.open('POST', pairUrl, true);
+        ownerHeader(xhr, pairUrl);
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.timeout = 20000;
+        xhr.onload = function () {
+          var d = null;
+          try { d = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
+          if (xhr.status >= 200 && xhr.status < 300 && d && d.ok) {
+            status.textContent = 'Привязано: ' + (d.account || 'OK');
+            setTimeout(function () { state._kbBack = null; openSettings(); }, 900);
+          } else {
+            status.textContent = 'Ошибка: ' + ((d && d.error) || ('HTTP ' + xhr.status));
+          }
+        };
+        xhr.onerror = xhr.ontimeout = function () { status.textContent = 'Нет ответа от сервера'; };
+        xhr.send(JSON.stringify({ code: clean }));
+      }
+      var go = tile('Привязать', null, submit);
+      var backBtn = tile('Отмена', null, function () { state._kbBack = null; openSettings(); });
+      var kb = createKeyboard({
+        input: inp,
+        defaultLayout: 'num',
+        maxLength: 6,
+        submitLabel: 'Привязать',
+        onChange: function (v) { var c = String(v || '').replace(/\D+/g, ''); if (c !== v) inp.value = c; },
+        onSubmit: submit,
+        onSync: function () {
+          var cur = state.setupItems[state.setupIdx];
+          var items = [go, backBtn].concat(kb.buttons());
+          state.setupItems = items;
+          var idx = cur ? items.indexOf(cur) : -1;
+          state.setupIdx = idx >= 0 ? idx : 0;
+          setupFocus();
+        },
+        onBack: function () { state._kbBack = null; openSettings(); }
+      });
+      view.appendChild(go);
+      view.appendChild(backBtn);
+      view.appendChild(kb.el);
+      box.innerHTML = '';
       box.appendChild(view);
       setupShow(true);
       state._kbBack = function () { state._kbBack = null; openSettings(); return true; };
