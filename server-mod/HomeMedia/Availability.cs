@@ -257,6 +257,33 @@ public static class Availability
         KinoPubCardsController.InvalidateStripsDebounced();
     }
 
+    public static bool? CachedOk(string media, long id, string profileId, bool noCam = false)
+    {
+        if (id <= 0) return false;
+        Hydrate();
+        string key = CacheKey(media, id, profileId, noCam);
+        if (marks.TryGetValue(key, out var m))
+            return m.show;
+        // Fallback: check any existing entry for the same media:id:profileId regardless of suffix (_tp1/_nc1)
+        string prefix = media + ":" + id + ":" + profileId + ":";
+        foreach (var kv in cache)
+            if (kv.Key.StartsWith(prefix, StringComparison.Ordinal))
+                return kv.Value.ok;
+        return null;
+    }
+
+    public static void EnqueueBackground(JObject c, string media, string prof, string profileId, bool noCam = false)
+    {
+        long id = (long?)c["id"] ?? 0;
+        if (id <= 0) return;
+        Enqueue(media, id, prof, profileId, force: false, noCam: noCam,
+            title: (string)c["title"] ?? (string)c["name"] ?? "",
+            orig: (string)c["original_title"] ?? (string)c["original_name"] ?? "",
+            date: (string)c["release_date"] ?? (string)c["first_air_date"] ?? "",
+            anime: CardKind.IsAnime(c));
+        Pump();
+    }
+
     static bool Complete(Mark m) => m.kp && (!m.anime || m.an);
     static long BadgeWait(int tries) => tries <= 1 ? Gap12 : tries == 2 ? Gap12 : tries == 3 ? Gap24 : long.MaxValue;
     static bool BadgeDue(Mark m) => m.show && !Complete(m) && (m.tries == 0 || Now - m.asked >= BadgeWait(m.tries));

@@ -496,78 +496,99 @@ public static class CatalogRegistry
 
         const int pageSize = 20;
         int offset = (page - 1) * pageSize;
-        var rows = HomeDb.With(c =>
+        var allRows = HomeDb.With(c =>
         {
             if (mode == "top_new")
             {
                 string minDate = DateTime.UtcNow.AddMonths(-Math.Max(1, months)).ToString("yyyy-MM-dd");
-                return HomeDb.Query(c, @"SELECT cc.media, cc.tmdb, cc.card_json, cs.tp_status, cs.tp_height_mask, cs.kp_id, cs.lf_item
+                return HomeDb.Query(c, @"SELECT cc.media, cc.tmdb, cc.card_json, cs.tp_status, cs.tp_height_mask, cs.kp_id, cs.lf_item, cs.tor_has_ru, cs.an_has
                     FROM catalog_cards cc
                     LEFT JOIN catalog_signals cs ON cs.media=cc.media AND cs.tmdb=cc.tmdb
                     WHERE cc.release_date >= @md AND cc.vote_average >= @mr
                     ORDER BY cc.vote_average DESC, cc.release_date DESC
-                    LIMIT @lim OFFSET @off",
-                    ("@md", minDate), ("@mr", minRate), ("@lim", pageSize + 1), ("@off", offset));
+                    LIMIT 500",
+                    ("@md", minDate), ("@mr", minRate));
             }
-            return HomeDb.Query(c, @"SELECT cc.media, cc.tmdb, cc.card_json, cs.tp_status, cs.tp_height_mask, cs.kp_id, cs.lf_item
+            return HomeDb.Query(c, @"SELECT cc.media, cc.tmdb, cc.card_json, cs.tp_status, cs.tp_height_mask, cs.kp_id, cs.lf_item, cs.tor_has_ru, cs.an_has
                 FROM catalog_feed_items fi
                 JOIN catalog_cards cc ON cc.media=fi.media AND cc.tmdb=fi.tmdb
                 LEFT JOIN catalog_signals cs ON cs.media=fi.media AND cs.tmdb=fi.tmdb
                 WHERE fi.feed_key=@f
-                ORDER BY fi.rank ASC
-                LIMIT @lim OFFSET @off",
-                ("@f", mode), ("@lim", pageSize + 1), ("@off", offset));
+                ORDER BY fi.rank ASC",
+                ("@f", mode));
         });
 
-        if (rows.Count == 0 && offset == 0) return (false, null, 0, false);
-        if (rows.Count == 0 && offset > 0) return (false, null, 0, false); // fall through seamlessly to ProfileCatalogPages
+        if (allRows.Count == 0) return (false, null, 0, false);
 
-        bool more = rows.Count > pageSize;
-        var slice = rows.Take(pageSize).ToList();
+        string profileId = Profiles.CurrentId;
+        string prof = KpStore.ResolveProfile(null);
+        bool strict = Availability.StrictGlobal && mode != "top_new";
         bool tpEnabled = TeamPlayRuntime.IsEnabled && ProfilePolicy.SourceEnabled("teamplay");
         bool liftEnabled = HomeDb.Get("module_lift") == "1" && ProfilePolicy.SourceEnabled("lift");
-        var tvIds = slice.Where(r => (r[0] as string) == "tv").Select(r => Convert.ToInt64(r[1])).ToList();
-        var tpMap = (tpEnabled && tvIds.Count > 0) ? TeamPlayStore.GetBatch(tvIds.Select(id => ("tv", id))) : new();
-        var wsets = (tpEnabled && tvIds.Count > 0) ? await KpUnified.WatchedSets() : new();
-        var resets = (tpEnabled && tvIds.Count > 0) ? await KpUnified.RecentResets() : new();
 
-        var results = new JArray();
-        foreach (var r in slice)
+        var passed = new List<(string m, long tid, JObject card, int? tpSt, int tpMask, long kpId, long lfItem)>();
+        int enqueued = 0;
+        foreach (var r in allRows)
         {
             string m = r[0] as string ?? "movie";
             long tid = Convert.ToInt64(r[1]);
             JObject card;
             try { card = JObject.Parse(r[2] as string ?? "{}"); } catch { continue; }
-            TouchSeen(m, tid);
 
-            if (r[5] != null && r[5] is not DBNull)
+            if (!Availability.HasRu(card)) continue;
+
+            int? tpSt = (r[3] != null && r[3] is not DBNull) ? Convert.ToInt32(r[3]) : null;
+            int tpMask = (r[4] != null && r[4] is not DBNull) ? Convert.ToInt32(r[4]) : 0;
+            long kpId = (r[5] != null && r[5] is not DBNull) ? Convert.ToInt64(r[5]) : KpMap.CachedKp(m, tid);
+            long lfItem = (r[6] != null && r[6] is not DBNull) ? Convert.ToInt64(r[6]) : 0;
+            bool tpFits = tpEnabled && tpSt == 1 && (m == "tv" || MaskFitsCap(tpMask, maxHeight));
+            bool anOk = (r[8] != null && r[8] is not DBNull && Convert.ToInt32(r[8]) == 1);
+
+            bool? avOk = Availability.CachedOk(m, tid, profileId);
+            if (avOk == null && enqueued < 25)
             {
-                long kpId = Convert.ToInt64(r[5]);
-                if (kpId > 0) card["kp_id"] = kpId;
+                Availability.EnqueueBackground(card, m, prof, profileId);
+                enqueued++;
             }
-            if (liftEnabled && r[6] != null && r[6] is not DBNull && Convert.ToInt64(r[6]) > 0)
-                card["lf_has"] = true;
 
-            if (tpEnabled)
+            bool hasPlayable = avOk == true || kpId > 0 || (liftEnabled && lfItem > 0) || tpFits || anOk;
+            if (strict && !hasPlayable) continue;
+            if (!strict && avOk == false && !tpFits && kpId <= 0 && !(liftEnabled && lfItem > 0) && !anOk) continue;
+
+            passed.Add((m, tid, card, tpSt, tpMask, kpId, lfItem));
+        }
+
+        if (passed.Count <= offset) return (false, null, 0, false); // fall through seamlessly to ProfileCatalogPages
+
+        bool more = passed.Count > offset + pageSize;
+        var slice = passed.Skip(offset).Take(pageSize).ToList();
+        var tvIds = slice.Where(x => x.m == "tv").Select(x => x.tid).ToList();
+        var tpMap = (tpEnabled && tvIds.Count > 0) ? TeamPlayStore.GetBatch(tvIds.Select(id => ("tv", id))) : new();
+        var wsets = (tpEnabled && tvIds.Count > 0) ? await KpUnified.WatchedSets() : new();
+        var resets = (tpEnabled && tvIds.Count > 0) ? await KpUnified.RecentResets() : new();
+
+        var results = new JArray();
+        foreach (var (m, tid, card, tpSt, tpMask, kpId, lfItem) in slice)
+        {
+            TouchSeen(m, tid);
+            if (kpId > 0) card["kp_id"] = kpId;
+            if (liftEnabled && lfItem > 0) card["lf_has"] = true;
+
+            if (tpEnabled && tpSt.HasValue)
             {
-                if (r[3] != null && r[3] is not DBNull)
+                bool fits = tpSt.Value == 1 && (m == "tv" || MaskFitsCap(tpMask, maxHeight));
+                card["tt_has"] = fits;
+                if (fits && m == "tv" && tpMap.TryGetValue($"tv:{tid}", out var tpe))
                 {
-                    int tpSt = Convert.ToInt32(r[3]);
-                    int tpMask = Convert.ToInt32(r[4]);
-                    bool fits = tpSt == 1 && (m == "tv" || MaskFitsCap(tpMask, maxHeight));
-                    card["tt_has"] = fits;
-                    if (fits && m == "tv" && tpMap.TryGetValue($"tv:{tid}", out var tpe))
+                    var eps = TeamPlayStore.EpisodeSet(tpe);
+                    if (eps.Count > 0)
                     {
-                        var eps = TeamPlayStore.EpisodeSet(tpe);
-                        if (eps.Count > 0)
-                        {
-                            wsets.TryGetValue(tid, out var ws);
-                            resets.TryGetValue(tid, out var rs);
-                            var seen = ws != null ? new HashSet<(int, int)>(ws) : new HashSet<(int, int)>();
-                            if (rs != null) seen.ExceptWith(rs);
-                            int unseen = eps.Count(ep => !seen.Contains(ep));
-                            if (unseen > 0) card["kp_new_tt"] = unseen;
-                        }
+                        wsets.TryGetValue(tid, out var ws);
+                        resets.TryGetValue(tid, out var rs);
+                        var seen = ws != null ? new HashSet<(int, int)>(ws) : new HashSet<(int, int)>();
+                        if (rs != null) seen.ExceptWith(rs);
+                        int unseen = eps.Count(ep => !seen.Contains(ep));
+                        if (unseen > 0) card["kp_new_tt"] = unseen;
                     }
                 }
             }
