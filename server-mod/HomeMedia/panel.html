@@ -1642,8 +1642,9 @@
         api('/home/admin/teamplay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ max_slots: n }) })
           .then(function (r) { if (r.ok) { draw(r.json); toast('Слотов: ' + n); } });
       } });
-      var activeCount = (d.active_slots || []).length;
-      body.appendChild(kv('Лимит устройств (слотов)', el('span', { class: 'row', style: 'border:0;padding:0' }, slotInp, slotSave, badge('занято: ' + activeCount + '/' + (d.max_slots || 2), activeCount >= (d.max_slots || 2) ? 'warn' : 'ok'))));
+      var activeCount = d.slots_used != null ? d.slots_used : (d.active_slots || []).length;
+      var slotDetail = 'занято: ' + activeCount + '/' + (d.max_slots || 2) + ' (VOD: ' + (d.vod_used != null ? d.vod_used : (d.active_slots || []).length) + ', ТВ: ' + (d.tv_used || 0) + ')';
+      body.appendChild(kv('Лимит устройств (слотов)', el('span', { class: 'row', style: 'border:0;padding:0' }, slotInp, slotSave, badge(slotDetail, activeCount >= (d.max_slots || 2) ? 'warn' : 'ok'))));
       var cat = d.catalog || {}, sc = d.scanner || {};
       body.appendChild(kv('Индекс каталога', el('span', { class: 'muted', text: 'фильмы (raw): ' + (cat.raw_movies || 0) + ' · совпадений фильмов: ' + (cat.movies || 0) + ' · сериалов: ' + (cat.series || 0) + ' · с озвучками: ' + (cat.with_voices || 0) })));
       if (sc.at) body.appendChild(kv('Последний скан', el('span', { class: 'muted', text: ago(sc.at) + (sc.last_error ? ' · ошибка: ' + sc.last_error : '') })));

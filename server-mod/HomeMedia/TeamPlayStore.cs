@@ -476,6 +476,112 @@ public static class TeamPlaySlots
 
     public static void ReleaseAll() { lock (gate) { active.Clear(); } }
 
+    static readonly System.Net.Http.HttpClient cmHttp = new(new System.Net.Http.SocketsHttpHandler { UseProxy = false, ConnectTimeout = TimeSpan.FromSeconds(1) }) { Timeout = TimeSpan.FromMilliseconds(1500) };
+    static long tvCachedAt;
+    static int tvCachedCount;
+    static List<string> tvCachedClients = new();
+    static readonly object tvLock = new();
+
+    public static (int count, List<string> clients) TvTeamLiveCached()
+    {
+        lock (tvLock) { return (tvCachedCount, new List<string>(tvCachedClients)); }
+    }
+
+    public static async System.Threading.Tasks.Task<(int count, List<string> clients)> CountTvTeamLiveAsync()
+    {
+        long now = HomeDb.Now();
+        lock (tvLock)
+        {
+            if (tvCachedAt > 0 && now - tvCachedAt < 10_000)
+                return (tvCachedCount, new List<string>(tvCachedClients));
+        }
+        int count = 0;
+        var clients = new List<string>();
+        try
+        {
+            string cmUrl = ((string)TvStore.Config()["url"] ?? "").Trim().TrimEnd('/');
+            if (cmUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            {
+                string raw = await cmHttp.GetStringAsync(cmUrl + "/tsb/status");
+                var j = JObject.Parse(raw);
+                var ips = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int anonymousClients = 0;
+                foreach (var s in (j["sessions"] as JArray ?? new JArray()).Children<JObject>())
+                {
+                    string srcName = ((string)s["source_name"] ?? "").ToLowerInvariant();
+                    if (!srcName.Contains("tvteam")) continue;
+                    int cli = (int?)s["clients"] ?? 0;
+                    if (cli <= 0) continue;
+                    var cip = s["client_ips"] as JArray;
+                    if (cip != null && cip.Count > 0)
+                    {
+                        foreach (var ip in cip)
+                        {
+                            string sip = ((string)ip ?? "").Trim();
+                            if (sip.Length > 0) ips.Add(sip);
+                        }
+                    }
+                    else anonymousClients += cli;
+                }
+                count = ips.Count + anonymousClients;
+                clients = ips.ToList();
+            }
+        }
+        catch { }
+        lock (tvLock)
+        {
+            tvCachedAt = now;
+            tvCachedCount = count;
+            tvCachedClients = clients;
+        }
+        return (count, clients);
+    }
+
+    public static async System.Threading.Tasks.Task<(bool full, int used, int vodUsed, int tvUsed, int maxSlots, List<string> tvClients)> TotalStatusAsync(string device = null)
+    {
+        var (tvUsed, tvClients) = await CountTvTeamLiveAsync();
+        int maxSlots = TeamPlayRuntime.MaxSlots;
+        long now = HomeDb.Now();
+        lock (gate)
+        {
+            Prune(now);
+            int vodUsed = active.Count;
+            bool hasOwn = !string.IsNullOrWhiteSpace(device) && active.ContainsKey(device);
+            int used = vodUsed + tvUsed;
+            bool full = !hasOwn && used >= maxSlots;
+            return (full, used, vodUsed, tvUsed, maxSlots, tvClients);
+        }
+    }
+
+    public static (bool ok, TpSlotLease lease, List<TpSlotLease> busy, int tvUsed) AcquireWithTv(string device, string assetId, string title, int tvUsed, bool forceTakeover = false)
+    {
+        string dev = string.IsNullOrWhiteSpace(device) ? "unknown" : device;
+        int maxSlots = TeamPlayRuntime.MaxSlots;
+        long now = HomeDb.Now();
+        lock (gate)
+        {
+            Prune(now);
+            if (active.TryGetValue(dev, out var existing))
+            {
+                var renewed = existing with { AssetId = assetId, Title = title ?? existing.Title, ExpiresAt = now + LeaseTtlMs };
+                active[dev] = renewed;
+                return (true, renewed, active.Values.ToList(), tvUsed);
+            }
+            if (active.Count + tvUsed >= maxSlots)
+            {
+                if (!forceTakeover || active.Count == 0) return (false, null, active.Values.ToList(), tvUsed);
+                var oldest = active.Values.OrderBy(x => x.ExpiresAt).First();
+                active.Remove(oldest.Device);
+            }
+            var usedIdx = new HashSet<int>(active.Values.Select(x => x.SlotIndex));
+            int slotIdx = 0;
+            while (usedIdx.Contains(slotIdx)) slotIdx++;
+            var lease = new TpSlotLease(dev, slotIdx, assetId, title ?? "", now, now + LeaseTtlMs);
+            active[dev] = lease;
+            return (true, lease, active.Values.ToList(), tvUsed);
+        }
+    }
+
     public static List<TpSlotLease> Snapshot()
     {
         long now = HomeDb.Now();

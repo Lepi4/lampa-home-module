@@ -94,6 +94,10 @@ public class TeamPlayController : BaseController
         Response.Headers["Cache-Control"] = "no-store";
         if (!TeamPlayRuntime.IsEnabled || !ProfilePolicy.SourceEnabled("teamplay")) return J(new { error = "source_disabled" }, 403);
         if ((media != "movie" && media != "tv") || tmdb <= 0) return J(new { error = "bad_args" }, 400);
+        string device = Profiles.Current?.Device ?? "";
+        var slotSt = await TeamPlaySlots.TotalStatusAsync(device);
+        if (slotSt.full)
+            return J(new { ok = false, error = "tp_slots_busy", message = "слоты воспроизведения заняты", max_slots = slotSt.maxSlots, vod_used = slotSt.vodUsed, tv_used = slotSt.tvUsed }, 409);
         int cap = EffectiveCap(max_height);
         var entry = await TeamPlayScanner.EnsureResolvedAsync(media, tmdb, HttpContext.RequestAborted);
         if (entry == null || !entry.Entitled) return J(new { ok = false, error = "not_found" }, 404);
@@ -132,6 +136,10 @@ public class TeamPlayController : BaseController
         int cap = EffectiveCap((int?)b["max_height"] ?? 0);
         string device = Profiles.Current?.Device ?? (string)b["device"] ?? "unknown";
 
+        var slotPre = await TeamPlaySlots.TotalStatusAsync(device);
+        if (slotPre.full && !forceTakeover)
+            return J(new { ok = false, error = "tp_slots_busy", message = "слоты воспроизведения заняты", max_slots = slotPre.maxSlots, vod_used = slotPre.vodUsed, tv_used = slotPre.tvUsed }, 409);
+
         var entry = await TeamPlayScanner.EnsureResolvedAsync(media, tmdb, HttpContext.RequestAborted);
         if (entry == null) return J(new { ok = false, error = "not_found" }, 404);
 
@@ -156,9 +164,9 @@ public class TeamPlayController : BaseController
             if (string.IsNullOrEmpty(assetId)) return J(new { ok = false, error = "episode_not_found" }, 404);
         }
 
-        var (okLease, lease, busy) = TeamPlaySlots.Acquire(device, assetId, entry.Title, forceTakeover);
+        var (okLease, lease, busy, tvUsed) = TeamPlaySlots.AcquireWithTv(device, assetId, entry.Title, slotPre.tvUsed, forceTakeover);
         if (!okLease)
-            return J(new { ok = false, error = "tp_slots_busy", max_slots = TeamPlayRuntime.MaxSlots, active = busy }, 409);
+            return J(new { ok = false, error = "tp_slots_busy", message = "слоты воспроизведения заняты", max_slots = TeamPlayRuntime.MaxSlots, vod_used = busy.Count, tv_used = tvUsed, active = busy }, 409);
 
         var (okStream, status, streamUrl, err) = await TeamPlayClient.GetStreamUrlAsync(assetId, lease.SlotIndex, HttpContext.RequestAborted);
         if (!okStream)
@@ -194,21 +202,31 @@ public class TeamPlayController : BaseController
         return J(new { ok = true });
     }
 
-    object AdminStatus() => new
+    async Task<object> AdminStatusAsync()
     {
-        enabled = TeamPlayRuntime.IsEnabled,
-        max_slots = TeamPlayRuntime.MaxSlots,
-        auth = TeamPlayStore.AuthPublicStatus(),
-        catalog = TeamPlayStore.Stats(),
-        scanner = TeamPlayScanner.Status(),
-        active_slots = TeamPlaySlots.Snapshot(),
-        devices = DeviceStore.List().Children<JObject>().Select(d => new
+        var tot = await TeamPlaySlots.TotalStatusAsync(null);
+        return new
         {
-            id = (string)d["id"],
-            name = (string)d["name"],
-            max_height = DeviceStore.EffectiveMaxHeight((string)d["id"])
-        }).ToArray()
-    };
+            enabled = TeamPlayRuntime.IsEnabled,
+            max_slots = TeamPlayRuntime.MaxSlots,
+            slots_used = tot.used,
+            vod_used = tot.vodUsed,
+            tv_used = tot.tvUsed,
+            tv_clients = tot.tvClients,
+            auth = TeamPlayStore.AuthPublicStatus(),
+            catalog = TeamPlayStore.Stats(),
+            scanner = TeamPlayScanner.Status(),
+            active_slots = TeamPlaySlots.Snapshot(),
+            devices = DeviceStore.List().Children<JObject>().Select(d => new
+            {
+                id = (string)d["id"],
+                name = (string)d["name"],
+                max_height = DeviceStore.EffectiveMaxHeight((string)d["id"])
+            }).ToArray()
+        };
+    }
+
+    object AdminStatus() => AdminStatusAsync().GetAwaiter().GetResult();
 
     [HttpGet, AllowAnonymous, Route("home/admin/teamplay")]
     public ActionResult AdminGet()

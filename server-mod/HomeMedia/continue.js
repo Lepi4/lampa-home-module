@@ -737,7 +737,7 @@
     try { var c = Lampa.Activity.active().card || {}; var m = (c.name || c.original_name || c.number_of_seasons || c.first_air_date) ? 'tv' : 'movie'; return m + ':' + c.id; } catch (e) { return ''; }
   }
   function qualityLabel(q, source) {
-    if (q && q[source]) return 'максимум: ' + q[source];
+    if (q && q[source]) return q[source] === 'слоты воспроизведения заняты' ? q[source] : 'максимум: ' + q[source];
     if (q && q._done && q._done[source]) return 'качество не указано';
     return 'качество уточняется…';
   }
@@ -759,7 +759,7 @@
     $('.home-source-quality').each(function () {
       var e = $(this);
       if (e.attr('data-card') !== key || e.attr('data-source') !== source) return;
-      e.text(value ? 'максимум: ' + value : 'качество не указано');
+      e.text(value ? (value === 'слоты воспроизведения заняты' ? value : 'максимум: ' + value) : 'качество не указано');
     });
   }
   window.HomeKpRefreshCardMeta = function (media, id) {

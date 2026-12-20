@@ -822,11 +822,20 @@ public class AltsController : BaseController
         var tpObj = data["teamplay"] as JObject;
         if ((bool?)tpObj?["ok"] == true)
         {
-            int tpTier = TeamPlayTier(tpObj, EffectiveCap(max_height));
-            bool tpHas = !tv || ((JArray)(tpObj["seasons"] ?? new JArray())).Children<JObject>()
-                .Any(sObj => ((int?)sObj["season"] ?? (int?)sObj["s"] ?? 0) == ts && ((sObj["episodes"] as JArray) ?? new JArray()).Children<JObject>().Any(epObj => ((int?)epObj["episode"] ?? (int?)epObj["e"] ?? 0) == te));
-            if (tpTier >= 0 && tpHas)
-                alts.Add(new JObject { ["src"] = "teamplay", ["name"] = "TV.TEAM", ["tier"] = tpTier, ["voices"] = tpObj["voices"] ?? new JArray() });
+            var slotSt = await TeamPlaySlots.TotalStatusAsync(Profiles.Current?.Device);
+            if (slotSt.full)
+            {
+                alts.Add(new JObject { ["src"] = "teamplay", ["name"] = "TV.TEAM", ["tier"] = -1, ["slots_busy"] = true, ["reason"] = "слоты воспроизведения заняты" });
+            }
+            else
+            {
+                int tpTier = TeamPlayTier(tpObj, EffectiveCap(max_height));
+                bool tpHas = !tv || ((JArray)(tpObj["seasons"] ?? new JArray()))
+                    .Children<JObject>()
+                    .Any(sObj => ((int?)sObj["season"] ?? (int?)sObj["s"] ?? 0) == ts && ((sObj["episodes"] as JArray) ?? new JArray()).Children<JObject>().Any(epObj => ((int?)epObj["episode"] ?? (int?)epObj["e"] ?? 0) == te));
+                if (tpTier >= 0 && tpHas)
+                    alts.Add(new JObject { ["src"] = "teamplay", ["name"] = "TV.TEAM", ["tier"] = tpTier, ["voices"] = tpObj["voices"] ?? new JArray() });
+            }
         }
         var cl = data["collaps"] as JObject;
         if ((bool?)cl?["ok"] == true)
@@ -864,6 +873,9 @@ public class AltsController : BaseController
         }
         if (part == "teamplay")
         {
+            var slotSt = await TeamPlaySlots.TotalStatusAsync(Profiles.Current?.Device);
+            if (slotSt.full)
+                return new JObject { ["teamplay"] = "слоты воспроизведения заняты" };
             var tp = await PartTeamPlay(media, tmdb);
             return new JObject { ["teamplay"] = F(TeamPlayTier(tp, cap)) };
         }
