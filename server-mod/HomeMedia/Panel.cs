@@ -56,7 +56,18 @@ public static class DeviceStore
 {
     static readonly Regex idRx = new("^[0-9A-Za-z_-]{3,40}$");
     // допустимые настройки устройства: ключ → (проверка значения)
-    public static readonly string[] Keys = { "maxh", "saver", "wall", "hidel", "auto", "engine", "buf", "font", "alpha", "afr", "kpprof", "viewer", "mc_yt", "mc_vk", "mc_wr", "mc_ym", "mc_src", "ytprof", "mc_auto", "mc_info", "vodbuf", "mc_top", "mc_topnew", "mc_toprate", "version", "mc_clock" };
+    public static readonly string[] ThemeIds = {
+        "off", "auto", "christmas", "winter_snow", "frost_crystal", "aurora", "cozy_fireplace",
+        "spring_leaves", "sakura", "summer_glare", "fireflies", "ocean_breeze",
+        "autumn_leaves", "rain_window", "mist", "cinema_gold", "starlight",
+        "neon_vapor", "cyber_grid", "velvet_minimal"
+    };
+    public static string NormalizeTheme(string raw)
+    {
+        string s = (raw ?? "").Trim().ToLowerInvariant();
+        return ThemeIds.Contains(s) ? s : "off";
+    }
+    public static readonly string[] Keys = { "maxh", "saver", "wall", "theme", "hidel", "auto", "engine", "buf", "font", "alpha", "afr", "kpprof", "viewer", "mc_yt", "mc_vk", "mc_wr", "mc_ym", "mc_src", "ytprof", "mc_auto", "mc_info", "vodbuf", "mc_top", "mc_topnew", "mc_toprate", "version", "mc_clock" };
 
     public static int CombineCap(int devCap, int queryCap)
     {
@@ -136,7 +147,8 @@ public static class DeviceStore
             {
                 // новое устройство: запоминаем его текущие настройки, чтобы панель показывала реальное состояние
                 foreach (var p in initObj.Properties())
-                    if (Keys.Contains(p.Name) && p.Value.Type != JTokenType.Null) cfg[p.Name] = p.Value.ToString();
+                    if (Keys.Contains(p.Name) && p.Value.Type != JTokenType.Null)
+                        cfg[p.Name] = p.Name == "theme" ? NormalizeTheme(p.Value.ToString()) : p.Value.ToString();
             }
             HomeDb.Exec(c, @"INSERT INTO devices(id,name,seen,cfg) VALUES(@i,@n,@s,@c)
                              ON CONFLICT(id) DO UPDATE SET
@@ -166,6 +178,7 @@ public static class DeviceStore
     {
         if (!ValidId(dev) || !Keys.Contains(key)) return;
         if (key == "mc_clock" && value != null && value != "0" && value != "1") return;
+        if (key == "theme" && value != null) value = NormalizeTheme(value);
         if (value != null && value.Length > 200) value = value.Substring(0, 200);
         string path = "$." + key;
         HomeDb.With(c =>

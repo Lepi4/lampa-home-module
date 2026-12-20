@@ -116,7 +116,19 @@
   var AFR_KEY = 'tv_afr_v1';
   // профиль устройства: максимальное качество фильмов и сериалов (высота кадра), 0 — без ограничения
   var MAXH_KEY = 'home_maxh_v1';
-  var SAVER_KEY = 'home_saver_v1', WALL_KEY = 'home_wall_v1';
+  var SAVER_KEY = 'home_saver_v1', WALL_KEY = 'home_wall_v1', THEME_KEY = 'home_theme_v1';
+  function getTheme() {
+    try {
+      var v = localStorage.getItem(THEME_KEY) || 'off';
+      return window.HomeThemes ? window.HomeThemes.normalize(v) : v;
+    } catch (e) { return 'off'; }
+  }
+  function themeTitle(id) {
+    if (!window.HomeThemes) return id === 'off' ? 'Без темы (классика)' : id;
+    var list = window.HomeThemes.list();
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i].name;
+    return 'Без темы (классика)';
+  }
   var HIDEL_KEY = 'home_hide_lampac_v1';
   function getHideLampac() { try { return localStorage.getItem(HIDEL_KEY) !== '0'; } catch (e) { return true; } }   // по умолчанию кнопка «Онлайн» скрыта
   function getSaver() { try { return localStorage.getItem(SAVER_KEY) === '1'; } catch (e) { return false; } }
@@ -347,6 +359,7 @@
         { title: 'Меню «Источник»: «Онлайн» (Lampac)', subtitle: getHideLampac() ? 'скрыт (остаются Кинопаб, Аниме, Торренты)' : 'показан', act: 'hidel' },
         { title: 'Заставка Lampa', subtitle: getSaver() ? 'включена' : 'выключена', act: 'saver' },
         { title: 'Обои', subtitle: getWall() || 'не выбраны (стандартный фон)', act: 'wall' },
+        { title: 'Тема оформления', subtitle: themeTitle(getTheme()) + ' · визуальный эффект без звука', act: 'theme' },
         { title: 'Профиль устройства: максимальное качество', subtitle: maxHName() + ' · для фильмов и сериалов: выше этого плеер не выбирает (FullHD-телевизору 4K не нужен)', act: 'maxh' },
         { title: 'Частота кадров экрана (АФР)', subtitle: (getAfr() ? 'включена: экран подстраивается под канал' : 'выключена: режим экрана не меняется') + ' · если на каком-то канале цвета бледные, попробуйте выключить (движок mpv)', act: 'afr' },
         { title: 'Последний канал наготове', subtitle: keepName(s.keep_min) + ' · канал держится открытым на сервере, поэтому «Телевидение» запускается мгновенно', act: 'keep', keep: s.keep_min },
@@ -417,6 +430,17 @@
               settings(back);
             });
           }, function () { noty('Не удалось получить список обоев'); settings(back); });
+        } else if (a.act === 'theme') {
+          var tList = window.HomeThemes ? window.HomeThemes.list() : [{ id: 'off', name: 'Без темы (классика)' }];
+          var curT = getTheme();
+          var tItems = tList.map(function (t) { return { title: t.name, v: t.id, selected: curT === t.id }; });
+          showSelect('Тема оформления', tItems, function () { settings(back); }, function (it) {
+            var val = window.HomeThemes ? window.HomeThemes.normalize(it.v) : (it.v || 'off');
+            try { localStorage.setItem(THEME_KEY, val); } catch (e) {}
+            if (window.HomeThemes) window.HomeThemes.apply(val, false);
+            noty('Тема: ' + it.title);
+            settings(back);
+          });
         } else if (a.act === 'maxh') {
           showSelect('Максимальное качество', MAXHS.map(function (m) { return { title: m.n, v: m.v, selected: getMaxH() === m.v }; }), function () { settings(back); }, function (m) {
             try { localStorage.setItem(MAXH_KEY, String(m.v)); } catch (e) {}
@@ -1679,7 +1703,7 @@
   (function devsync() {
     if (window.plugin_devsync_ready) return;
     window.plugin_devsync_ready = true;
-    var MAP = { maxh: MAXH_KEY, saver: SAVER_KEY, wall: WALL_KEY, hidel: HIDEL_KEY, auto: AUTO_KEY, engine: ENG_KEY, buf: BUF_KEY, font: FONT_KEY, alpha: ALPHA_KEY, afr: AFR_KEY, vodbuf: 'home_vodbuf_v1' };
+    var MAP = { maxh: MAXH_KEY, saver: SAVER_KEY, wall: WALL_KEY, theme: THEME_KEY, hidel: HIDEL_KEY, auto: AUTO_KEY, engine: ENG_KEY, buf: BUF_KEY, font: FONT_KEY, alpha: ALPHA_KEY, afr: AFR_KEY, vodbuf: 'home_vodbuf_v1' };
     var REV = {};
     Object.keys(MAP).forEach(function (k) { REV[MAP[k]] = k; });
     var KP_PREF = 'kp_pref_v1';     // настройки плагина Кинопаба (JSON); из них устройство отдаёт серверу только выбранный профиль (kpprof)

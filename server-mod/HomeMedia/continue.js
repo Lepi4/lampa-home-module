@@ -385,6 +385,32 @@
     runAlt(o.alt, opt.target, rec, movie, media, render);
   }
 
+  function compactEnabled() {
+    try { return localStorage.getItem('home_compact_card_v1') !== '0'; } catch (e) { return true; }
+  }
+  function ensureContinueRow(render, after) {
+    if (!render || !render.length) return null;
+    var row = render.find('.cp-continue-row').first();
+    if (!row.length) {
+      row = $('<div class="cp-continue-row"></div>');
+      if (after && after.length) after.before(row);
+      else {
+        var cont = render.find('.full-start-new__buttons, .full-start__buttons').first();
+        if (cont.length) cont.after(row);
+        else render.find('.full-start__body, .full-start-new__body').first().append(row);
+      }
+    }
+    if (after && after.length && !after.parent().is(row)) row.append(after);
+    return row;
+  }
+  function cleanupContinueRow(render) {
+    if (!render || !render.length) return;
+    render.find('.cp-continue-row').each(function () {
+      var r = $(this);
+      if (!r.find('.view--continue, .view--continue-better').length) r.remove();
+    });
+  }
+
   function addBetterButton(e, movie, media, rec, render, after) {
     var episodic = media === 'tv' && rec.ep != null;
     if (!((media === 'movie' || episodic) && !(rec.pl && rec.pl.length))) return;
@@ -400,10 +426,10 @@
           : (rec.pos > 0 ? 'с ' + fmt(rec.pos) : '');
         var more = opt.list.length > 1 ? ' · ещё ' + (opt.list.length - 1) : '';
         var text = 'Смотреть в лучшем качестве · ' + optTitle(best) + (where ? ' · ' + where : '') + more;
-        var btn = $('<div class="full-start__button selector view--continue-better" style="display:block;width:100%;box-sizing:border-box;margin:.4em 0 0;text-align:center">' +
-          '<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor" style="vertical-align:middle;margin-right:.5em"><path d="M12 2l3 7 7 .6-5.3 4.7 1.6 7L12 17.6 5.7 21.3l1.6-7L2 9.6 9 9z"/></svg><span style="vertical-align:middle"></span></div>');
+        var btn = $('<div class="full-start__button selector view--continue-better">' +
+          '<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" style="vertical-align:middle;margin-right:.4em;flex-shrink:0"><path d="M12 2l3 7 7 .6-5.3 4.7 1.6 7L12 17.6 5.7 21.3l1.6-7L2 9.6 9 9z"/></svg><span class="cp-cont-lbl" style="vertical-align:middle"></span></div>');
         btn.find('span').text(text);
-        btn.append('<div class="cont-note" style="font-size:.78em;opacity:.7;margin-top:.15em"></div>');
+        btn.append('<div class="cont-note"></div>');
         btn.find('.cont-note').text(optNote(best, opt.hasVoice));
         btn.on('hover:enter', function () {
           if (opt.list.length === 1) return setTimeout(function () { startOption(best, opt, rec, movie, media, render); }, 250);
@@ -416,7 +442,9 @@
             onSelect: function (it) { Lampa.Controller.toggle(prev); setTimeout(function () { startOption(it.o, opt, rec, movie, media, render); }, 300); }
           });
         });
-        after.after(btn);
+        var row = ensureContinueRow(render, after);
+        if (row && row.length) row.append(btn);
+        else after.after(btn);
         try { Lampa.Controller.collectionAppend(btn); } catch (x) {}
       }
     });
@@ -479,18 +507,22 @@
     var text = label(rec, voice);
     if (!text) return;
     rec.voiceLabel = voice || '';
-    var btn = $('<div class="full-start__button selector view--continue" style="display:block;width:100%;box-sizing:border-box;margin:.6em 0 0;text-align:center">' +
-      '<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor" style="vertical-align:middle;margin-right:.5em"><path d="M8 5v14l11-7z"/></svg><span style="vertical-align:middle"></span></div>');
+    var btn = $('<div class="full-start__button selector view--continue">' +
+      '<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" style="vertical-align:middle;margin-right:.4em;flex-shrink:0"><path d="M8 5v14l11-7z"/></svg><span class="cp-cont-lbl" style="vertical-align:middle"></span></div>');
     btn.find('span').text(text);
     btn.on('hover:enter', function () { setTimeout(function () { resume(rec, movie, media, render); }, 250); });
     btn.on('hover:long', function () {
       // удержание: забыть запись (кнопка исчезнет)
-      $.ajax({ url: BASE + '/home/lastplay/delete?card=' + encodeURIComponent(movie.id + '_' + media), type: 'POST', timeout: 15000, success: function () { try { Lampa.Favorite.remove('history', movie); } catch (e) {} btn.remove(); render.find('.view--continue-better').remove(); noty('Запись «Продолжить» удалена'); } });
+      $.ajax({ url: BASE + '/home/lastplay/delete?card=' + encodeURIComponent(movie.id + '_' + media), type: 'POST', timeout: 15000, success: function () { try { Lampa.Favorite.remove('history', movie); } catch (e) {} btn.remove(); render.find('.view--continue-better').remove(); cleanupContinueRow(render); noty('Запись «Продолжить» удалена'); } });
     });
-    var cont = render.find('.full-start-new__buttons').first();
-    if (!cont.length) cont = render.find('.full-start__buttons').first();
-    if (cont.length) cont.after(btn);
-    else render.find('.full-start__body, .full-start-new__body').first().append(btn);
+    var row = ensureContinueRow(render, null);
+    if (row && row.length) row.append(btn);
+    else {
+      var cont = render.find('.full-start-new__buttons').first();
+      if (!cont.length) cont = render.find('.full-start__buttons').first();
+      if (cont.length) cont.after(btn);
+      else render.find('.full-start__body, .full-start-new__body').first().append(btn);
+    }
     try { Lampa.Controller.collectionAppend(btn); } catch (x) {}
     addBetterButton(e, movie, media, rec, render, btn);
   }
@@ -654,10 +686,10 @@
     if (st.anime && st.anime.length) rows.push({ name: 'Аниме', q: st.anime_q, items: st.anime.map(function (a) { return a.voice; }), max: 6 });
     if (!rows.length) return;
     // по строке на источник: «Кинопаб   Видео: FHD WEB-DL   Перевод: озвучки»
-    var grid = $('<div style="display:grid;grid-template-columns:auto auto 1fr;column-gap:1.1em;row-gap:.25em;align-items:baseline"></div>');
+    var grid = $('<div class="cp-voices-grid"></div>');
     rows.forEach(function (r) {
-      grid.append($('<div style="color:#fff;font-weight:800;font-size:1.2em"></div>').text(r.name));
-      var v = $('<div style="white-space:nowrap"></div>');
+      grid.append($('<div class="cp-v-name"></div>').text(r.name));
+      var v = $('<div class="cp-v-q"></div>');
       v.append($('<span style="color:#ffb74d;font-weight:700"></span>').text('Видео: '));
       v.append($('<span style="color:#fff;font-weight:600"></span>').text(r.q || '—'));
       grid.append(v);
@@ -668,7 +700,7 @@
       if (!cleanItems.length) cleanItems = r.items;
       var shown = cleanItems.slice(0, r.max).join(', ');
       if (cleanItems.length > r.max) shown += ' и ещё ' + (cleanItems.length - r.max);
-      var t = $('<div></div>');
+      var t = $('<div class="cp-v-t"></div>');
       t.append($('<span style="color:#4fc3f7;font-weight:700"></span>').text('Перевод: '));
       t.append($('<span style="color:#fff;font-weight:500"></span>').text(shown));
       grid.append(t);
@@ -898,7 +930,7 @@
     st.textContent = '.cp-descr{background:#000 !important;border-radius:.5em;padding:.4em 1.1em .9em !important;margin-top:.8em}' +
       '.cp-descr .full-descr__text,.cp-descr .full-descr__details,.cp-descr .full-descr__line{color:#fff !important;opacity:1 !important}' +
       '.cp-descr .full-descr__line-name{color:#b0bec5 !important}' +
-      // реакции — справа в строке оценок и статуса, мельче
+      // реакции — справа в строке оценок и статуса, мельче (только НЕ в compact-режиме)
       '.cp-react{margin:0 0 0 auto !important;width:auto !important;flex-wrap:nowrap !important;font-size:.78em !important;align-items:center}' +
       '.home-movie-reset{width:auto !important;padding:0 .55em;white-space:nowrap}' +
       '.home-movie-reset>span{display:inline !important;margin:0 !important}' +
@@ -906,26 +938,124 @@
       // карточка фильма поднята к шапке: убираем пустое место сверху
       'body.cp-card .activity--active .scroll__content{padding-top:.5em !important}' +
       // название и год под выделенным постером — на чёрной плашке, чтобы читались поверх обоев
-      '.card.focus .card__title,.card.focus .card__age{background:#000;color:#fff !important;opacity:1 !important;border-radius:.3em;padding:.15em .45em;margin-left:-.1em;text-shadow:none}';
+      '.card.focus .card__title,.card.focus .card__age{background:#000;color:#fff !important;opacity:1 !important;border-radius:.3em;padding:.15em .45em;margin-left:-.1em;text-shadow:none}' +
+      // общие стили .cp-voices и .cp-continue-row (fallback без flex-gap для старых WebView)
+      '.cp-voices-grid{display:grid;grid-template-columns:auto auto 1fr;column-gap:1.1em;row-gap:.25em;align-items:baseline}' +
+      '.cp-v-name{color:#fff;font-weight:800;font-size:1.12em;white-space:nowrap}' +
+      '.cp-v-q{white-space:nowrap}' +
+      '.cp-v-t{min-width:0}' +
+      '.cp-continue-row{display:flex;flex-wrap:nowrap;align-items:stretch;width:100%;margin-top:8px}' +
+      '.cp-continue-row>.view--continue,.cp-continue-row>.view--continue-better{flex:1 1 0;min-width:0;width:auto !important;margin:0 !important;padding:8px 14px !important;box-sizing:border-box;text-align:center;display:flex !important;flex-direction:column;justify-content:center;align-items:center}' +
+      '.cp-continue-row>.view--continue-better{margin-left:12px !important}' +
+      '.cp-cont-lbl{display:block;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.9em;line-height:1.2}' +
+      '.cont-note{font-size:.76em;opacity:.72;margin-top:2px;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+      // компактная 1-экранная карточка (1920x1080 TV, без прокрутки)
+      '@media (min-width:1000px){' +
+      'body.cp-compact-card .activity--active .scroll__content{padding-top:.25em !important}' +
+      'body.cp-compact-card .full-start-new{min-height:0 !important;padding-top:0 !important;margin-top:0 !important}' +
+      'body.cp-compact-card .full-start-new__body{display:flex !important;align-items:flex-start !important;padding-top:6px !important;padding-bottom:8px !important}' +
+      'body.cp-compact-card .full-start-new__left{width:280px !important;flex-shrink:0 !important;margin-right:26px !important;padding:0 !important}' +
+      'body.cp-compact-card .full-start-new__poster{width:270px !important;height:405px !important;margin:0 !important}' +
+      'body.cp-compact-card .cp-left-meta{margin-top:10px;width:270px;background:rgba(0,0,0,.46);border-radius:8px;padding:7px 9px;box-sizing:border-box}' +
+      'body.cp-compact-card .cp-left-meta .full-start-new__rate-line{margin:0 !important;flex-wrap:wrap !important;font-size:.86em !important}' +
+      'body.cp-compact-card .cp-left-meta .full-start-new__reactions{margin:6px 0 0 0 !important;width:auto !important;flex-wrap:wrap !important;font-size:.76em !important}' +
+      'body.cp-compact-card .full-start-new__right{flex:1 !important;min-width:0 !important;padding-top:0 !important}' +
+      'body.cp-compact-card .full-start-new__title{font-size:2.3em !important;line-height:1.1 !important;margin:2px 0 4px !important;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}' +
+      'body.cp-compact-card .full-start-new__tagline{font-size:.98em !important;margin:0 0 6px !important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+      'body.cp-compact-card .cp-inline-descr{margin:0 0 8px;padding:7px 11px;background:rgba(0,0,0,.48);border-radius:6px;color:#fff;font-size:.92em;line-height:1.32;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}' +
+      'body.cp-compact-card .cp-voices{margin:4px 0 8px !important;font-size:.96em !important;line-height:1.28 !important;background:rgba(0,0,0,.52);border-radius:6px;padding:6px 10px}' +
+      'body.cp-compact-card .cp-voices-grid{grid-template-columns:105px 145px 1fr;column-gap:10px;row-gap:4px}' +
+      'body.cp-compact-card .cp-v-name{font-size:1em !important}' +
+      'body.cp-compact-card .cp-v-t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+      'body.cp-compact-card .full-start-new__buttons{margin-top:6px !important;flex-wrap:wrap !important}' +
+      'body.cp-compact-card .full-start-new__buttons>.full-start__button{margin:0 10px 6px 0 !important}' +
+      '}';
     document.head.appendChild(st);
     Lampa.Listener.follow('full', function (e) {
       if (e.type !== 'complite' || !e.object) return;
       var movie = e.data && e.data.movie, media = e.object.method || (movie && movie.name ? 'tv' : 'movie');
-      var render = e.object.activity.render(), n = 0;
+      var render = e.object.activity.render();
+      var useCompact = compactEnabled();
+      if (useCompact) $('body').addClass('cp-compact-card');
+      else $('body').removeClass('cp-compact-card');
       addMovieReset(render, movie, media);
-      var t = setInterval(function () {
-        n++;
+
+      function applyCompact() {
+        if (!useCompact || !render || !render.length) return;
+        // 1) Краткое описание напрямую из e.data.movie.overview
+        var ov = movie && movie.overview ? String(movie.overview).trim() : '';
+        if (ov && !render.find('.cp-inline-descr').length) {
+          var ovEl = $('<div class="cp-inline-descr"></div>').text(ov);
+          var vBox = render.find('.cp-voices').first();
+          if (vBox.length) vBox.before(ovEl);
+          else {
+            var btns = render.find('.full-start-new__buttons, .full-start__buttons').first();
+            if (btns.length) btns.before(ovEl);
+          }
+        }
+        // 2) Перенос неинтерактивных оценок и реакций под постер (строго без .selector)
+        var left = render.find('.full-start-new__left').first();
+        if (left.length) {
+          var lm = left.find('.cp-left-meta').first();
+          if (!lm.length) { lm = $('<div class="cp-left-meta"></div>'); left.append(lm); }
+          var rl = render.find('.full-start-new__rate-line').first();
+          if (rl.length && !rl.parent().is(lm) && !rl.find('.selector').length) lm.append(rl);
+          var re = render.find('.full-start-new__reactions').first();
+          if (re.length && !re.parent().is(lm) && !re.find('.selector').length) { re.removeClass('cp-react'); lm.append(re); }
+        }
+      }
+
+      var obs = null, rafId = 0, busyObs = false;
+      function runPass() {
+        if (busyObs) return;
+        busyObs = true;
         try {
+          if (obs) obs.disconnect();
           render.find('.full-descr').each(function () { $(this).closest('.items-line').addClass('cp-descr'); });
           addMovieReset(render, movie, media);
-          var rl = render.find('.full-start-new__rate-line').first(), re = render.find('.full-start-new__reactions').first();
-          if (rl.length && re.length && !re.parent().is(rl)) { re.addClass('cp-react'); rl.append(re); }
-          render.find('.button--book').remove();          // «Избранное» (закладки Lampa) не используется: вместо него «Мои фильмы / сериалы / аниме»
-          render.find('.button--subscribe').remove();     // «Подписаться» — функция аккаунта CUB, без него только окно регистрации
-          if (render.find('.cp-descr').length && n > 4) clearInterval(t);
+          if (useCompact) applyCompact();
+          else {
+            var rl = render.find('.full-start-new__rate-line').first(), re = render.find('.full-start-new__reactions').first();
+            if (rl.length && re.length && !re.parent().is(rl)) { re.addClass('cp-react'); rl.append(re); }
+          }
+          render.find('.button--book').remove();
+          render.find('.button--subscribe').remove();
         } catch (x) {}
-        if (n > 16) clearInterval(t);
-      }, 500);
+        finally {
+          busyObs = false;
+          if (obs && render[0] && document.body.contains(render[0])) {
+            try { obs.observe(render[0], { childList: true, subtree: true }); } catch (x2) {}
+          }
+        }
+      }
+
+      runPass();
+      if (typeof MutationObserver !== 'undefined' && render[0]) {
+        obs = new MutationObserver(function () {
+          if (rafId || busyObs) return;
+          rafId = requestAnimationFrame(function () { rafId = 0; runPass(); });
+        });
+        try { obs.observe(render[0], { childList: true, subtree: true }); } catch (x) {}
+      }
+      var n = 0;
+      var t = setInterval(function () {
+        n++;
+        runPass();
+        if (!document.body.contains(render[0]) || (render.find('.cp-descr').length && n > 4) || n > 12) {
+          clearInterval(t);
+          if (!document.body.contains(render[0]) && obs) { obs.disconnect(); obs = null; }
+        }
+      }, 600);
+      try {
+        var act = e.object.activity;
+        if (act && act.listener && act.listener.follow) {
+          act.listener.follow('destroy', function () {
+            clearInterval(t);
+            if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+            if (obs) { obs.disconnect(); obs = null; }
+          });
+        }
+      } catch (x) {}
     });
   }
 
