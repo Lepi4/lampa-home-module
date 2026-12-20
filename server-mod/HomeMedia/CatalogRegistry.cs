@@ -637,6 +637,16 @@ public static class CatalogRegistry
 
 public class CatalogRegistryController : BaseController
 {
+    [HttpGet, AllowAnonymous, Route("themes.js")]
+    public ActionResult ThemesJs()
+    {
+        Response.Headers["Cache-Control"] = "no-cache";
+        string dir = string.IsNullOrEmpty(ModInit.modpath) ? "/opt/lampac/mods/HomeMedia" : ModInit.modpath;
+        string p = Path.Combine(dir, "themes.js");
+        string body = System.IO.File.Exists(p) ? System.IO.File.ReadAllText(p) : "";
+        return Content(body, "application/javascript; charset=utf-8");
+    }
+
     [HttpGet, AllowAnonymous, Route("home/admin/catalog")]
     public ActionResult GetStatus()
         => Profiles.Current?.Admin != true
