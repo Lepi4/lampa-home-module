@@ -125,7 +125,7 @@ public class TeamPlayController : BaseController
         Response.Headers["Cache-Control"] = "no-store";
         if (!TeamPlayRuntime.IsEnabled || !ProfilePolicy.SourceEnabled("teamplay")) return J(new { error = "source_disabled" }, 403);
         if ((media != "movie" && media != "tv") || tmdb <= 0) return J(new { error = "bad_args" }, 400);
-        string device = Profiles.Current?.Device ?? "";
+        string device = ResolveDevice();
         var slotSt = await TeamPlaySlots.TotalStatusAsync(device);
         if (slotSt.full)
             return J(new { ok = false, error = "tp_slots_busy", message = "слоты воспроизведения заняты", max_slots = slotSt.maxSlots, vod_used = slotSt.vodUsed, tv_used = slotSt.tvUsed }, 409);
@@ -152,6 +152,17 @@ public class TeamPlayController : BaseController
         });
     }
 
+    string ResolveDevice(JObject b = null)
+    {
+        string d = Profiles.Current?.Device;
+        if (!string.IsNullOrWhiteSpace(d)) return d;
+        d = (string)b?["device"];
+        if (!string.IsNullOrWhiteSpace(d)) return d.Trim();
+        d = Request.Query["device"].ToString();
+        if (!string.IsNullOrWhiteSpace(d)) return d.Trim();
+        return "unknown";
+    }
+
     [HttpPost, AllowAnonymous, Route("home/tp/play")]
     public async Task<ActionResult> Play()
     {
@@ -164,15 +175,23 @@ public class TeamPlayController : BaseController
         int season = (int?)b["season"] ?? 0;
         int ep = (int?)b["episode"] ?? 0;
         bool forceTakeover = (bool?)b["force_takeover"] == true;
+        if (forceTakeover)
+        {
+            var curProf = Profiles.Current;
+            if (Profiles.Enabled && (curProf == null || curProf.Child))
+                forceTakeover = false;
+            else if (!Profiles.Enabled && !Guard.Ok(Request))
+                forceTakeover = false;
+        }
         int cap = EffectiveCap((int?)b["max_height"] ?? 0);
-        string device = Profiles.Current?.Device ?? (string)b["device"] ?? "unknown";
+        string device = ResolveDevice(b);
 
         var slotPre = await TeamPlaySlots.TotalStatusAsync(device);
         if (slotPre.full && !forceTakeover)
             return J(new { ok = false, error = "tp_slots_busy", message = "слоты воспроизведения заняты", max_slots = slotPre.maxSlots, vod_used = slotPre.vodUsed, tv_used = slotPre.tvUsed }, 409);
 
         var entry = await TeamPlayScanner.EnsureResolvedAsync(media, tmdb, HttpContext.RequestAborted);
-        if (entry == null) return J(new { ok = false, error = "not_found" }, 404);
+        if (entry == null || !entry.Entitled) return J(new { ok = false, error = "not_found" }, 404);
 
         string assetId = null;
         int height = 0;
@@ -199,7 +218,18 @@ public class TeamPlayController : BaseController
         if (!okLease)
             return J(new { ok = false, error = "tp_slots_busy", message = "слоты воспроизведения заняты", max_slots = TeamPlayRuntime.MaxSlots, vod_used = busy.Count, tv_used = tvUsed, active = busy }, 409);
 
-        var (okStream, status, streamUrl, err) = await TeamPlayClient.GetStreamUrlAsync(assetId, lease.SlotIndex, HttpContext.RequestAborted);
+        bool okStream = false;
+        int status = 502;
+        string streamUrl = null, err = null;
+        try
+        {
+            (okStream, status, streamUrl, err) = await TeamPlayClient.GetStreamUrlAsync(assetId, lease.SlotIndex, HttpContext.RequestAborted);
+        }
+        catch (Exception ex)
+        {
+            err = ex.GetType().Name;
+            okStream = false;
+        }
         if (!okStream)
         {
             TeamPlaySlots.Release(device);
@@ -217,18 +247,22 @@ public class TeamPlayController : BaseController
     }
 
     [HttpPost, AllowAnonymous, Route("home/tp/heartbeat")]
-    public ActionResult Heartbeat()
+    public async Task<ActionResult> Heartbeat()
     {
         Response.Headers["Cache-Control"] = "no-store";
-        string device = Profiles.Current?.Device ?? "";
+        JObject b = null;
+        try { b = await BodyAsync(); } catch { }
+        string device = ResolveDevice(b);
         return J(new { ok = TeamPlaySlots.Heartbeat(device) });
     }
 
     [HttpPost, AllowAnonymous, Route("home/tp/stop")]
-    public ActionResult Stop()
+    public async Task<ActionResult> Stop()
     {
         Response.Headers["Cache-Control"] = "no-store";
-        string device = Profiles.Current?.Device ?? "";
+        JObject b = null;
+        try { b = await BodyAsync(); } catch { }
+        string device = ResolveDevice(b);
         TeamPlaySlots.Release(device);
         return J(new { ok = true });
     }
@@ -257,14 +291,12 @@ public class TeamPlayController : BaseController
         };
     }
 
-    object AdminStatus() => AdminStatusAsync().GetAwaiter().GetResult();
-
     [HttpGet, AllowAnonymous, Route("home/admin/teamplay")]
-    public ActionResult AdminGet()
+    public async Task<ActionResult> AdminGet()
     {
         Response.Headers["Cache-Control"] = "no-store";
         if (!Guard.AdminWrite(Request, HttpContext)) return J(new { error = "admin_required" }, 403);
-        return J(AdminStatus());
+        return J(await AdminStatusAsync());
     }
 
     [HttpPost, AllowAnonymous, Route("home/admin/teamplay")]
@@ -282,7 +314,7 @@ public class TeamPlayController : BaseController
         }
         if (b["max_slots"] != null && int.TryParse(b["max_slots"].ToString(), out int ms))
             TeamPlayRuntime.SetMaxSlots(ms);
-        return J(AdminStatus());
+        return J(await AdminStatusAsync());
     }
 
     [HttpGet, AllowAnonymous, Route("home/tp/pair/status")]
@@ -305,6 +337,7 @@ public class TeamPlayController : BaseController
     public async Task<ActionResult> PairFromApp()
     {
         Response.Headers["Cache-Control"] = "no-store";
+        if (!Guard.Ok(Request)) return J(new { ok = false, error = "forbidden" }, 403);
         var cur = Profiles.Current;
         if (Profiles.Enabled && (cur == null || cur.Child))
             return J(new { ok = false, error = "profile_forbidden" }, 403);
@@ -330,7 +363,7 @@ public class TeamPlayController : BaseController
         var (ok, _, err) = await TeamPlayClient.ExchangeCodeAsync(code, "TeamPlay Web", HttpContext.RequestAborted);
         if (!ok) return J(new { ok = false, error = err ?? "pair_failed" }, 502);
         _ = Task.Run(() => TeamPlayScanner.RunIfDueAsync(force: true));
-        return J(new { ok = true, status = AdminStatus() });
+        return J(new { ok = true, status = await AdminStatusAsync() });
     }
 
     [HttpPost, AllowAnonymous, Route("home/admin/teamplay/logout")]
@@ -339,16 +372,16 @@ public class TeamPlayController : BaseController
         Response.Headers["Cache-Control"] = "no-store";
         if (!Guard.AdminWrite(Request, HttpContext)) return J(new { error = "admin_required" }, 403);
         await TeamPlayClient.LogoutAsync(HttpContext.RequestAborted);
-        return J(AdminStatus());
+        return J(await AdminStatusAsync());
     }
 
     [HttpPost, AllowAnonymous, Route("home/admin/teamplay/scan")]
-    public ActionResult AdminScan()
+    public async Task<ActionResult> AdminScan()
     {
         Response.Headers["Cache-Control"] = "no-store";
         if (!Guard.AdminWrite(Request, HttpContext)) return J(new { error = "admin_required" }, 403);
         _ = System.Threading.Tasks.Task.Run(() => TeamPlayScanner.RunIfDueAsync(force: true));
-        return J(AdminStatus());
+        return J(await AdminStatusAsync());
     }
 
     [HttpPost, AllowAnonymous, Route("home/admin/teamplay/slots/release")]
@@ -361,7 +394,7 @@ public class TeamPlayController : BaseController
         string dev = (string)b["device"];
         if (string.IsNullOrEmpty(dev)) TeamPlaySlots.ReleaseAll();
         else TeamPlaySlots.Release(dev);
-        return J(AdminStatus());
+        return J(await AdminStatusAsync());
     }
 
     [HttpPost, AllowAnonymous, Route("home/admin/teamplay/device")]
@@ -375,6 +408,6 @@ public class TeamPlayController : BaseController
         int mh = (int?)b["max_height"] ?? 0;
         if (!DeviceStore.ValidId(dev)) return J(new { error = "bad_device" }, 400);
         DeviceStore.SetQualitySync(dev, mh);
-        return J(AdminStatus());
+        return J(await AdminStatusAsync());
     }
 }

@@ -48,6 +48,22 @@ public class AltsController : BaseController
     static readonly ConcurrentDictionary<long, long> animeWarmCooldown = new();
     static readonly System.Threading.SemaphoreSlim animeBgGate = new(2, 2);
 
+    const int MaxPartsCache = 2000;
+    static void PrunePartsIfNeeded()
+    {
+        if (parts.Count <= MaxPartsCache) return;
+        foreach (var kv in parts.ToArray().OrderBy(x => x.Value.at).Take(MaxPartsCache / 5))
+            parts.TryRemove(kv.Key, out _);
+    }
+    static void PruneLiftNegIfNeeded(long now)
+    {
+        if (liftNegUntil.Count <= MaxPartsCache) return;
+        foreach (var kv in liftNegUntil.ToArray())
+            if (kv.Value <= now) liftNegUntil.TryRemove(kv.Key, out _);
+        if (liftNegUntil.Count > MaxPartsCache)
+            foreach (var kv in liftNegUntil.ToArray().OrderBy(x => x.Value).Take(MaxPartsCache / 5))
+                liftNegUntil.TryRemove(kv.Key, out _);
+    }
     static readonly ConcurrentDictionary<string, long> liftNegUntil = new();
     static readonly System.Threading.SemaphoreSlim onlineProbeGate = new(1, 1);
     public static void InvalidateAnime(string media, long tmdb) => parts.TryRemove($"an:{media}:{tmdb}", out _);
@@ -150,6 +166,7 @@ public class AltsController : BaseController
         }
         var t = Safe(make);
         parts[key] = (now, t);
+        PrunePartsIfNeeded();
         return t;
     }
 
@@ -351,6 +368,7 @@ public class AltsController : BaseController
                     if (pl == null)
                     {
                         liftNegUntil[key] = HomeDb.Now() + 600_000;
+                        PruneLiftNegIfNeeded(HomeDb.Now());
                         return new JObject { ["voices"] = new JArray(), ["seasons"] = new JArray(), ["_err"] = true };
                     }
                     LiftPlaylistCache.Put(itemId, pl);
@@ -381,6 +399,7 @@ public class AltsController : BaseController
             catch
             {
                 liftNegUntil[key] = HomeDb.Now() + 600_000;
+                PruneLiftNegIfNeeded(HomeDb.Now());
                 return new JObject { ["voices"] = new JArray(), ["seasons"] = new JArray(), ["_err"] = true };
             }
         });
@@ -769,10 +788,10 @@ public class AltsController : BaseController
     }
 
     // все части вместе (для «Продолжить»)
-    static async Task<JObject> Collect(string media, long tmdb, string prof)
+    static async Task<JObject> Collect(string media, long tmdb, string prof, int cap = 0)
     {
         string profileId = Profiles.CurrentId;
-        var tk = PartKp(media, tmdb, prof); var ta = PartAnime(media, tmdb); var tt = PartTorrent(media, tmdb, profileId); var tl = PartLift(media, tmdb); var tc = PartCollaps(media, tmdb); var tp = PartTeamPlay(media, tmdb);
+        var tk = PartKp(media, tmdb, prof); var ta = PartAnime(media, tmdb); var tt = PartTorrent(media, tmdb, profileId, cap); var tl = PartLift(media, tmdb); var tc = PartCollaps(media, tmdb); var tp = PartTeamPlay(media, tmdb);
         await Task.WhenAll(tk, ta, tt, tl, tc, tp);
         var o = new JObject { ["kinopub_eps"] = tk.Result["kinopub_eps"] ?? new JArray(), ["anime"] = ta.Result["anime"] ?? new JArray(), ["torrent"] = tt.Result["torrent"], ["tvoices"] = tt.Result["tvoices"] ?? new JArray(), ["lift"] = tl.Result, ["collaps"] = tc.Result, ["teamplay"] = tp.Result };
         if (tk.Result["kp"] != null) o["kp"] = tk.Result["kp"];
@@ -786,7 +805,8 @@ public class AltsController : BaseController
     public async Task<ActionResult> Alts(string media = "tv", long tmdb = 0, int season = 0, int ep = 0, bool next = false, int max_height = 0)
     {
         if ((media != "tv" && media != "movie") || tmdb <= 0) return Json(new { error = "bad_args" }, 400);
-        var data = await Collect(media, tmdb, KpStore.ResolveProfile(Request.Query["profile"].FirstOrDefault()));
+        int cap = EffectiveCap(max_height);
+        var data = await Collect(media, tmdb, KpStore.ResolveProfile(Request.Query["profile"].FirstOrDefault()), cap);
         bool tv = media == "tv";
 
         // все известные серии: (сезон, серия) — для расчёта цели
@@ -822,7 +842,7 @@ public class AltsController : BaseController
         var kp = (JArray)data["kinopub_eps"];
         var kpHit = tv ? kp.Children<JObject>().FirstOrDefault(x => (int)x["s"] == ts && (int)x["e"] == te) : kp.Children<JObject>().FirstOrDefault();
         if (kpHit != null && data["kp"] != null)
-            alts.Add(new JObject { ["src"] = "kinopub", ["name"] = "Кинопаб", ["tier"] = (int)kpHit["tier"], ["kp"] = (long)data["kp"], ["voices"] = kpHit["voices"] });
+            alts.Add(new JObject { ["src"] = "kinopub", ["name"] = "Кинопаб", ["tier"] = CapTier((int)kpHit["tier"], cap), ["kp"] = (long)data["kp"], ["voices"] = kpHit["voices"] });
         foreach (var a in ((JArray)data["anime"]).Children<JObject>())
         {
             if (tv && (int?)a["season"] != ts) continue;
@@ -830,14 +850,14 @@ public class AltsController : BaseController
             alts.Add(new JObject
             {
                 ["src"] = "anime", ["name"] = (string)a["source"], ["release"] = a["release"], ["voice"] = a["voice"],
-                ["tier"] = (int)a["tier"], ["season"] = a["season"]
+                ["tier"] = CapTier((int)a["tier"], cap), ["season"] = a["season"]
             });
         }
         var lf = data["lift"] as JObject;
         long lfItem = (long?)lf?["item"] ?? 0;
         if (lfItem > 0 && (!tv || ((JArray)(lf["seasons"] ?? new JArray())).Children<JObject>().Any(x => (int)x["s"] == ts && (int)x["e"] == te)))
         {
-            int lfTier = LiftTier(lf, max_height);
+            int lfTier = LiftTier(lf, cap);
             if (lfTier >= 0)
                 alts.Add(new JObject { ["src"] = "lift", ["name"] = "Lift", ["tier"] = lfTier, ["item"] = lfItem, ["voices"] = lf["voices"] ?? new JArray() });
         }
@@ -851,7 +871,7 @@ public class AltsController : BaseController
             }
             else
             {
-                int tpTier = TeamPlayTier(tpObj, EffectiveCap(max_height));
+                int tpTier = TeamPlayTier(tpObj, cap);
                 bool tpHas = !tv || ((JArray)(tpObj["seasons"] ?? new JArray()))
                     .Children<JObject>()
                     .Any(sObj => ((int?)sObj["season"] ?? (int?)sObj["s"] ?? 0) == ts && ((sObj["episodes"] as JArray) ?? new JArray()).Children<JObject>().Any(epObj => ((int?)epObj["episode"] ?? (int?)epObj["e"] ?? 0) == te));
@@ -865,7 +885,7 @@ public class AltsController : BaseController
             var cSeasons = cl["seasons"] as JArray ?? new JArray();
             bool hasTarget = !tv || cSeasons.Children<JObject>().Any(sObj => (int?)sObj["s"] == ts && (sObj["episodes"] as JArray ?? new JArray()).Children<JObject>().Any(epObj => (int?)epObj["n"] == te));
             if (hasTarget)
-                alts.Add(new JObject { ["src"] = "collaps", ["name"] = "Collaps", ["tier"] = (int?)cl["tier"] ?? 1, ["voices"] = cl["voices"] ?? new JArray() });
+                alts.Add(new JObject { ["src"] = "collaps", ["name"] = "Collaps", ["tier"] = CapTier((int?)cl["tier"] ?? 1, cap), ["voices"] = cl["voices"] ?? new JArray() });
         }
         return Json(new { target = new { season = ts, ep = te, exists }, alts, torrent = data["torrent"] });
     }
@@ -1006,7 +1026,7 @@ public class AltsController : BaseController
         {
             var cl = await PartCollaps(media, tmdb);
             res["collaps"] = cl["voices"] ?? new JArray();
-            int ct = (bool?)cl["ok"] == true ? ((int?)cl["tier"] ?? 1) : -1;
+            int ct = (bool?)cl["ok"] == true ? CapTier((int?)cl["tier"] ?? 1, cap) : -1;
             res["collaps_q"] = ct >= 0 ? CardQuality.Labels[ct] : null;
         }
         return Json(res);

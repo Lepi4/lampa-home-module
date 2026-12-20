@@ -186,6 +186,15 @@ public static class CardQuality
                 if (cache.TryGetValue(key, out var current) && Fresh(current)) return current.q ?? "";
                 string q = await Fetch(title, year, tv) ?? "";
                 cache[key] = new QEntry { q = q, at = Now };
+                if (cache.Count > 10000)
+                {
+                    lock (saveLock)
+                    {
+                        if (cache.Count > 10000)
+                            foreach (var old in cache.ToArray().OrderBy(x => x.Value.at).Take(2000))
+                                cache.TryRemove(old.Key, out _);
+                    }
+                }
                 Save();
                 return q;
             }

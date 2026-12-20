@@ -153,6 +153,7 @@ public static class CatalogRegistry
         var batch = new List<(string m, long t, long at)>();
         foreach (var kv in seenBuffer.ToArray())
         {
+            if (batch.Count >= 500) break;
             if (seenBuffer.TryRemove(kv.Key, out long at))
             {
                 var p = kv.Key.Split(':');
@@ -166,7 +167,7 @@ public static class CatalogRegistry
             HomeDb.With(c =>
             {
                 using var tx = c.BeginTransaction();
-                foreach (var (m, t, at) in batch.Take(500))
+                foreach (var (m, t, at) in batch)
                     HomeDb.Exec(c, "UPDATE catalog_cards SET last_seen_at=@at WHERE media=@m AND tmdb=@t", ("@at", at), ("@m", m), ("@t", t));
                 tx.Commit();
             });
@@ -491,9 +492,9 @@ public static class CatalogRegistry
                         WHERE fi.tmdb IS NULL AND cc.last_seen_at < @fg
                         ORDER BY cc.last_seen_at ASC LIMIT @lim)", ("@fg", freshGuard), ("@lim", excess));
                 }
-                // Always clean orphan signals + stale tp_movies_raw (>14d) + WAL maintenance
+                // Always clean orphan signals + WAL maintenance (keep tp_movies_raw for unchanged movieUrl fallback)
                 HomeDb.Exec(c, "DELETE FROM catalog_signals WHERE NOT EXISTS (SELECT 1 FROM catalog_cards cc WHERE cc.media=catalog_signals.media AND cc.tmdb=catalog_signals.tmdb)");
-                HomeDb.Exec(c, "DELETE FROM tp_movies_raw WHERE updated_at < @rcut", ("@rcut", now - 14L * 86400_000L));
+                HomeDb.Exec(c, "DELETE FROM tp_movies_raw WHERE updated_at < @rcut AND EXISTS (SELECT 1 FROM tp_catalog tc WHERE tc.media='movie' AND tc.slug=tp_movies_raw.slug)", ("@rcut", now - 30L * 86400_000L));
                 try { HomeDb.Exec(c, "PRAGMA wal_checkpoint(PASSIVE);"); } catch { }
                 try { HomeDb.Exec(c, "PRAGMA incremental_vacuum(200);"); } catch { }
                 try { HomeDb.Exec(c, "PRAGMA optimize;"); } catch { }

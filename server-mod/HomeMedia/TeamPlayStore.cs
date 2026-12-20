@@ -529,6 +529,7 @@ public static class TeamPlaySlots
 
     static readonly System.Net.Http.HttpClient cmHttp = new(new System.Net.Http.SocketsHttpHandler { UseProxy = false, ConnectTimeout = TimeSpan.FromSeconds(1) }) { Timeout = TimeSpan.FromMilliseconds(1500) };
     static long tvCachedAt;
+    static long tvLastOkAt;
     static int tvCachedCount;
     static List<string> tvCachedClients = new();
     static readonly object tvLock = new();
@@ -548,11 +549,14 @@ public static class TeamPlaySlots
         }
         int count = 0;
         var clients = new List<string>();
+        bool cmConfigured = false;
+        bool fetchOk = false;
         try
         {
             string cmUrl = ((string)TvStore.Config()["url"] ?? "").Trim().TrimEnd('/');
             if (cmUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
             {
+                cmConfigured = true;
                 string raw = await cmHttp.GetStringAsync(cmUrl + "/tsb/status");
                 var j = JObject.Parse(raw);
                 var ips = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -576,16 +580,31 @@ public static class TeamPlaySlots
                 }
                 count = ips.Count + anonymousClients;
                 clients = ips.ToList();
+                fetchOk = true;
             }
         }
         catch { }
         lock (tvLock)
         {
-            tvCachedAt = now;
-            tvCachedCount = count;
-            tvCachedClients = clients;
+            if (fetchOk || !cmConfigured)
+            {
+                tvCachedAt = now;
+                tvLastOkAt = now;
+                tvCachedCount = count;
+                tvCachedClients = clients;
+                return (count, clients);
+            }
+            // Transient CM failure: keep previous count up to 60s from last GOOD read, retry in ~4s
+            if (tvLastOkAt > 0 && now - tvLastOkAt < 60_000)
+            {
+                tvCachedAt = now - 6_000;
+                return (tvCachedCount, new List<string>(tvCachedClients));
+            }
+            tvCachedAt = now - 6_000;
+            tvCachedCount = 0;
+            tvCachedClients = new List<string>();
+            return (0, new List<string>());
         }
-        return (count, clients);
     }
 
     public static async System.Threading.Tasks.Task<(bool full, int used, int vodUsed, int tvUsed, int maxSlots, List<string> tvClients)> TotalStatusAsync(string device = null)

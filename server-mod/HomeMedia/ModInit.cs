@@ -27,7 +27,7 @@ public class ModInit : IModuleLoaded
             var user = Profiles.ProgressOwner(e.httpContext) ?? Profiles.FromRequest(e.httpContext);
             if (user != null) Profiles.SetScope(user);
             string requestedPath = e.httpContext.Request.Path.Value ?? "";
-            if (Regex.IsMatch(requestedPath, @"/(?:cub/)?plugin/(?:snow|new-year|halloween|black-friday|womens-day)(?:\.js)?$", RegexOptions.IgnoreCase))
+            if (Regex.IsMatch(requestedPath, @"/(?:cub/)?plugins?/(?:snow|new[-_]year|halloween|black[-_]friday|womens[-_]day|christmas)(?:\.js)?$|^/snow\.js$", RegexOptions.IgnoreCase))
             {
                 e.httpContext.Response.StatusCode = 200;
                 e.httpContext.Response.Headers["Cache-Control"] = "no-store";
@@ -46,7 +46,7 @@ public class ModInit : IModuleLoaded
                 e.httpContext.Response.Headers["Location"]=target;
                 e.httpContext.Response.Headers["Cache-Control"]="no-store";
                 e.httpContext.Response.ContentType="text/html; charset=utf-8";
-                e.httpContext.Response.WriteAsync("<!doctype html><meta http-equiv=\"refresh\" content=\"0;url="+target+"\">").GetAwaiter().GetResult();
+                e.httpContext.Response.WriteAsync("<!doctype html><meta http-equiv=\"refresh\" content=\"0;url="+System.Net.WebUtility.HtmlEncode(target)+"\">").GetAwaiter().GetResult();
                 return false;
             }
             bool publicProfileRoute = requestedPath == "/home/profiles" || requestedPath == "/home/session/bootstrap" || requestedPath == "/home/session/login" || requestedPath == "/home/session/renew" || requestedPath == "/home/admin/login" || requestedPath == "/home/admin/session" || requestedPath == "/home/session/entry";

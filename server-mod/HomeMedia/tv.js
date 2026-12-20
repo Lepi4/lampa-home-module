@@ -1025,7 +1025,7 @@
                 tl.time=0;
                 tl.duration=current;
                 tl.percent=0;
-                Lampa.Noty?.show('Позиция не перенесена: длительность версии отличается');
+                if (Lampa.Noty && Lampa.Noty.show) Lampa.Noty.show('Позиция не перенесена: длительность версии отличается');
               }
             }
             data.home_resume_duration_ms=tl.time>0&&tl.duration>0 ? Math.round(tl.duration*1000) : 0;

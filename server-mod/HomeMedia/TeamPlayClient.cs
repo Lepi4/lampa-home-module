@@ -95,11 +95,15 @@ public static class TeamPlayClient
 
     public static async Task<bool> RefreshAsync(CancellationToken ct = default)
     {
+        var before = TeamPlayStore.LoadAuth();
+        string prevAccess = before?.AccessToken;
+        string prevRefresh = before?.RefreshToken;
         await refreshLock.WaitAsync(ct);
         try
         {
             var cur = TeamPlayStore.LoadAuth();
             if (cur == null || string.IsNullOrEmpty(cur.RefreshToken)) return false;
+            if (cur.AccessToken != prevAccess || cur.RefreshToken != prevRefresh) return true;
             var body = new JObject { ["refreshToken"] = cur.RefreshToken }.ToString();
             using var req = new HttpRequestMessage(HttpMethod.Post, BaseUrl + "/v3/player/auth/refresh");
             req.Headers.TryAddWithoutValidation("Accept", "application/json");
@@ -219,14 +223,18 @@ public static class TeamPlayClient
     {
         string k = kind == "series" ? "series" : "movie";
         var (status, body) = await AuthedGetAsync($"/api/catalog?kind={k}&locale=ru-RU&cursor={cursor}&limit={limit}", ct);
-        if (status != 200 || string.IsNullOrEmpty(body)) return null;
+        if (status == 404) return null;
+        if (status != 200 || string.IsNullOrEmpty(body))
+            throw new HttpRequestException($"tp_catalog_http_{status}");
         return JObject.Parse(body);
     }
 
     public static async Task<JObject> FetchMovieDetailsAsync(string slug, CancellationToken ct = default)
     {
         var (status, body) = await AuthedGetAsync($"/api/movies/ru-RU/{Uri.EscapeDataString(slug)}?variants=all&document=1", ct);
-        if (status != 200 || string.IsNullOrEmpty(body)) return null;
+        if (status == 404) return null;
+        if (status != 200 || string.IsNullOrEmpty(body))
+            throw new HttpRequestException($"tp_movie_http_{status}");
         var j = JObject.Parse(body);
         string detailsUrl = (string)j["details_url"] ?? (string)j["page_url"] ?? (string)j["data"]?["details_url"];
         return !string.IsNullOrEmpty(detailsUrl) ? await FetchStaticJsonAsync(detailsUrl, ct) : j;
@@ -235,7 +243,9 @@ public static class TeamPlayClient
     public static async Task<JObject> FetchSeriesDetailsAsync(long tmdb, CancellationToken ct = default)
     {
         var (status, body) = await AuthedGetAsync($"/api/series/ru-RU/tmdb-{tmdb}?document=1", ct);
-        if (status != 200 || string.IsNullOrEmpty(body)) return null;
+        if (status == 404) return null;
+        if (status != 200 || string.IsNullOrEmpty(body))
+            throw new HttpRequestException($"tp_series_http_{status}");
         var j = JObject.Parse(body);
         string detailsUrl = (string)j["details_url"] ?? (string)j["page_url"] ?? (string)j["data"]?["details_url"];
         return !string.IsNullOrEmpty(detailsUrl) ? await FetchStaticJsonAsync(detailsUrl, ct) : j;

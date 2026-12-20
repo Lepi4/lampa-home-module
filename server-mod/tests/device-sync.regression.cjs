@@ -6,7 +6,7 @@ function fixture(legacy=false){
  const store=new Storage(),timers=new Map(),requests=[];let serial=0;
  const c={Storage,URL,XMLHttpRequest:function(){},setTimeout:(fn,ms)=>{timers.set(++serial,{fn,ms});return serial},clearTimeout:i=>timers.delete(i),setInterval:(fn,ms)=>{timers.set(++serial,{fn,ms});return serial},navigator:{userAgent:'fixture',platform:'fixture'},document:{},devId:()=> 'fixture',applyLook(){},api:(url,ok,fail)=>requests.push({url,ok,fail})};
  c.XMLHttpRequest.prototype={open(){},send(){}};c.window=c;c.localStorage=store;c.__home_scope={profiles_enabled:true,ready:true,server_id:'fixture',server_base:'http://fixture',token:'fixture',profile:{id:'child',is_child:false,policy_rev:1}};
- for(const k of ['MAXH_KEY','SAVER_KEY','WALL_KEY','HIDEL_KEY','AUTO_KEY','ENG_KEY','BUF_KEY','FONT_KEY','ALPHA_KEY','AFR_KEY'])c[k]=k;
+ for(const k of ['MAXH_KEY','SAVER_KEY','WALL_KEY','THEME_KEY','HIDEL_KEY','AUTO_KEY','ENG_KEY','BUF_KEY','FONT_KEY','ALPHA_KEY','AFR_KEY'])c[k]=k;
  vm.createContext(c);let p=fs.readFileSync(path.join(root,'LAMPA/app/src/main/assets/profile-start.js'),'utf8');p=p.slice(0,p.indexOf('// Defer core hooks'))+'})();';vm.runInContext(p,c);if(legacy)vm.runInContext("window.HomeStorage=undefined;localStorage.setItem(MAXH_KEY,'1080')",c);vm.runInContext(tv.slice(start,end),c);
  function tick(ms){const e=[...timers.entries()].find(([,t])=>t.ms===ms);assert.ok(e,'timer '+ms);timers.delete(e[0]);e[1].fn()}
  return {c,requests,timers,tick,run:s=>vm.runInContext(s,c),get:k=>c.localStorage.getItem(k)};

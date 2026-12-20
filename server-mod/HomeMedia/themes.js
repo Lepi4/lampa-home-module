@@ -242,7 +242,7 @@
     var clean = normalize(themeId);
     var eff = clean === 'off' ? 'off' : (clean === 'auto' ? resolveSeason(new Date()) : clean);
     var spec = BY_ID[eff] || BY_ID.off;
-    if (clean === state.selected && eff === state.effective && (state.degraded || spec.mode !== 'canvas' || state.canvas)) {
+    if (clean === state.selected && eff === state.effective && ((!persist && state.degraded) || spec.mode !== 'canvas' || state.canvas)) {
       return eff;
     }
     state.selected = clean;
@@ -285,26 +285,31 @@
   }
 
   function hookLampaListeners() {
-    if (state.lifecycleHookedLampa || !window.Lampa) return;
-    var gotAny = false;
+    if (!window.Lampa) return;
     try {
-      if (Lampa.Player && Lampa.Player.listener && Lampa.Player.listener.follow) {
+      if (!state.hookedPlayer && Lampa.Player && Lampa.Player.listener && Lampa.Player.listener.follow) {
         Lampa.Player.listener.follow('start', function () { state.pausedPlayerEvent = true; syncPause(); });
         Lampa.Player.listener.follow('destroy', function () { state.pausedPlayerEvent = false; syncPause(); });
-        gotAny = true;
+        state.hookedPlayer = true;
       }
     } catch (e) {}
     try {
-      if (Lampa.Controller && Lampa.Controller.listener && Lampa.Controller.listener.follow) {
+      if (!state.hookedCtrl && Lampa.Controller && Lampa.Controller.listener && Lampa.Controller.listener.follow) {
         Lampa.Controller.listener.follow('toggle', function (e) {
           var name = e && e.name ? String(e.name) : '';
-          state.pausedPlayerCtrl = name.indexOf('player') === 0;
+          var inPlayer = name.indexOf('player') === 0;
+          state.pausedPlayerCtrl = inPlayer;
+          if (!inPlayer && (name === 'content' || name === 'full_start' || name === 'main' || name === 'menu')) {
+            var stillOpen = false;
+            try { stillOpen = !!(Lampa.Player && typeof Lampa.Player.opened === 'function' && Lampa.Player.opened()); } catch (err) {}
+            if (!stillOpen) state.pausedPlayerEvent = false;
+          }
           syncPause();
         });
-        gotAny = true;
+        state.hookedCtrl = true;
       }
     } catch (e) {}
-    if (gotAny) state.lifecycleHookedLampa = true;
+    state.lifecycleHookedLampa = !!(state.hookedPlayer && state.hookedCtrl);
   }
 
   function hookLifecycle() {

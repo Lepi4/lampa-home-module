@@ -503,6 +503,7 @@
   function addButton(e, movie, media, rec, voice) {
     if (rec && rec.no_ru_audio) return;                 // серия только с субтитрами: «Продолжить» не показываем
     var render = e.object.activity.render();
+    if (!render || !render.length || !render[0] || !document.body.contains(render[0])) return;
     if (render.find('.view--continue').length || Number(rec.at || 0) <= (render.data('home-movie-reset-at') || -1)) return;
     var text = label(rec, voice);
     if (!text) return;
@@ -823,7 +824,7 @@
         if(p&&p.items)p.items.forEach(function(it){
           var btn=it.btn&&$(it.btn), source=btn&&btn.is('.view--kinopub')?'kinopub':btn&&btn.is('.view--torrent')?'torrents':btn&&btn.is('.view--anime')?'anime':btn&&btn.is('.view--lift')?'lift':btn&&btn.is('.view--collaps')?'collaps':btn&&btn.is('.view--teamplay')?'teamplay':null;
           if(!source)return;
-          var label=qualityLabel(q, source);
+          var label=String(qualityLabel(q, source)).replace(/[&<>"']/g,function(ch){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch];});
           var original=String(it.subtitle||'').replace(/<span class="home-source-quality"[^>]*>[^<]*<\/span>(?:<br>)?/g,'');
           it.subtitle='<span class="home-source-quality" data-card="'+key+'" data-source="'+source+'">'+label+'</span>'+(original?'<br>'+original:'');
         });
@@ -1151,7 +1152,8 @@
           var caption = known ? 'Collaps · ' + known : 'Collaps';
           var btn = $('<div class="full-start__button selector view--collaps">' +
             '<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>' +
-            '<span>' + caption + '</span></div>');
+            '<span></span></div>');
+          btn.find('span').text(caption);
           btn.on('hover:enter', function () { openCollapsMenu(movie, media, d); });
           var after = render.find('.view--kinopub').first();
           if (!after.length) after = render.find('.view--torrent').first();

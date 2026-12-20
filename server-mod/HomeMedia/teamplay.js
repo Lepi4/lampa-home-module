@@ -4,7 +4,9 @@
   window.plugin_home_teamplay_ready = true;
 
   var BASE = '{localhost}'.replace(/\/$/, '');
-  var CSS = '.card__kstack{position:absolute;top:.45em;right:.45em;z-index:3;display:flex;flex-direction:row;flex-wrap:wrap;justify-content:flex-end;align-items:flex-start;gap:.22em;max-width:calc(100% - .9em)}'
+  if (!BASE || BASE.indexOf('{') === 0) BASE = location.origin;
+  var CSS = '.card__kstack{position:absolute;top:.45em;right:.45em;z-index:3;display:flex;flex-direction:row;flex-wrap:wrap;justify-content:flex-end;align-items:flex-start;max-width:calc(100% - .9em)}'
+    + '.card__kstack>*+*{margin-left:.22em}'
     + '.card__tt{background:#0b84f3;color:#fff;font-weight:700;font-size:.72em;line-height:1.15;padding:.22em .45em;border-radius:.3em;box-shadow:0 0 .3em rgba(0,0,0,.5);white-space:nowrap}';
   try {
     var st = document.createElement('style');
@@ -37,7 +39,8 @@
     }, 90000);
   }
 
-  function playAsset(card, season, episode, startSec) {
+  function playAsset(card, season, episode, startSec, onOk, onFail, token) {
+    if (token && typeof token.isActive === 'function' && !token.isActive()) return;
     var media = cardMedia(card);
     Lampa.Noty.show('TV.TEAM: получаю поток…');
     postJson('/home/tp/play', {
@@ -45,15 +48,21 @@
       season: season || 0, episode: episode || 0,
       max_height: getMaxH()
     }, function (d) {
+      if (token && typeof token.isActive === 'function' && !token.isActive()) {
+        postJson('/home/tp/stop', {}, function () {}, function () {});
+        return;
+      }
       if (!d || !d.ok || !d.url) {
         Lampa.Noty.show('TV.TEAM: поток недоступен');
+        if (typeof onFail === 'function') onFail('поток недоступен');
         return;
       }
       startHb();
       var title = d.title || card.title || card.name || 'TV.TEAM';
       if (media === 'tv' && season > 0 && episode > 0) title += ' · S' + season + 'E' + episode;
       var payload = {
-        url: d.url, title: title, quality: d.label ? { } : undefined,
+        url: d.url, title: title, card: card, quality: d.label ? { } : undefined,
+        hs: { src: 'teamplay', season: media === 'tv' ? (season || 0) : undefined, ep: media === 'tv' ? (episode || 0) : undefined, q: d.label || undefined },
         timeline: { hash: Lampa.Utils.hash(media + ':' + card.id + ':' + (season || 0) + ':' + (episode || 0)) }
       };
       if (startSec > 0) payload.timeline.time = startSec;
@@ -62,12 +71,16 @@
         stopHb();
         postJson('/home/tp/stop', {}, function () {}, function () {});
       });
+      if (typeof onOk === 'function') onOk();
     }, function (xhr) {
+      if (token && typeof token.isActive === 'function' && !token.isActive()) return;
       var err = xhr && xhr.responseJSON && xhr.responseJSON.error;
-      if (err === 'only_4k') Lampa.Noty.show('TV.TEAM: доступно только в 4K');
-      else if (err === 'tp_slots_busy') Lampa.Noty.show('TV.TEAM: все слоты заняты');
-      else if (err === 'not_found') Lampa.Noty.show('TV.TEAM: нет в каталоге');
-      else Lampa.Noty.show('TV.TEAM: ошибка запуска');
+      var msg = 'ошибка запуска';
+      if (err === 'only_4k') msg = 'доступно только в 4K';
+      else if (err === 'tp_slots_busy') msg = 'все слоты заняты';
+      else if (err === 'not_found') msg = 'нет в каталоге';
+      Lampa.Noty.show('TV.TEAM: ' + msg);
+      if (typeof onFail === 'function') onFail(msg);
     });
   }
 
@@ -112,7 +125,21 @@
 
   window.HomeSrc = window.HomeSrc || {};
   window.HomeSrc.teamplay = {
-    resume: function (card, s, e, sec) { playAsset(card, s || 0, e || 0, sec || 0); },
+    resume: function (rec, movie, media, ok, fail, token) {
+      // Legacy fallback: resume(card, s, e, sec)
+      if (typeof ok === 'number' || (rec && rec.id && !movie)) {
+        playAsset(rec, movie || 0, media || 0, ok || 0);
+        return;
+      }
+      var card = movie || {};
+      var tgt = (rec && rec.nxt) ? rec.nxt : rec;
+      var s = tgt && tgt.season != null ? (parseInt(tgt.season, 10) || 0) : 0;
+      var e = tgt && tgt.ep != null ? (parseInt(tgt.ep, 10) || 0) : 0;
+      var isTv = (media === 'tv') || (card.media_type === 'tv') || (s > 0 || e > 0);
+      if (rec && rec.done && !rec.nxt && isTv && e > 0) e = e + 1;
+      var sec = (rec && !rec.done && !rec.nxt && rec.pos > 0) ? (parseInt(rec.pos, 10) || 0) : 0;
+      playAsset(card, s, e, sec, ok, fail, token);
+    },
     open: function (card) { openCard(card); }
   };
 
@@ -182,9 +209,11 @@
       if (meta && meta.id) items.push(meta);
     });
     if (!items.length) return;
+    var reqAt = Date.now();
     postJson('/home/tp/has', { max_height: getMaxH(), items: items }, function (d) {
       if (!d) return;
       batch.forEach(function (k) {
+        if (ttCache[k] && ttCache[k].at > reqAt) return;
         var row = d[k];
         ttCache[k] = { at: Date.now(), has: !!(row && row.has), n: (row && row.new) || 0 };
       });
@@ -237,6 +266,7 @@
       if ((cardMedia(cd) + ':' + parseInt(cd.id, 10)) === key) {
         cd.tt_has = !!has;
         if (has) ttBadge(el, n || 0);
+        else { var oldTt = el.querySelector && el.querySelector('.card__tt'); if (oldTt && oldTt.parentNode) oldTt.parentNode.removeChild(oldTt); }
       }
     }
   };

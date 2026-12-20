@@ -503,21 +503,48 @@ public static class Persist
         }
     }
 
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> pathLocks = new(StringComparer.OrdinalIgnoreCase);
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> failCounts = new(StringComparer.OrdinalIgnoreCase);
+
     public static void Flush()
     {
         lock (tl) firstPending = DateTime.MinValue;
         foreach (var path in pending.Keys.ToList())
         {
             if (!pending.TryRemove(path, out var produce)) continue;
+            var pLock = pathLocks.GetOrAdd(path, _ => new object());
             try
             {
-                string text = produce();
-                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
-                string tmp = path + ".tmp";
-                System.IO.File.WriteAllText(tmp, text);
-                System.IO.File.Move(tmp, path, true);
+                lock (pLock)
+                {
+                    string text = produce();
+                    string dir = System.IO.Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
+                    string tmp = $"{path}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+                    try
+                    {
+                        System.IO.File.WriteAllText(tmp, text);
+                        System.IO.File.Move(tmp, path, true);
+                    }
+                    catch
+                    {
+                        try { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); } catch { }
+                        throw;
+                    }
+                }
+                failCounts.TryRemove(path, out _);
             }
-            catch { pending.TryAdd(path, produce); Later(path, produce, 5000); }      // ошибка записи: повторить, а не потерять изменения
+            catch
+            {
+                int fails = failCounts.AddOrUpdate(path, 1, (_, c) => Math.Min(c + 1, 10));
+                int backoffMs = Math.Min(5 * 60_000, 5000 * (1 << Math.Min(fails - 1, 6)));
+                pending.TryAdd(path, produce);
+                lock (tl)
+                {
+                    timer ??= new System.Threading.Timer(_ => Flush(), null, System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
+                    timer.Change(backoffMs, System.Threading.Timeout.Infinite);
+                }
+            }
         }
     }
 }

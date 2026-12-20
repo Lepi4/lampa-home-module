@@ -74,6 +74,7 @@ public static class TeamPlayScanner
             if (!string.IsNullOrEmpty(movieUrl) && (force || movieUrl != lastMovieHash))
             {
                 var doc = await TeamPlayClient.FetchCatalogDocumentAsync(movieUrl, ct);
+                bool movieComplete = doc != null;
                 for (int page = 0; doc != null && page < 20; page++)
                 {
                     var cards = doc["cards"] as JArray;
@@ -99,13 +100,18 @@ public static class TeamPlayScanner
                     if (!nextCursor.HasValue || nextCursor.Value <= 0 || cards == null || cards.Count == 0) break;
                     await Task.Delay(250, ct);
                     doc = await TeamPlayClient.FetchCatalogPageAsync("movie", nextCursor.Value, 150, ct);
+                    if (doc == null) { movieComplete = false; break; }
                 }
-                lastMovieHash = movieUrl;
-                HomeDb.Set("tp_last_movie_hash", lastMovieHash);
+                if (movieComplete)
+                {
+                    lastMovieHash = movieUrl;
+                    HomeDb.Set("tp_last_movie_hash", lastMovieHash);
+                }
             }
             if (!string.IsNullOrEmpty(seriesUrl) && (force || seriesUrl != lastSeriesHash))
             {
                 var doc = await TeamPlayClient.FetchCatalogDocumentAsync(seriesUrl, ct);
+                bool seriesComplete = doc != null;
                 for (int page = 0; doc != null && page < 20; page++)
                 {
                     var cards = doc["cards"] as JArray;
@@ -123,9 +129,13 @@ public static class TeamPlayScanner
                     if (!nextCursor.HasValue || nextCursor.Value <= 0 || cards == null || cards.Count == 0) break;
                     await Task.Delay(250, ct);
                     doc = await TeamPlayClient.FetchCatalogPageAsync("series", nextCursor.Value, 150, ct);
+                    if (doc == null) { seriesComplete = false; break; }
                 }
-                lastSeriesHash = seriesUrl;
-                HomeDb.Set("tp_last_series_hash", lastSeriesHash);
+                if (seriesComplete)
+                {
+                    lastSeriesHash = seriesUrl;
+                    HomeDb.Set("tp_last_series_hash", lastSeriesHash);
+                }
             }
             Interlocked.Exchange(ref running, 0);
             SaveStatus(now, movies, series, 0, "", 0);

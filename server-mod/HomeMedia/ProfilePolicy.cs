@@ -160,6 +160,15 @@ public static class ProfilePolicy
         int n = ageFailCount.AddOrUpdate(key, 1, (_, c) => Math.Min(c + 1, 8));
         long wait = Math.Min(8L * 60_000, 30_000L << Math.Min(n - 1, 4));
         ageBackoffUntil[key] = HomeDb.Now() + wait;
+        if (ageBackoffUntil.Count > 2000)
+        {
+            long nowMs = HomeDb.Now();
+            foreach (var kv in ageBackoffUntil.ToArray())
+                if (kv.Value <= nowMs) { ageBackoffUntil.TryRemove(kv.Key, out _); ageFailCount.TryRemove(kv.Key, out _); }
+            if (ageBackoffUntil.Count > 2000)
+                foreach (var kv in ageBackoffUntil.ToArray().OrderBy(x => x.Value).Take(400))
+                    { ageBackoffUntil.TryRemove(kv.Key, out _); ageFailCount.TryRemove(kv.Key, out _); }
+        }
     }
 
     static void ClearAgeBackoff(string key)

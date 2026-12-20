@@ -214,6 +214,7 @@ public static class Availability
             orig = (string)c["original_title"] ?? (string)c["original_name"] ?? "",
             date = (string)c["release_date"] ?? (string)c["first_air_date"] ?? ""
         };
+        const int MaxAvailCache = 10000;
         bool wrote = false;
         lock (saveLock)
         {
@@ -221,6 +222,16 @@ public static class Availability
             {
                 marks[key] = mark;
                 cache[key] = new AEntry { ok = show, final = kp && (!anime || an), kp = kp, an = an, at = mark.at, asked = asked, tries = tries, anime = anime, media = media, title = mark.title, orig = mark.orig, date = mark.date };
+                if (cache.Count > MaxAvailCache)
+                {
+                    foreach (var old in cache.ToArray().OrderBy(x => x.Value.at).Take(MaxAvailCache / 5))
+                        cache.TryRemove(old.Key, out _);
+                }
+                if (marks.Count > MaxAvailCache)
+                {
+                    foreach (var old in marks.ToArray().OrderBy(x => x.Value.at).Take(MaxAvailCache / 5))
+                        marks.TryRemove(old.Key, out _);
+                }
                 wrote = true;
             }
         }
@@ -274,11 +285,17 @@ public static class Availability
         string key = CacheKey(media, id, profileId, noCam);
         if (marks.TryGetValue(key, out var m))
             return m.show;
-        // Fallback: check any existing entry for the same media:id:profileId regardless of suffix (_tp1/_nc1)
-        string prefix = media + ":" + id + ":" + profileId + ":";
+        // Fallback strictly within same profileId, policy_rev, lift flag, and noCam mode (may differ only by _tp1)
+        var p = Profiles.Get(profileId);
+        long rev = (long?)p?["policy_rev"] ?? 0;
+        string strictPrefix = media + ":" + id + ":" + profileId + ":" + rev + (LiftEnabledFor(profileId) ? ":l1" : ":l0");
         foreach (var kv in cache)
-            if (kv.Key.StartsWith(prefix, StringComparison.Ordinal))
-                return kv.Value.ok;
+        {
+            if (!kv.Key.StartsWith(strictPrefix, StringComparison.Ordinal)) continue;
+            if (kv.Key.Length > strictPrefix.Length && kv.Key[strictPrefix.Length] != '_') continue;
+            if (kv.Key.EndsWith("_nc1", StringComparison.Ordinal) != noCam) continue;
+            return kv.Value.ok;
+        }
         return null;
     }
 

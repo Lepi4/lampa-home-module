@@ -419,6 +419,11 @@ public static class CubCollections
             try
             {
                 pageFailAt[key] = DateTime.UtcNow;
+                if (pageFailAt.Count > 2000)
+                {
+                    foreach (var old in pageFailAt.OrderBy(x => x.Value).Take(400).Select(x => x.Key).ToList())
+                        pageFailAt.Remove(old);
+                }
                 return pageCache.TryGetValue(key, out var hit) ? (JObject)hit.data.DeepClone() : null;
             }
             finally { pageLock.Release(); }

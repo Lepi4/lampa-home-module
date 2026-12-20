@@ -138,9 +138,11 @@
       success: function (d) {
         var html = $('<div style="text-align:center;padding:1em 0;line-height:1.6">' +
           '<div style="font-size:1.2em">Откройте на телефоне или компьютере</div>' +
-          '<div style="font-size:1.5em;margin:.3em 0"><b>' + d.verification_uri + '</b></div>' +
+          '<div style="font-size:1.5em;margin:.3em 0"><b class="kp-auth-uri"></b></div>' +
           '<div style="font-size:1.2em">и введите код</div>' +
-          '<div style="font-size:3em;letter-spacing:.15em;margin-top:.2em"><b>' + d.user_code + '</b></div></div>');
+          '<div style="font-size:3em;letter-spacing:.15em;margin-top:.2em"><b class="kp-auth-code"></b></div></div>');
+        html.find('.kp-auth-uri').text(d && d.verification_uri ? String(d.verification_uri) : '');
+        html.find('.kp-auth-code').text(d && d.user_code ? String(d.user_code) : '');
         var timer = setInterval(poll, Math.max(3, d.interval || 5) * 1000);
         var done = false;
         function stop() { done = true; clearInterval(timer); }
@@ -168,7 +170,7 @@
           onBack: function () { stop(); Lampa.Modal.close(); Lampa.Controller.toggle(prev); }
         });
       },
-      error: function (x) { Lampa.Noty.show(x.responseJSON?.error === 'managed_chrome_session'
+      error: function (x) { Lampa.Noty.show((x && x.responseJSON && x.responseJSON.error) === 'managed_chrome_session'
         ? 'Кинопаб: используется закреплённая сессия Chrome' : 'Кинопаб: сервер недоступен'); }
     }); });
   }
@@ -2419,7 +2421,8 @@
           var caption = known === undefined ? 'Кинопаб' : (known ? 'Кинопаб · ' + known : 'Кинопаб · качество не указано');
           var btn = $('<div class="full-start__button selector view--kinopub">' +
             '<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>' +
-            '<span>' + caption + '</span></div>');
+            '<span></span></div>');
+          btn.find('span').text(caption);
           btn.on('hover:enter', function () { setTimeout(function () { if (currentKinoCard()) openItem($.extend({}, movie, { kp_id: kp })); }, 350); });
           btn.on('hover:long', function () { setTimeout(function () { if (currentKinoCard()) openCardMenu($.extend({}, movie, { kp_id: kp })); }, 350); });
           var after = render.find('.view--torrent').first();
@@ -2881,7 +2884,8 @@
 
   function hookBadges() {
     var style = document.createElement('style');
-    style.textContent = '.card__kstack{position:absolute;top:.45em;right:.45em;z-index:3;display:flex;flex-direction:row;flex-wrap:wrap;justify-content:flex-end;align-items:flex-start;gap:.22em;max-width:calc(100% - .9em)}' +
+    style.textContent = '.card__kstack{position:absolute;top:.45em;right:.45em;z-index:3;display:flex;flex-direction:row;flex-wrap:wrap;justify-content:flex-end;align-items:flex-start;max-width:calc(100% - .9em)}' +
+      '.card__kstack>*+*{margin-left:.22em}' +
       '.card__kp{background:#f9a825;color:#111;font-weight:700;font-size:.72em;line-height:1.15;padding:.22em .45em;border-radius:.3em;box-shadow:0 0 .3em rgba(0,0,0,.5);white-space:normal;text-align:right;max-width:100%}';
     document.head.appendChild(style);
     loadHasCache();

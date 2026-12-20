@@ -434,7 +434,14 @@ public class ProfilesController : BaseController
                 cfg["vk_profile"]=pack;
             }
             if(!user.Child){
-                foreach(string key in new[]{"torrent_auto","torrent_max_height","torrent_min_seeds","torrent_allow_hevc","torrent_allow_hdr","allow_subtitles_only","kinopub_ru_audio","feed_block_quality"})if(b[key]!=null)cfg[key]=b[key];
+                if(b["torrent_auto"]!=null){if(b["torrent_auto"].Type!=JTokenType.Boolean)return J(new{error="bad_torrent_auto"},400);cfg["torrent_auto"]=b["torrent_auto"];}
+                if(b["torrent_max_height"]!=null){if(b["torrent_max_height"].Type!=JTokenType.Integer)return J(new{error="bad_torrent_max_height"},400);int tmh=(int)b["torrent_max_height"];if(tmh<0||tmh>4320)return J(new{error="bad_torrent_max_height"},400);cfg["torrent_max_height"]=tmh;}
+                if(b["torrent_min_seeds"]!=null){if(b["torrent_min_seeds"].Type!=JTokenType.Integer)return J(new{error="bad_torrent_min_seeds"},400);int tms=(int)b["torrent_min_seeds"];if(tms<0||tms>1000)return J(new{error="bad_torrent_min_seeds"},400);cfg["torrent_min_seeds"]=tms;}
+                if(b["torrent_allow_hevc"]!=null){if(b["torrent_allow_hevc"].Type!=JTokenType.Boolean)return J(new{error="bad_torrent_allow_hevc"},400);cfg["torrent_allow_hevc"]=b["torrent_allow_hevc"];}
+                if(b["torrent_allow_hdr"]!=null){if(b["torrent_allow_hdr"].Type!=JTokenType.Boolean)return J(new{error="bad_torrent_allow_hdr"},400);cfg["torrent_allow_hdr"]=b["torrent_allow_hdr"];}
+                if(b["allow_subtitles_only"]!=null){if(b["allow_subtitles_only"].Type!=JTokenType.Boolean)return J(new{error="bad_allow_subtitles_only"},400);cfg["allow_subtitles_only"]=b["allow_subtitles_only"];}
+                if(b["kinopub_ru_audio"]!=null){if(b["kinopub_ru_audio"].Type!=JTokenType.Boolean)return J(new{error="bad_kinopub_ru_audio"},400);cfg["kinopub_ru_audio"]=b["kinopub_ru_audio"];}
+                if(b["feed_block_quality"]!=null){if(b["feed_block_quality"] is not JArray bq||bq.Any(x=>x.Type!=JTokenType.String||!ReleasePolicy.AllowedType((string)x)))return J(new{error="bad_feed_block_quality"},400);cfg["feed_block_quality"]=bq;}
             }else if((b["youtube_profile"]==null&&b["vk_profile"]==null)||b.Properties().Any(p=>p.Name!="youtube_profile"&&p.Name!="vk_profile"))return J(new{error="adult_required"},403);
             HomeDb.With(c=>Profiles.Exec(c,"UPDATE user_profiles SET settings=@j WHERE id=@p",("@j",cfg.ToString(Formatting.None)),("@p",user.Id)));
         }

@@ -62,7 +62,7 @@ public static class ProfileCatalogPages
             var next=new Pool();if(Pools.TryUpdate(key,next,pool))pool=next;else pool=Pools.GetOrAdd(key,_=>next);
         }
         using var budget=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        budget.CancelAfter(TimeSpan.FromSeconds(12));
+        budget.CancelAfter(TimeSpan.FromSeconds(fill ? 20 : 12));
         await pool.Gate.WaitAsync(budget.Token);
         pool.LastUsed=DateTime.UtcNow;
         try
