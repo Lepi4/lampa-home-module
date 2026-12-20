@@ -5148,7 +5148,7 @@ def main():
         except Exception:
             pass
         raw_p, db_p, out_p, res_p = args.epg_parse
-        ok, pc, cnt = EPGCache._parse_and_filter_file(raw_p, db_p, out_p)
+        ok, pc, cnt = EpgCache._parse_and_filter_file(raw_p, db_p, out_p)
         tmp_r = res_p + ".tmp"
         with open(tmp_r, "w", encoding="utf-8") as f:
             json.dump({"ok": ok, "ch_count": cnt, "prog_cache": pc}, f, ensure_ascii=False)
