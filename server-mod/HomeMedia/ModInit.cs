@@ -27,6 +27,14 @@ public class ModInit : IModuleLoaded
             var user = Profiles.ProgressOwner(e.httpContext) ?? Profiles.FromRequest(e.httpContext);
             if (user != null) Profiles.SetScope(user);
             string requestedPath = e.httpContext.Request.Path.Value ?? "";
+            if (Regex.IsMatch(requestedPath, @"/(?:cub/)?plugin/(?:snow|new-year|halloween|black-friday|womens-day)(?:\.js)?$", RegexOptions.IgnoreCase))
+            {
+                e.httpContext.Response.StatusCode = 200;
+                e.httpContext.Response.Headers["Cache-Control"] = "no-store";
+                e.httpContext.Response.ContentType = "application/javascript; charset=utf-8";
+                e.httpContext.Response.WriteAsync("/* holiday plugin disabled */\n").GetAwaiter().GetResult();
+                return false;
+            }
             // Браузер всегда открывает /lampa: там есть сеанс и скрипт профиля. Приставка (lampa_client) со своим cookie остаётся на корне.
             // Тело ответа нужно записать сразу: иначе штатная страница Lampa затирает код 302 и каталог открывается без сеанса.
             string ua=e.httpContext.Request.Headers["User-Agent"].ToString()??"";
