@@ -229,6 +229,16 @@ public static class ProfilePolicy
             var liftSettings = Profiles.Get(profileId)?["settings"];
             return (bool?)liftSettings?["sources"]?["lift"] ?? false;
         }
+        if (source == "teamplay")
+        {
+            if (!TeamPlayRuntime.IsEnabled) return false;
+            if (!Profiles.Enabled) return true;
+            if (string.IsNullOrEmpty(profileId)) return false;
+            var tpProf = Profiles.Get(profileId);
+            if (tpProf == null) return false;
+            bool isChild = (bool?)tpProf["child"] == true || (bool?)tpProf["is_child"] == true;
+            return (bool?)tpProf["settings"]?["sources"]?["teamplay"] ?? !isChild;
+        }
         if (source == "vk")
         {
             if (!Profiles.Enabled) return true;

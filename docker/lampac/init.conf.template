@@ -105,6 +105,12 @@
         "author": "home"
       },
       {
+        "url": "{localhost}/teamplay.js",
+        "status": 1,
+        "name": "TV.TEAM",
+        "author": "home"
+      },
+      {
         "url": "{localhost}/yamusic.js",
         "status": 1,
         "name": "YandexMusic",

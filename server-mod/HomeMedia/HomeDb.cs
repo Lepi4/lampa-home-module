@@ -131,6 +131,7 @@ public static class HomeDb
                   CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)");
         KpChromeBindings.EnsureSchema(c);
         Profiles.EnsureSchema(c);
+        TeamPlayStore.EnsureSchema(c);
         conn = c;
         try {
             try { Migrate(c); } catch { }

@@ -22,7 +22,7 @@ namespace HomeMedia;
 // without rewriting their settings until the administrator explicitly saves.
 public static class NetworkProxy
 {
-    public static readonly string[] Services = { "tmdb_api", "tmdb_images", "cub", "kinopub", "youtube", "jacred" };
+    public static readonly string[] Services = { "tmdb_api", "tmdb_images", "cub", "kinopub", "youtube", "jacred", "teamplay" };
     static readonly object gate = new();
     static bool browserRouteOk;
     static string browserRouteError;
@@ -186,6 +186,7 @@ public static class NetworkProxy
         var selected = new JObject();
         foreach (string service in Services) {
             string id = (string)routes[service];
+            if (id == null && service == "teamplay") id = (string)old["routes"]?["teamplay"] ?? "direct";
             if (id != "direct" && !ids.Contains(id ?? "")) throw new ArgumentException("invalid_route");
             selected[service] = id;
         }

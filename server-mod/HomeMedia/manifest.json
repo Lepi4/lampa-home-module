@@ -65,6 +65,10 @@
     "LiftService.cs",
     "LiftController.cs",
     "LiftVp9Policy.cs",
-    "LiftNoveltyRefresher.cs"
+    "LiftNoveltyRefresher.cs",
+    "TeamPlayStore.cs",
+    "TeamPlayClient.cs",
+    "TeamPlayScanner.cs",
+    "TeamPlayController.cs"
   ]
 }

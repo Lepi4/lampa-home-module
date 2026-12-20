@@ -117,7 +117,7 @@ public class ModInit : IModuleLoaded
                 bool force = path == "/lampainit.js" || path.StartsWith("/privateinit.js");
                 if (path.StartsWith("/lampa-main/") && !path.EndsWith("personal.lampa") && !path.EndsWith("plugins_black_list.json")) cc = "public, max-age=604800";
                 else if (path.StartsWith("/tmdb/img/")) cc = "public, max-age=2592000";
-                else if (path == "/" || path == "/lampainit.js" || path.StartsWith("/privateinit.js") || path == "/tv.js" || path == "/kinopub.js" || path == "/anime.js" || path == "/continue.js" || path == "/wrestling.js" || path == "/cardplus.js" || path == "/apps.js" || path == "/yamusic.js" || path == "/youtube.js" || path == "/vk.js" || path == "/lift.js") cc = "no-cache";
+                else if (path == "/" || path == "/lampainit.js" || path.StartsWith("/privateinit.js") || path == "/tv.js" || path == "/kinopub.js" || path == "/anime.js" || path == "/continue.js" || path == "/wrestling.js" || path == "/cardplus.js" || path == "/apps.js" || path == "/yamusic.js" || path == "/youtube.js" || path == "/vk.js" || path == "/lift.js" || path == "/teamplay.js") cc = "no-cache";
                 if (cc != null)
                     ctx.Response.OnStarting(() =>
                     {
@@ -157,6 +157,7 @@ public class ModInit : IModuleLoaded
         if (!Profiles.IsTest) TvStore.StartKeep();
         if (!Profiles.IsTest) TvStore.StartEpgTimer();
         if (!Profiles.IsTest) LiftNoveltyRefresher.Start();
+        if (!Profiles.IsTest) TeamPlayScanner.Start();
         _ = System.Threading.Tasks.Task.Run(() => ProfilePolicy.RunAgeQueue(System.Threading.CancellationToken.None));
         CoreInit.BaseModPathWhiteList.Add("/wrestling");
         CoreInit.BaseModPathWhiteList.Add("/kp");
@@ -178,5 +179,6 @@ public class ModInit : IModuleLoaded
         Ops.Stop();
         TcWatch.Stop();
         LiftNoveltyRefresher.Stop();
+        TeamPlayScanner.Stop();
     }
 }

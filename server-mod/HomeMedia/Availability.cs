@@ -30,6 +30,7 @@ public static class Availability
 
     public static bool StrictGlobal => HomeDb.Get("availability_strict") != "0";
     static bool LiftEnabledFor(string profileId) => HomeDb.Get("module_lift") == "1" && ProfilePolicy.SourceEnabledFor("lift", profileId);
+    static bool TeamPlayEnabledFor(string profileId) => TeamPlayRuntime.IsEnabled && ProfilePolicy.SourceEnabledFor("teamplay", profileId);
 
     class AEntry { public bool ok; public long at; public bool final; public long asked; public int tries; public bool anime; public bool kp; public bool an; public string media; public string title; public string orig; public string date; }
 
@@ -46,7 +47,7 @@ public static class Availability
     {
         var p = Profiles.Get(profileId);
         long rev = (long?)p?["policy_rev"] ?? 0;
-        return media + ":" + id + ":" + profileId + ":" + rev + (LiftEnabledFor(profileId) ? ":l1" : ":l0") + (noCam ? "_nc1" : "");
+        return media + ":" + id + ":" + profileId + ":" + rev + (LiftEnabledFor(profileId) ? ":l1" : ":l0") + (TeamPlayEnabledFor(profileId) ? "_tp1" : "") + (noCam ? "_nc1" : "");
     }
 
     static ConcurrentDictionary<string, AEntry> Load()
@@ -179,6 +180,13 @@ public static class Availability
             var lb = LiftBindings.GetTitle(media, id);
             if ((string)lb?["status"] == "matched" && ((long?)lb?["item"] ?? 0) > 0)
                 c["lf_has"] = true;
+        }
+        if (id > 0 && TeamPlayEnabledFor(profileId))
+        {
+            var tpe = TeamPlayStore.Get(media, id);
+            int devCap = DeviceStore.EffectiveMaxHeight(Profiles.Current?.Device);
+            if (TeamPlayStore.HasEligibleVariant(tpe, devCap))
+                c["tt_has"] = true;
         }
     }
 

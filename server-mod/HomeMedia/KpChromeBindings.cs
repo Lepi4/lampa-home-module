@@ -55,10 +55,15 @@ static class KpChromeBindings
             ("@device", binding.Device), ("@revision", binding.Revision)) == 1);
 
     internal static bool SetQuality(Binding binding, int maxHeight)
-        => HomeDb.With(c => HomeDb.Exec(c, @"INSERT INTO kp_device_quality(device,max_height)
+    {
+        bool ok = HomeDb.With(c => HomeDb.Exec(c, @"INSERT INTO kp_device_quality(device,max_height)
             SELECT device,@height FROM kp_chrome_binding WHERE slot=@slot AND device=@device AND revision=@revision
             ON CONFLICT(device) DO UPDATE SET max_height=excluded.max_height",
             ("@height", maxHeight), ("@slot", binding.Slot), ("@device", binding.Device), ("@revision", binding.Revision)) == 1);
+        if (ok && !string.IsNullOrEmpty(binding.Device))
+            try { DeviceStore.SetQualitySync(binding.Device, maxHeight); } catch { }
+        return ok;
+    }
 
     internal static bool SetAutoMode(Binding binding, bool autoMode)
         => HomeDb.With(c => HomeDb.Exec(c, @"UPDATE kp_chrome_binding

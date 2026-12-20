@@ -1,0 +1,185 @@
+(function () {
+  'use strict';
+  if (window.__home_teamplay_enabled !== true || window.plugin_home_teamplay_ready) return;
+  window.plugin_home_teamplay_ready = true;
+
+  var BASE = '{localhost}'.replace(/\/$/, '');
+  var CSS = '.card__tt{position:absolute;right:0.4em;bottom:0.4em;background:rgba(16,130,220,.92);color:#fff;font-size:0.78em;font-weight:700;padding:0.15em 0.45em;border-radius:0.3em;z-index:4;line-height:1.2}'
+    + '.card__kstack .card__tt{position:static;display:inline-block}';
+  try {
+    var st = document.createElement('style');
+    st.textContent = CSS;
+    document.head.appendChild(st);
+  } catch (e) {}
+
+  function getMaxH() {
+    try { return parseInt(localStorage.getItem('home_maxh_v1') || '0', 10) || 0; } catch (e) { return 0; }
+  }
+  function cardMedia(c) {
+    if (!c) return 'movie';
+    if (c.media_type === 'tv' || c.media_type === 'movie') return c.media_type;
+    return (c.name || c.original_name || c.first_air_date || c.number_of_seasons) ? 'tv' : 'movie';
+  }
+  function postJson(path, body, ok, fail) {
+    $.ajax({
+      url: BASE + path, type: 'POST', contentType: 'application/json; charset=utf-8',
+      dataType: 'json', cache: false, timeout: 20000, data: JSON.stringify(body || {}),
+      success: ok, error: fail
+    });
+  }
+
+  var hbTimer = null;
+  function stopHb() { if (hbTimer) { clearInterval(hbTimer); hbTimer = null; } }
+  function startHb() {
+    stopHb();
+    hbTimer = setInterval(function () {
+      postJson('/home/tp/heartbeat', {}, function () {}, function () {});
+    }, 90000);
+  }
+
+  function playAsset(card, season, episode, startSec) {
+    var media = cardMedia(card);
+    Lampa.Noty.show('TV.TEAM: получаю поток…');
+    postJson('/home/tp/play', {
+      media: media, tmdb: parseInt(card.id, 10) || 0,
+      season: season || 0, episode: episode || 0,
+      max_height: getMaxH()
+    }, function (d) {
+      if (!d || !d.ok || !d.url) {
+        Lampa.Noty.show('TV.TEAM: поток недоступен');
+        return;
+      }
+      startHb();
+      var title = d.title || card.title || card.name || 'TV.TEAM';
+      if (media === 'tv' && season > 0 && episode > 0) title += ' · S' + season + 'E' + episode;
+      var payload = {
+        url: d.url, title: title, quality: d.label ? { } : undefined,
+        timeline: { hash: Lampa.Utils.hash(media + ':' + card.id + ':' + (season || 0) + ':' + (episode || 0)) }
+      };
+      if (startSec > 0) payload.timeline.time = startSec;
+      Lampa.Player.play(payload);
+      Lampa.Player.callback(function () {
+        stopHb();
+        postJson('/home/tp/stop', {}, function () {}, function () {});
+      });
+    }, function (xhr) {
+      var err = xhr && xhr.responseJSON && xhr.responseJSON.error;
+      if (err === 'only_4k') Lampa.Noty.show('TV.TEAM: доступно только в 4K');
+      else if (err === 'tp_slots_busy') Lampa.Noty.show('TV.TEAM: все слоты заняты');
+      else if (err === 'not_found') Lampa.Noty.show('TV.TEAM: нет в каталоге');
+      else Lampa.Noty.show('TV.TEAM: ошибка запуска');
+    });
+  }
+
+  function openCard(card) {
+    var media = cardMedia(card);
+    $.ajax({
+      url: BASE + '/home/tp/item?media=' + media + '&tmdb=' + card.id + '&max_height=' + getMaxH(),
+      dataType: 'json', cache: false, timeout: 15000,
+      success: function (d) {
+        if (!d || !d.ok) { Lampa.Noty.show('TV.TEAM: нет в каталоге'); return; }
+        if (media === 'movie') { playAsset(card, 0, 0, 0); return; }
+        var seasons = d.seasons || [];
+        if (!seasons.length) { Lampa.Noty.show('TV.TEAM: серии не найдены'); return; }
+        var items = seasons.map(function (s) {
+          var sn = s.season || s.s || 1;
+          return { title: 'Сезон ' + sn, s: sn, episodes: s.episodes || [] };
+        });
+        Lampa.Select.show({
+          title: 'TV.TEAM · Выберите сезон', items: items,
+          onSelect: function (a) {
+            var eps = (a.episodes || []).map(function (ep) {
+              var en = ep.episode || ep.e || 1;
+              return { title: en + '. ' + (ep.title || ('Серия ' + en)), e: en };
+            });
+            Lampa.Select.show({
+              title: 'TV.TEAM · Сезон ' + a.s, items: eps,
+              onSelect: function (eItem) { playAsset(card, a.s, eItem.e, 0); },
+              onBack: function () { Lampa.Controller.toggle('full_start'); }
+            });
+          },
+          onBack: function () { Lampa.Controller.toggle('full_start'); }
+        });
+      },
+      error: function (xhr) {
+        var err = xhr && xhr.responseJSON && xhr.responseJSON.error;
+        if (err === 'only_4k') Lampa.Noty.show('TV.TEAM: доступно только в 4K');
+        else Lampa.Noty.show('TV.TEAM: нет в каталоге');
+      }
+    });
+  }
+
+  window.HomeSrc = window.HomeSrc || {};
+  window.HomeSrc.teamplay = {
+    resume: function (card, s, e, sec) { playAsset(card, s || 0, e || 0, sec || 0); },
+    open: function (card) { openCard(card); }
+  };
+
+  // Кнопка TV.TEAM на странице карточки
+  Lampa.Listener.follow('full', function (e) {
+    if (e.type !== 'complite' || !e.data || !e.data.movie) return;
+    var card = e.data.movie;
+    var render = e.object && e.object.activity && e.object.activity.render ? e.object.activity.render() : null;
+    if (!render || render.find('.view--teamplay').length) return;
+    var btn = $('<div class="full-start__button selector view--teamplay" data-subtitle="TV.TEAM"><span>TV.TEAM</span></div>');
+    btn.on('hover:enter', function () { openCard(card); });
+    var anchor = render.find('.view--lift, .view--kinopub, .view--torrent').last();
+    if (anchor.length) anchor.after(btn);
+    else render.find('.full-start__buttons').append(btn);
+    try { Lampa.Controller.collectionAppend(btn); } catch (err) {}
+  });
+
+  // Бейджи TT / TT+N на карточках
+  var ttCache = {};
+  var ttQueue = {};
+  var ttTimer = null;
+  function ttBadge(el, n) {
+    if (!el || !el.querySelector) return;
+    var view = el.querySelector('.card__view') || el;
+    var old = view.querySelector('.card__tt');
+    var text = n > 0 ? ('TT+' + n) : 'TT';
+    if (old) { old.textContent = text; return; }
+    var stack = view.querySelector('.card__kstack');
+    var b = document.createElement('div');
+    b.className = 'card__tt';
+    b.textContent = text;
+    if (stack) stack.appendChild(b);
+    else view.appendChild(b);
+  }
+  function flushTt() {
+    ttTimer = null;
+    var keys = Object.keys(ttQueue);
+    if (!keys.length) return;
+    var batch = keys.slice(0, 60);
+    batch.forEach(function (k) { delete ttQueue[k]; });
+    $.ajax({
+      url: BASE + '/home/tp/has?keys=' + encodeURIComponent(batch.join(',')) + '&max_height=' + getMaxH(),
+      dataType: 'json', cache: false, timeout: 10000,
+      success: function (d) {
+        if (!d) return;
+        batch.forEach(function (k) {
+          var row = d[k];
+          ttCache[k] = { at: Date.now(), has: !!(row && row.has), n: (row && row.new) || 0 };
+        });
+        paintVisible();
+      }
+    });
+    if (Object.keys(ttQueue).length) ttTimer = setTimeout(flushTt, 400);
+  }
+  function paintVisible() {
+    var nodes = document.querySelectorAll('.card');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i], cd = el.card_data;
+      if (!cd || !cd.id || !(parseInt(cd.id, 10) > 0)) continue;
+      var k = cardMedia(cd) + ':' + cd.id;
+      var c = ttCache[k];
+      if (c && Date.now() - c.at < 6 * 3600_000) {
+        if (c.has) ttBadge(el, c.n);
+      } else if (!ttQueue[k]) {
+        ttQueue[k] = true;
+      }
+    }
+    if (!ttTimer && Object.keys(ttQueue).length) ttTimer = setTimeout(flushTt, 250);
+  }
+  setInterval(paintVisible, 2500);
+})();

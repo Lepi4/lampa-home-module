@@ -1181,7 +1181,7 @@
     box.appendChild(kv('Lampac', el('span', { text: 'версия ' + (o.version || '—') })));
     box.appendChild(kv('Channel Manager', badge(cm.ok ? 'отвечает · ' + cm.ms + ' мс' : 'не отвечает', cm.ok ? 'ok' : 'bad')));
     var sourceBox = el('div'); box.appendChild(sourceBox);
-    var sourceNames = [['tmdb', 'TMDB'], ['youtube', 'YouTube'], ['jacred', 'JacRed'], ['kinopub', 'Кинопаб'], ['lift', 'LIFT'], ['cub', 'CUB'], ['collaps', 'Collaps'], ['sync_hub', 'Синхронизация БД']];
+    var sourceNames = [['tmdb', 'TMDB'], ['youtube', 'YouTube'], ['jacred', 'JacRed'], ['kinopub', 'Кинопаб'], ['lift', 'LIFT'], ['teamplay', 'TV.TEAM'], ['cub', 'CUB'], ['collaps', 'Collaps'], ['sync_hub', 'Синхронизация БД']];
     function showSources(status, waiting) {
       sourceBox.textContent = '';
       sourceNames.forEach(function (item) {
@@ -1603,6 +1603,63 @@
     new_cartoon: 'Новые мультфильмы', new_cartoon_series: 'Новые мультсериалы', youtube: 'YouTube', vk: 'VK'
   };
 
+  function renderTeamPlay(box) {
+    var body = el('div'); box.appendChild(body);
+    body.appendChild(el('p', { class: 'muted', text: 'Загрузка статуса TV.TEAM (TeamPlay VOD)…' }));
+    function draw(d) {
+      body.textContent = '';
+      if (!d) { body.appendChild(el('p', { class: 'muted', text: 'Статус TV.TEAM недоступен.' })); return; }
+      var tog = el('input', { type: 'checkbox' }); tog.checked = !!d.enabled;
+      tog.addEventListener('change', function () {
+        var val = tog.checked; tog.disabled = true;
+        api('/home/admin/teamplay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: val }) })
+          .then(function (r) { if (r.ok && r.json) { draw(r.json); toast(val ? 'TV.TEAM включён' : 'TV.TEAM выключен'); } else { tog.checked = !val; toast('Ошибка'); } })
+          .finally(function () { tog.disabled = false; });
+      });
+      body.appendChild(kv('Модуль TV.TEAM', el('label', {}, tog, ' ', badge(d.enabled ? 'включён' : 'выключен', d.enabled ? 'ok' : 'warn'))));
+      var a = d.auth || {};
+      body.appendChild(kv('Аккаунт', a.paired ? el('span', {}, badge('привязан · ' + (a.account || 'ok'), a.last_error ? 'warn' : 'ok'), a.last_error ? el('span', { class: 'muted', text: ' (' + a.last_error + ')' }) : null) : badge('не привязан', 'warn')));
+      var codeInp = el('input', { type: 'text', maxlength: '6', placeholder: '6-значный код из TV.TEAM', style: 'max-width:200px' });
+      var pairBtn = el('button', { class: 'primary', text: 'Привязать', onclick: function () {
+        var code = codeInp.value.trim();
+        if (!/^\d{6}$/.test(code)) { toast('Введите 6 цифр'); return; }
+        pairBtn.disabled = true;
+        api('/home/admin/teamplay/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: code }) })
+          .then(function (r) { if (r.ok && r.json && r.json.ok) { draw(r.json.status); toast('TV.TEAM привязан'); } else toast('Ошибка привязки: ' + ((r.json && r.json.error) || r.status)); })
+          .finally(function () { pairBtn.disabled = false; });
+      } });
+      var pairRow = el('div', { class: 'row' }, codeInp, pairBtn);
+      if (a.paired) {
+        pairRow.appendChild(el('button', { class: 'danger', text: 'Выйти', onclick: function () {
+          if (!confirm('Отвязать аккаунт TV.TEAM?')) return;
+          api('/home/admin/teamplay/logout', { method: 'POST' }).then(function (r) { if (r.ok) { draw(r.json); toast('Отвязано'); } });
+        } }));
+      }
+      body.appendChild(pairRow);
+      var slotInp = el('input', { type: 'number', min: '1', max: '10', value: String(d.max_slots || 2), style: 'width:5em' });
+      var slotSave = el('button', { text: 'Сохранить слоты', onclick: function () {
+        var n = parseInt(slotInp.value, 10) || 2;
+        api('/home/admin/teamplay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ max_slots: n }) })
+          .then(function (r) { if (r.ok) { draw(r.json); toast('Слотов: ' + n); } });
+      } });
+      var activeCount = (d.active_slots || []).length;
+      body.appendChild(kv('Лимит устройств (слотов)', el('span', { class: 'row', style: 'border:0;padding:0' }, slotInp, slotSave, badge('занято: ' + activeCount + '/' + (d.max_slots || 2), activeCount >= (d.max_slots || 2) ? 'warn' : 'ok'))));
+      var cat = d.catalog || {}, sc = d.scanner || {};
+      body.appendChild(kv('Индекс каталога', el('span', { class: 'muted', text: 'фильмы (raw): ' + (cat.raw_movies || 0) + ' · совпадений фильмов: ' + (cat.movies || 0) + ' · сериалов: ' + (cat.series || 0) + ' · с озвучками: ' + (cat.with_voices || 0) })));
+      if (sc.at) body.appendChild(kv('Последний скан', el('span', { class: 'muted', text: ago(sc.at) + (sc.last_error ? ' · ошибка: ' + sc.last_error : '') })));
+      var btnRow = el('div', { class: 'row' },
+        el('button', { text: 'Синхронизировать каталог', onclick: function () {
+          api('/home/admin/teamplay/scan', { method: 'POST' }).then(function (r) { if (r.ok) { draw(r.json); toast('Каталог обновлён'); } });
+        } }));
+      if (activeCount > 0) btnRow.appendChild(el('button', { text: 'Сбросить активные слоты', onclick: function () {
+        api('/home/admin/teamplay/slots/release', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(function (r) { if (r.ok) { draw(r.json); toast('Слоты освобождены'); } });
+      } }));
+      body.appendChild(btnRow);
+    }
+    api('/home/admin/teamplay').then(function (r) { if (document.body.contains(body)) draw(r.ok ? r.json : null); })
+      .catch(function () { if (document.body.contains(body)) draw(null); });
+  }
+
   function renderLift(box) {
     var body = el('div'); box.appendChild(body);
     body.appendChild(el('p', { class: 'muted', text: 'Загрузка статуса LIFT…' }));
@@ -1926,6 +1983,7 @@
       renderKino(kinoBox, kpProfiles, (J(3) && J(3).models) || []);
       renderImport(secIn(tabs.kinopub, 'Закладки Кинопаба', 'импорт в «Мои фильмы»'), J(11));
       renderLift(secIn(tabs.kinopub, 'LIFT', 'статус и переключатель'));
+      renderTeamPlay(secIn(tabs.kinopub, 'TV.TEAM (TeamPlay VOD)', 'аддон, код, слоты и индекс', 'wide'));
       renderOnline(secIn(tabs.kinopub, 'Онлайн (Collaps / OnlineRUS)', 'резервный источник'));
       renderAnime(secIn(tabs.kinopub, 'Аниме онлайн', 'источники'), J(9));
 

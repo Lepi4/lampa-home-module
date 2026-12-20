@@ -40,12 +40,13 @@ public class SourceOperations : BaseController
             var jacred = RunCheck(JacRed);
             var kinopub = RunCheck(KinoPub);
             var lift = RunCheck(Lift);
+            var teamplay = RunCheck(TeamPlay);
             var cub = RunCheck(Cub);
             var collaps = RunCheck(Collaps);
             var syncHub = RunCheck(SyncHub);
-            await Task.WhenAll(tmdb, youtube, jacred, kinopub, lift, cub, collaps, syncHub);
+            await Task.WhenAll(tmdb, youtube, jacred, kinopub, lift, teamplay, cub, collaps, syncHub);
             Volatile.Write(ref checkedAt, HomeDb.Now());
-            latest = new { checked_at = Volatile.Read(ref checkedAt), tmdb = tmdb.Result, youtube = youtube.Result, jacred = jacred.Result, kinopub = kinopub.Result, lift = lift.Result, cub = cub.Result, collaps = collaps.Result, sync_hub = syncHub.Result };
+            latest = new { checked_at = Volatile.Read(ref checkedAt), tmdb = tmdb.Result, youtube = youtube.Result, jacred = jacred.Result, kinopub = kinopub.Result, lift = lift.Result, teamplay = teamplay.Result, cub = cub.Result, collaps = collaps.Result, sync_hub = syncHub.Result };
             return Reply(latest);
         }
         finally { checkGate.Release(); }
@@ -152,6 +153,19 @@ public class SourceOperations : BaseController
         }
         catch { }
         return Task.FromResult(new Check("ok", "Включён · совпадений: " + matched));
+    }
+
+    static Task<Check> TeamPlay()
+    {
+        if (!TeamPlayRuntime.IsEnabled) return Task.FromResult(new Check("unconfigured", "Выключен глобально"));
+        var auth = TeamPlayStore.LoadAuth();
+        if (auth == null) return Task.FromResult(new Check("unconfigured", "Не привязан (нужен код)"));
+        var sc = TeamPlayScanner.Status();
+        long backoff = (long?)sc["backoff_until"] ?? 0;
+        if (backoff > HomeDb.Now())
+            return Task.FromResult(new Check("degraded", "Пауза сканирования · " + ((string)sc["last_error"] ?? "ошибка")));
+        var st = TeamPlayStore.Stats();
+        return Task.FromResult(new Check("ok", "Привязан · " + auth.UserLogin + " · слотов: " + TeamPlaySlots.Snapshot().Count + "/" + TeamPlayRuntime.MaxSlots));
     }
 
     static async Task<Check> Cub()

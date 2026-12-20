@@ -1245,24 +1245,39 @@
     window.plugin_torrenttune_ready = true;
 
     function height(r) {
-      var t = String(r.Title || '');
       var h = 0;
-      if (/\b(2160p?|4k|uhd)\b/i.test(t)) h = 2160;
-      else if (/\b1080[pi]?\b|\bfull ?hd\b/i.test(t)) h = 1080;
-      else if (/\b720p?\b/i.test(t)) h = 720;
+      if (r.quality != null) { var q0 = parseInt(r.quality, 10) || 0; if (q0 > h) h = q0; }
+      if (r.info && r.info.quality != null) { var q1 = parseInt(r.info.quality, 10) || 0; if (q1 > h) h = q1; }
+      var t = String(r.Title || '');
+      if (/(?:^|[^0-9])(?:2160(?:[pi]|(?![0-9]))|3840\s*[x×х]\s*2160|4096\s*[x×х]\s*2160)|(?:^|[^a-zA-Zа-яА-ЯёЁ0-9])(?:4[kк](?![a-zA-Zа-яА-ЯёЁ])|uhd(?![a-zA-Zа-яА-ЯёЁ0-9]))/i.test(t)) h = Math.max(h, 2160);
+      else if (/(?:^|[^0-9])(?:1440(?:[pi]|(?![0-9]))|2560\s*[x×х]\s*1440)/i.test(t)) h = Math.max(h, 1440);
+      else if (/(?:^|[^0-9])(?:1080(?:[pi]|(?![0-9]))|1920\s*[x×х]\s*1080)|(?:^|[^a-zA-Zа-яА-ЯёЁ0-9])(?:full\s*hd|fhd)(?![a-zA-Zа-яА-ЯёЁ0-9])/i.test(t)) h = Math.max(h, 1080);
+      else if (/(?:^|[^0-9])720(?:[pi]|(?![0-9]))/i.test(t)) h = Math.max(h, 720);
       try {
-        var fp = String(r.ffprobe || '');
-        var m = fp.match(/'height': (\d+)/), mw = fp.match(/'width': (\d+)/);
-        if (m || mw) {
-          // класс по ширине: кадр 1920x804 — это 1080p
-          var vh = m ? parseInt(m[1], 10) || 0 : 0, vw = mw ? parseInt(mw[1], 10) || 0 : 0;
-          var cl = (vw >= 3200 || vh >= 2000) ? 2160 : (vw >= 2400 || vh >= 1300) ? 1440 : (vw >= 1800 || vh >= 1000) ? 1080 : (vw >= 1200 || vh >= 700) ? 720 : vh;
+        var fp = r.ffprobe, mw = 0, mh = 0;
+        function bumpDims(w, hh) { w = parseInt(w, 10) || 0; hh = parseInt(hh, 10) || 0; if (w > mw) mw = w; if (hh > mh) mh = hh; }
+        if (Array.isArray(fp)) {
+          for (var i = 0; i < fp.length; i++) if (fp[i]) bumpDims(fp[i].width, fp[i].height);
+        } else if (fp && typeof fp === 'object') {
+          bumpDims(fp.width, fp.height);
+        } else if (fp) {
+          var s = String(fp), rm;
+          var reH = /['"]height['"]\s*:\s*(\d+)/gi, reW = /['"]width['"]\s*:\s*(\d+)/gi;
+          while ((rm = reW.exec(s))) bumpDims(rm[1], 0);
+          while ((rm = reH.exec(s))) bumpDims(0, rm[1]);
+        }
+        if (mw || mh) {
+          var cl = (mw >= 3200 || mh >= 2000) ? 2160 : (mw >= 2400 || mh >= 1300) ? 1440 : (mw >= 1800 || mh >= 1000) ? 1080 : (mw >= 1200 || mh >= 700) ? 720 : mh;
           h = Math.max(h, cl);
         }
       } catch (e) {}
       return h;
     }
-    function isHdr(r) { return /\b(hdr10\+?|hdr|dolby ?vision|dovi|dv)\b/i.test(String(r.Title || '')); }
+    function isHdr(r) {
+      var vt = String(r.videotype || '').toLowerCase();
+      if (vt && vt !== 'sdr' && (vt.indexOf('hdr') >= 0 || vt.indexOf('dolby') >= 0 || vt === 'dv')) return true;
+      return /(?:^|[^a-zA-Zа-яА-ЯёЁ0-9])(?:hdr10\+?|hdr(?![a-zA-Zа-яА-ЯёЁ0-9])|dolby[\s._-]*vision|dovi|dv(?![a-zA-Zа-яА-ЯёЁ0-9]))/i.test(String(r.Title || ''));
+    }
 
     function filterResults(data) {
       if (!data || !data.Results) return data;
@@ -1744,7 +1759,7 @@
         if (changed) { try { applyLook(); } catch (e) {} }
       }, function () {});
     }
-    setTimeout(hello, 2500);
+    setTimeout(hello, 300);
     setInterval(hello, 60000);
     schedule(600);
   })();

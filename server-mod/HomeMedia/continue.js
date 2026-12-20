@@ -12,8 +12,8 @@
   //
   // Источники подключаются через window.HomeSrc[имя] = { resume(rec, movie, media, ok, fail) }; запись делает общий перехват плеера.
   window.HomeSrc = window.HomeSrc || {};
-  var NAMES = { kinopub: 'Кинопаб', anime: 'Аниме', wrestling: 'Wrestling', local: 'Локальная библиотека', url: 'Торрент', lift: 'Lift', collaps: 'Collaps' };
-  var ALT_BTN = { kinopub: '.view--kinopub', anime: '.view--anime', local: '.view--local', url: '.view--torrent', torrent: '.view--torrent', lift: '.view--lift', collaps: '.view--collaps' };
+  var NAMES = { kinopub: 'Кинопаб', anime: 'Аниме', wrestling: 'Wrestling', local: 'Локальная библиотека', url: 'Торрент', lift: 'Lift', collaps: 'Collaps', teamplay: 'TV.TEAM' };
+  var ALT_BTN = { kinopub: '.view--kinopub', anime: '.view--anime', local: '.view--local', url: '.view--torrent', torrent: '.view--torrent', lift: '.view--lift', collaps: '.view--collaps', teamplay: '.view--teamplay' };
 
   function noty(t) { try { Lampa.Noty.show(t); } catch (e) {} }
   function fmt(sec) {
@@ -718,7 +718,7 @@
       });
       box.data('homeRefreshVoices', function () {
         $.ajax({
-          url: BASE + '/home/voices?media=' + media + '&tmdb=' + id + '&part=kinopub' + kpq(), dataType: 'json', cache: false, timeout: 45000,
+          url: BASE + '/home/voices?media=' + media + '&tmdb=' + id + '&part=kinopub' + kpq() + maxhQ(), dataType: 'json', cache: false, timeout: 45000,
           success: function (d) {
             if (!d || !d.kinopub) return;
             st.kinopub = d.kinopub;
@@ -748,9 +748,9 @@
     SRCQ[key]._done[source] = true;
     window.HomeKpQuality = window.HomeKpQuality || {};
     window.HomeKpQuality[key + ':' + source] = value || '';
-    if (source === 'kinopub' || source === 'lift' || source === 'collaps') {
-      var sLabel = source === 'lift' ? 'Lift' : source === 'collaps' ? 'Collaps' : 'Кинопаб';
-      $(source === 'lift' ? '.view--lift span' : source === 'collaps' ? '.view--collaps span' : '.view--kinopub span').each(function () {
+    if (source === 'kinopub' || source === 'lift' || source === 'collaps' || source === 'teamplay') {
+      var sLabel = source === 'lift' ? 'Lift' : source === 'collaps' ? 'Collaps' : source === 'teamplay' ? 'TV.TEAM' : 'Кинопаб';
+      $(source === 'lift' ? '.view--lift span' : source === 'collaps' ? '.view--collaps span' : source === 'teamplay' ? '.view--teamplay span' : '.view--kinopub span').each(function () {
         var sp = $(this);
         if (srcKey() !== key) return;
         sp.text(value ? sLabel + ' · ' + value : sLabel + ' · качество не указано');
@@ -766,7 +766,7 @@
     var key = media + ':' + id;
     if (srcKey() !== key) return;
     $.ajax({
-      url: BASE + '/home/srcq?media=' + media + '&tmdb=' + id + '&part=kinopub' + kpq(), dataType: 'json', cache: false, timeout: 45000,
+      url: BASE + '/home/srcq?media=' + media + '&tmdb=' + id + '&part=kinopub' + kpq() + maxhQ(), dataType: 'json', cache: false, timeout: 45000,
       success: function (d) {
         if (srcKey() !== key) return;
         finishQuality(key, 'kinopub', d && d.kinopub);

@@ -1233,7 +1233,27 @@ public class KinoPubCardsController : BaseController
                             }
                         }
 
+                        int? nTt = null;
+                        if (TeamPlayRuntime.IsEnabled && ProfilePolicy.SourceEnabled("teamplay"))
+                        {
+                            var tpe = TeamPlayStore.Get("tv", tid);
+                            if (tpe != null && tpe.Entitled)
+                            {
+                                rc["tt_has"] = true;
+                                var tpEps = TeamPlayStore.EpisodeSet(tpe);
+                                if (tpEps.Count > 0)
+                                {
+                                    var tpPos = tpEps.Where(x => x.s > 0).ToList();
+                                    nTt = tpPos.Count(x =>
+                                        (!startFirst.HasValue || x.s >= startFirst.Value || (rs != null && rs.Contains(x)))
+                                        && !seen.Contains(x));
+                                    rc["kp_new_tt"] = nTt.Value;
+                                }
+                            }
+                        }
+
                         if ((nLf ?? 0) > 0) continue;
+                        if ((nTt ?? 0) > 0) continue;
                         if (Profiles.Enabled && (int?)rc["kp_new"] > 0) continue;
                         if (fromKino && (int?)rc["kp_new"] != 0) continue;                 // у подписки Кинопаба есть непросмотренные серии
                         if (seen.Count == 0) { if (fromKino && !hadReset && ks != null) results.RemoveAt(i); continue; }      // состояние Кинопаба не прочитано (ks==null) — это «неизвестно», а не основание скрыть карточку

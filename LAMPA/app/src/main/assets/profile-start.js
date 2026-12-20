@@ -4,7 +4,7 @@ var owner = window.__home_scope;
 if (!owner || !owner.profiles_enabled || !owner.ready) return;
 var profile = owner.profile, origin = new URL(owner.server_base).origin;
 var prefix = 'home_user:' + owner.server_id + ':' + profile.id + ':';
-var shared = /^(torrserver_url|torrserver_url_two|tv_afr_v1|parser_torrent_type|jackett_url|jackett_key|protocol|cub_mirrors|cub_domain|cub_alive|language|interface_size|device|platform|invc_.*|home_device_.*)$/;
+var shared = /^(torrserver_url|torrserver_url_two|tv_afr_v1|home_maxh_v1|parser_torrent_type|jackett_url|jackett_key|protocol|cub_mirrors|cub_domain|cub_alive|language|interface_size|device|platform|invc_.*|home_device_.*)$/;
 var store = window.localStorage, proto = Storage.prototype;
 var get = proto.getItem, set = proto.setItem, remove = proto.removeItem, key = proto.key;
 function scoped(k) { k=String(k); return shared.test(k) ? k : prefix+k; }
@@ -19,6 +19,7 @@ if (profile.id === 'u_default' && !get.call(store, prefix+'__imported')) {
 }
 // Seed before Lampa starts; the later setup iframe can otherwise lose this race.
 if(get.call(store,'language')===null)set.call(store,'language','ru');
+if(get.call(store,'home_maxh_v1')===null){var sm=get.call(store,prefix+'home_maxh_v1');if(sm!==null)set.call(store,'home_maxh_v1',sm);}
 proto.getItem=function(k){return get.call(this,this===store?scoped(k):k);};
 proto.setItem=function(k,v){return this===store?write(k,v):set.call(this,k,v);};
 proto.removeItem=function(k){return remove.call(this,this===store?scoped(k):k);};

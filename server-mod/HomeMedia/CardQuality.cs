@@ -80,7 +80,7 @@ public static class CardQuality
     }
 
     // (метка, оценка) для сравнения релизов: экранные копии хуже любой нормальной раздачи, дальше разрешение, дальше тип
-    static (string label, int score) Describe(string title, int infoQ)
+    internal static (string label, int score) Describe(string title, int infoQ)
     {
         string type = ""; int rank = 1;
         foreach (var (l, r, re) in types) if (re.IsMatch(title ?? "")) { type = l; rank = r; break; }
@@ -92,6 +92,17 @@ public static class CardQuality
         string label = type;
         if (tier >= 0 && type != "DVD" && !(cam && tier <= 0)) label = (type + " " + Labels[tier]).Trim();
         return (label, score);
+    }
+
+    public static string CapLabel(string label, int cap)
+    {
+        if (string.IsNullOrWhiteSpace(label) || cap <= 0 || cap >= 2160) return label ?? "";
+        int maxTier = cap >= 1080 ? 2 : 1;
+        int cur = TierOfLabel(label);
+        if (cur <= maxTier) return label;
+        var toks = label.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Select(t => Array.IndexOf(Labels, t) > maxTier ? Labels[maxTier] : t);
+        return string.Join(" ", toks);
     }
 
     // разрешение метки: 3 — 4K, 2 — FHD, 1 — HD, 0 — SD; -1 — метки нет
@@ -226,5 +237,93 @@ public static class CardQuality
             }
         }
         catch { }
+    }
+}
+
+public static class TorrentQuality
+{
+    static readonly Regex r4k = new(@"(?<!\d)(?:2160(?:[pi]|(?!\d))|3840\s*[x×х]\s*2160|4096\s*[x×х]\s*2160)|(?<![\p{L}\d])(?:4[kк](?!\p{L})|uhd(?![\p{L}\d]))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    static readonly Regex r1440 = new(@"(?<!\d)(?:1440(?:[pi]|(?!\d))|2560\s*[x×х]\s*1440)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    static readonly Regex r1080 = new(@"(?<!\d)(?:1080(?:[pi]|(?!\d))|1920\s*[x×х]\s*1080)|(?<![\p{L}\d])(?:full\s*hd|fhd)(?![\p{L}\d])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    static readonly Regex r720 = new(@"(?<!\d)720(?:[pi]|(?!\d))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    static readonly Regex rHdr = new(@"(?<![\p{L}\d])(?:hdr10\+?|hdr(?![\p{L}\d])|dolby[\s._-]*vision|dovi|dv(?![\p{L}\d]))(?![\p{L}\d])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    static readonly Regex rProbeH = new(@"['""]height['""]\s*:\s*(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex rProbeW = new(@"['""]width['""]\s*:\s*(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex rProbeHdr = new(@"smpte2084|arib-std-b67|dvhe|dvh1", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    static int BucketFromDims(int w, int h)
+    {
+        if (w >= 3200 || h >= 2000) return 2160;
+        if (w >= 2400 || h >= 1300) return 1440;
+        if (w >= 1800 || h >= 1000) return 1080;
+        if (w >= 1200 || h >= 700) return 720;
+        return 0;
+    }
+
+    public static int Height(JObject r)
+    {
+        if (r == null) return 0;
+        int best = 0;
+        void Bump(int v) { if (v > best) best = v; }
+
+        if (r["quality"] != null && int.TryParse(r["quality"].ToString().Trim(), out int topQ) && topQ > 0) Bump(topQ);
+        if (r["info"] is JObject info && info["quality"] != null && int.TryParse(info["quality"].ToString().Trim(), out int infoQ) && infoQ > 0) Bump(infoQ);
+
+        string title = (string)r["Title"] ?? "";
+        if (title.Length > 0)
+        {
+            if (r4k.IsMatch(title)) Bump(2160);
+            else if (r1440.IsMatch(title)) Bump(1440);
+            else if (r1080.IsMatch(title)) Bump(1080);
+            else if (r720.IsMatch(title)) Bump(720);
+        }
+
+        var fp = r["ffprobe"];
+        if (fp is JArray arr)
+        {
+            int mw = 0, mh = 0;
+            foreach (var s in arr.Children<JObject>())
+            {
+                if (int.TryParse(s["width"]?.ToString(), out int w) && w > mw) mw = w;
+                if (int.TryParse(s["height"]?.ToString(), out int h) && h > mh) mh = h;
+            }
+            Bump(BucketFromDims(mw, mh));
+        }
+        else if (fp is JObject obj)
+        {
+            int w = int.TryParse(obj["width"]?.ToString(), out int pw) ? pw : 0;
+            int h = int.TryParse(obj["height"]?.ToString(), out int ph) ? ph : 0;
+            Bump(BucketFromDims(w, h));
+        }
+        else if (fp != null)
+        {
+            string s = fp.ToString();
+            int mw = 0, mh = 0;
+            foreach (Match m in rProbeW.Matches(s)) if (int.TryParse(m.Groups[1].Value, out int w) && w > mw) mw = w;
+            foreach (Match m in rProbeH.Matches(s)) if (int.TryParse(m.Groups[1].Value, out int h) && h > mh) mh = h;
+            Bump(BucketFromDims(mw, mh));
+        }
+        return best;
+    }
+
+    public static bool IsHdr(JObject r)
+    {
+        if (r == null) return false;
+        string vt = ((string)r["videotype"] ?? "").ToLowerInvariant();
+        if (vt.Length > 0 && vt != "sdr" && (vt.Contains("hdr") || vt.Contains("dolby") || vt == "dv")) return true;
+        string title = (string)r["Title"] ?? "";
+        if (title.Length > 0 && rHdr.IsMatch(title)) return true;
+        var fp = r["ffprobe"];
+        if (fp != null && rProbeHdr.IsMatch(fp.ToString())) return true;
+        return false;
+    }
+
+    public static bool AllowedForCap(JObject r, int cap)
+    {
+        if (cap <= 0 || cap >= 2160) return true;
+        int h = Height(r);
+        if (h > cap) return false;
+        if (cap <= 1080 && IsHdr(r)) return false;
+        return true;
     }
 }

@@ -168,11 +168,13 @@ public class KpSearchController : BaseController
 
     static JArray Hosts() => JacredSearch.Hosts();
 
-    // query-строка без apikey (у каждого источника свой)
+    // query-строка без apikey и max_height/maxh (у каждого источника свой)
     internal static string CleanQuery(string raw)
     {
         var parts = (raw ?? "").TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
-            .Where(p => !p.StartsWith("apikey=", StringComparison.OrdinalIgnoreCase));
+            .Where(p => !p.StartsWith("apikey=", StringComparison.OrdinalIgnoreCase)
+                     && !p.StartsWith("max_height=", StringComparison.OrdinalIgnoreCase)
+                     && !p.StartsWith("maxh=", StringComparison.OrdinalIgnoreCase));
         return string.Join("&", parts);
     }
 
@@ -191,6 +193,10 @@ public class KpSearchController : BaseController
         if (SessionRequired(out var sessionEarly))
             return new ContentResult { Content = "{\"error\":\"session_required\"}", ContentType = "application/json; charset=utf-8", StatusCode = 401 };
         string profileIdEarly = sessionEarly?.Id;
+        int queryMaxH = 0;
+        if (int.TryParse(Request.Query["max_height"].FirstOrDefault() ?? Request.Query["maxh"].FirstOrDefault(), out int qmh) && qmh > 0)
+            queryMaxH = qmh;
+        int cap = DeviceStore.CombineCap(DeviceStore.EffectiveMaxHeight(sessionEarly?.Device), queryMaxH);
 
         string qs = CleanQuery(Request.QueryString.Value);
         var hosts = Hosts().Children<JObject>().Where(h => (bool?)h["enable"] != false && !string.IsNullOrEmpty((string)h["host"])).ToList();
@@ -265,6 +271,8 @@ public class KpSearchController : BaseController
             else if (key.Equals("query", StringComparison.OrdinalIgnoreCase) || key.Equals("title", StringComparison.OrdinalIgnoreCase) || key.Equals("title_original", StringComparison.OrdinalIgnoreCase))
                 nameContext.Append(' ').Append(val);
         }
+        if (cap > 0)
+            order = order.Where(k => TorrentQuality.AllowedForCap(merged[k], cap)).ToList();
         // Lampa: сериал приходит как is_serial=2, фильм как 1, ручной поиск как 0. Чужой год убираем у фильма.
         if (movieYear > 0 && serial != 2)
             order = order.Where(k => ReleasePolicy.MovieYearFits((string)merged[k]["Title"], movieYear, nameContext.ToString())).ToList();

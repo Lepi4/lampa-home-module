@@ -58,6 +58,68 @@ public static class DeviceStore
     // допустимые настройки устройства: ключ → (проверка значения)
     public static readonly string[] Keys = { "maxh", "saver", "wall", "hidel", "auto", "engine", "buf", "font", "alpha", "afr", "kpprof", "viewer", "mc_yt", "mc_vk", "mc_wr", "mc_ym", "mc_src", "ytprof", "mc_auto", "mc_info", "vodbuf", "mc_top", "mc_topnew", "mc_toprate", "version", "mc_clock" };
 
+    public static int CombineCap(int devCap, int queryCap)
+    {
+        if (devCap >= 2160) devCap = 0;
+        if (queryCap >= 2160) queryCap = 0;
+        if (devCap > 0 && queryCap > 0) return Math.Min(devCap, queryCap);
+        return devCap > 0 ? devCap : queryCap > 0 ? queryCap : 0;
+    }
+
+    public static int EffectiveMaxHeight(string deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return 0;
+        try
+        {
+            return HomeDb.With(c =>
+            {
+                var q = HomeDb.Query(c, "SELECT cfg FROM devices WHERE id=@i", ("@i", deviceId));
+                if (q.Count > 0)
+                {
+                    var cfg = JObject.Parse((string)q[0][0] ?? "{}");
+                    if (cfg.Property("maxh") != null && cfg["maxh"].Type != JTokenType.Null)
+                    {
+                        if (int.TryParse(cfg["maxh"].ToString().Trim(), out int mh))
+                            return mh <= 0 || mh >= 2160 ? 0 : mh;
+                    }
+                    if (cfg["playback"] is JObject pb && pb["max_height"] != null && int.TryParse(pb["max_height"].ToString().Trim(), out int pbh) && pbh > 0)
+                        return pbh >= 2160 ? 0 : pbh;
+                }
+                var dq = HomeDb.Query(c, "SELECT max_height FROM kp_device_quality WHERE device=@i", ("@i", deviceId));
+                if (dq.Count > 0 && dq[0][0] is not DBNull)
+                {
+                    int kh = Convert.ToInt32(dq[0][0]);
+                    return kh <= 0 || kh >= 2160 ? 0 : kh;
+                }
+                return 0;
+            });
+        }
+        catch { return 0; }
+    }
+
+    public static void SetQualitySync(string dev, int maxHeight)
+    {
+        if (!ValidId(dev)) return;
+        int norm = maxHeight <= 0 || maxHeight >= 2160 ? 0 : maxHeight;
+        string maxhStr = norm == 0 ? "0" : norm.ToString();
+        int pbMax = norm == 0 ? 2160 : norm;
+        HomeDb.With(c =>
+        {
+            HomeDb.Exec(c, "INSERT INTO devices(id,name,seen,cfg) VALUES(@i,'',@s,'{}') ON CONFLICT(id) DO NOTHING",
+                ("@i", dev), ("@s", HomeDb.Now()));
+            var rows = HomeDb.Query(c, "SELECT cfg FROM devices WHERE id=@i", ("@i", dev));
+            var cfg = rows.Count > 0 ? JObject.Parse((string)rows[0][0] ?? "{}") : new JObject();
+            cfg["maxh"] = maxhStr;
+            if (cfg["playback"] is not JObject pb) { pb = new JObject(); cfg["playback"] = pb; }
+            pb["max_height"] = pbMax;
+            HomeDb.Exec(c, "UPDATE devices SET cfg=@c WHERE id=@i", ("@c", cfg.ToString(Formatting.None)), ("@i", dev));
+            var bound = HomeDb.Query(c, "SELECT 1 FROM kp_chrome_binding WHERE device=@i", ("@i", dev));
+            if (bound.Count > 0 && (norm == 0 || norm == 1080 || norm == 2160))
+                HomeDb.Exec(c, @"INSERT INTO kp_device_quality(device,max_height) VALUES(@i,@h)
+                    ON CONFLICT(device) DO UPDATE SET max_height=excluded.max_height", ("@i", dev), ("@h", norm));
+        });
+    }
+
     public static bool ValidId(string id) => !string.IsNullOrEmpty(id) && idRx.IsMatch(id);
 
     public static JObject Hello(string dev, string name, string init)
@@ -85,6 +147,11 @@ public static class DeviceStore
                 ("@i", dev), ("@n", name ?? ""), ("@s", HomeDb.Now()), ("@c", cfg.ToString(Formatting.None)), ("@ver", string.IsNullOrEmpty(ver) ? null : ver));
             var q2 = HomeDb.Query(c, "SELECT cfg FROM devices WHERE id=@i", ("@i", dev));
             var ready = q2.Count > 0 ? JObject.Parse((string)q2[0][0] ?? "{}") : cfg;
+            if (ready.Property("maxh") == null || ready["maxh"].Type == JTokenType.Null)
+            {
+                int eff = EffectiveMaxHeight(dev);
+                if (eff > 0) ready["maxh"] = eff.ToString();
+            }
             bool woke = prevSeen <= 0 || HomeDb.Now() - prevSeen > 15 * 60 * 1000;
             if (woke && !KpBrowser.ManagedCapture)
             {
@@ -1141,7 +1208,10 @@ public class PanelController : BaseController
         if(Profiles.Enabled&&Profiles.Current?.Admin!=true&&(Profiles.Current?.Device!=dev||k=="viewer"))return Json(new{error="device_forbidden"},403);
         if (!DeviceStore.ValidId(dev) || k == null || !DeviceStore.Keys.Contains(k)) return Json(new { error = "bad" }, 400);
         if (k == "kpprof" && !string.IsNullOrEmpty(v) && !KpStore.CanUse(v, dev)) return Json(new { error = "locked" }, 409);
-        DeviceStore.Set(dev, k, v);
+        if (k == "maxh" && !string.IsNullOrEmpty(v) && int.TryParse(v.Trim(), out int mhVal))
+            DeviceStore.SetQualitySync(dev, mhVal);
+        else
+            DeviceStore.Set(dev, k, v);
         return Json(new { ok = true });
     }
 
