@@ -294,7 +294,7 @@ public class TeamPlayController : BaseController
         try { b = await BodyAsync(); } catch { return J(new { error = "bad_json" }, 400); }
         string code = ((string)b["code"] ?? "").Trim();
         if (!Regex.IsMatch(code, @"^\d{6}$")) return J(new { ok = false, error = "bad_code" }, 400);
-        var (ok, _, err) = await TeamPlayClient.ExchangeCodeAsync(code, "Lampa Home", HttpContext.RequestAborted);
+        var (ok, _, err) = await TeamPlayClient.ExchangeCodeAsync(code, "TeamPlay Web", HttpContext.RequestAborted);
         if (!ok) return J(new { ok = false, error = err ?? "pair_failed" }, 502);
         _ = Task.Run(() => TeamPlayScanner.RunIfDueAsync(force: true));
         return J(new { ok = true, status = AdminStatus() });

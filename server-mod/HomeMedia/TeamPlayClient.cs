@@ -38,7 +38,8 @@ public static class TeamPlayClient
         }
     }
 
-    static string ClientHeader => $"teamplay-web/{cachedVersion}/Linux LampaHome";
+    static string ClientHeader => $"teamplay-web/{cachedVersion}/Browser Desktop Windows Chromium 158";
+    const string BrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
 
     public static async Task<string> FetchRuntimeVersionAsync(CancellationToken ct = default)
     {
@@ -56,7 +57,7 @@ public static class TeamPlayClient
         return cachedVersion;
     }
 
-    public static async Task<(bool ok, TpAuthSession session, string error)> ExchangeCodeAsync(string code, string deviceName = "Lampa Home", CancellationToken ct = default)
+    public static async Task<(bool ok, TpAuthSession session, string error)> ExchangeCodeAsync(string code, string deviceName = "TeamPlay Web", CancellationToken ct = default)
     {
         if (!Regex.IsMatch(code ?? "", @"^\d{6}$")) return (false, null, "bad_code");
         await FetchRuntimeVersionAsync(ct);
@@ -66,6 +67,7 @@ public static class TeamPlayClient
             using var req = new HttpRequestMessage(HttpMethod.Post, BaseUrl + "/v3/player/auth/exchange");
             req.Headers.TryAddWithoutValidation("Accept", "application/json");
             req.Headers.TryAddWithoutValidation("X-TeamPlay-Client", ClientHeader);
+            req.Headers.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
             req.Content = new StringContent(body, Encoding.UTF8, "application/json");
             using var resp = await Http().SendAsync(req, ct);
             string raw = await resp.Content.ReadAsStringAsync(ct);
@@ -102,6 +104,7 @@ public static class TeamPlayClient
             using var req = new HttpRequestMessage(HttpMethod.Post, BaseUrl + "/v3/player/auth/refresh");
             req.Headers.TryAddWithoutValidation("Accept", "application/json");
             req.Headers.TryAddWithoutValidation("X-TeamPlay-Client", ClientHeader);
+            req.Headers.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
             req.Content = new StringContent(body, Encoding.UTF8, "application/json");
             using var resp = await Http().SendAsync(req, ct);
             string raw = await resp.Content.ReadAsStringAsync(ct);
@@ -137,6 +140,7 @@ public static class TeamPlayClient
                 using var req = new HttpRequestMessage(HttpMethod.Post, BaseUrl + "/v3/player/auth/logout");
                 req.Headers.TryAddWithoutValidation("Accept", "application/json");
                 req.Headers.TryAddWithoutValidation("X-TeamPlay-Client", ClientHeader);
+                req.Headers.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
                 req.Content = new StringContent(body, Encoding.UTF8, "application/json");
                 await Http().SendAsync(req, ct);
             }
@@ -169,6 +173,7 @@ public static class TeamPlayClient
             req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + tok);
             req.Headers.TryAddWithoutValidation("Accept", "application/json");
             req.Headers.TryAddWithoutValidation("X-TeamPlay-Client", ClientHeader);
+            req.Headers.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
             using var resp = await Http().SendAsync(req, ct);
             int code = (int)resp.StatusCode;
             string body = await resp.Content.ReadAsStringAsync(ct);
