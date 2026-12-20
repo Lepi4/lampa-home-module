@@ -310,11 +310,11 @@ public class TeamPlayController : BaseController
     }
 
     [HttpPost, AllowAnonymous, Route("home/admin/teamplay/scan")]
-    public async Task<ActionResult> AdminScan()
+    public ActionResult AdminScan()
     {
         Response.Headers["Cache-Control"] = "no-store";
         if (!Guard.AdminWrite(Request, HttpContext)) return J(new { error = "admin_required" }, 403);
-        await TeamPlayScanner.RunIfDueAsync(force: true, HttpContext.RequestAborted);
+        _ = System.Threading.Tasks.Task.Run(() => TeamPlayScanner.RunIfDueAsync(force: true));
         return J(AdminStatus());
     }
 
