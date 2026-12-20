@@ -1724,7 +1724,7 @@
     if (!ensureUser()) return;
     loadSub();
     seedLampa();
-    state.dev = load('mc_dev', {}); syncAfr(); applyWall();
+    state.dev = load('mc_dev', {}); syncAfr(); applyWall(); applyTheme();
     buildBar(); buildApps(); loadWeather();
     var cached = load('mc_cfg', null) || DEFAULT_ROWS.map(function (r) { return { id: r.id, title: r.title, style: r.style, url: '' }; });
     var local = cached.map(function (r) { return { id: r.id, title: r.title, style: r.style, url: r.url }; });
@@ -1736,7 +1736,7 @@
     api('/home/shell/config?dev=' + encodeURIComponent(dev) + '&profile=' + encodeURIComponent(state.profile) + '&caps=collections', function (c) {
       state.dev = c.dev || {}; save('mc_dev', state.dev); try { localStorage.setItem(clockCacheKey(), String((state.dev || {}).mc_clock != null ? state.dev.mc_clock : '1')); } catch (e) {}
       state.channelSpeed = Math.max(0, parseInt(c.channel_speed_mbps, 10) || 0);
-      syncAfr(); applyWall(); inheritWall(); applyClock();
+      syncAfr(); applyWall(); inheritWall(); applyClock(); applyTheme();
       state.sources=c.sources||{};state.allRows=c.all_rows||c.rows||[];
       refreshMyChannels();
       refreshMyVk();
@@ -1772,6 +1772,36 @@
     var w = (state.dev || {}).wall, bg = $('bg');
     if (w) { bg.style.backgroundImage = 'url("' + state.server + '/home/wallpaper?name=' + encodeURIComponent(w) + '")'; bg.classList.add('img'); }
     else { bg.style.backgroundImage = ''; bg.classList.remove('img'); }
+  }
+  var THEME_LIST = [
+    ['off', 'Без темы (классика)'], ['auto', 'Авто по сезону'],
+    ['christmas', 'Рождественские огни'], ['winter_snow', 'Тихий снегопад'],
+    ['frost_crystal', 'Ледяной иней'], ['aurora', 'Северное сияние'],
+    ['cozy_fireplace', 'Уютный камин'], ['spring_leaves', 'Весенние листочки'],
+    ['sakura', 'Цветение сакуры'], ['summer_glare', 'Солнечные блики'],
+    ['fireflies', 'Светлячки'], ['ocean_breeze', 'Морской бриз'],
+    ['autumn_leaves', 'Золотой листопад'], ['rain_window', 'Утренний дождь'],
+    ['mist', 'Осенний туман'], ['cinema_gold', 'Кинозал (золото)'],
+    ['starlight', 'Звёздное небо'], ['neon_vapor', 'Неоновый нуар'],
+    ['cyber_grid', 'Кибер-сетка'], ['velvet_minimal', 'Бархатный минимум']
+  ];
+  function themeName(id) {
+    for (var i = 0; i < THEME_LIST.length; i++) if (THEME_LIST[i][0] === id) return THEME_LIST[i][1];
+    return 'Без темы (классика)';
+  }
+  var themeScriptLoaded = false;
+  function applyTheme() {
+    var t = (state.dev || {}).theme || 'off';
+    try { localStorage.setItem('home_theme_v1', t); } catch (e) {}
+    if (window.HomeThemes) { window.HomeThemes.apply(t, false); return; }
+    if (t === 'off' || themeScriptLoaded || !state.server) return;
+    themeScriptLoaded = true;
+    var s = document.createElement('script');
+    s.src = state.server + '/themes.js';
+    s.async = true;
+    s.onload = function () { if (window.HomeThemes) window.HomeThemes.apply((state.dev || {}).theme || 'off', false); };
+    s.onerror = function () { themeScriptLoaded = false; };
+    document.head.appendChild(s);
   }
   function inheritWall() {
     if ((state.dev || {}).wall || load('mc_wall_checked', '')) return;
@@ -2354,6 +2384,12 @@
         var nx = fs[(i + 1) % fs.length];
         devSet('wall', nx, function () { applyWall(); paint(); });
       });
+    });
+    row('Тема оформления', 'визуальный эффект без звука (синхронизируется с Lampa)', function () { return themeName((state.dev || {}).theme || 'off'); }, function (dir, paint) {
+      var cur = (state.dev || {}).theme || 'off', idx = 0;
+      for (var i = 0; i < THEME_LIST.length; i++) if (THEME_LIST[i][0] === cur) { idx = i; break; }
+      var nx = THEME_LIST[(idx + dir + THEME_LIST.length) % THEME_LIST.length][0];
+      devSet('theme', nx, function () { applyTheme(); paint(); });
     });
     opt('saver');
     group('Службы');

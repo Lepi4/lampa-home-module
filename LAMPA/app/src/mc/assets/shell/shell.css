@@ -52,6 +52,15 @@ body{margin:0;height:100vh;overflow:hidden;color:#fff;font-family:Roboto,Arial,s
 .card .alb{padding:.1rem .45rem;border-radius:.3rem;background:#29b6f6;color:#06202e;font-size:.9rem;line-height:1.15;font-weight:800;white-space:nowrap}
 .card .lfb{padding:.1rem .45rem;border-radius:.3rem;background:#7cb342;color:#0e1f05;font-size:.9rem;line-height:1.15;font-weight:800;white-space:nowrap}
 .card .ttb{padding:.1rem .45rem;border-radius:.3rem;background:#0b84f3;color:#fff;font-size:.9rem;line-height:1.15;font-weight:800;white-space:nowrap}
+html[data-home-theme="christmas"] .card.focus .pic{box-shadow:0 0 0 2px rgba(255,215,120,.85),0 0 18px rgba(255,110,110,.35)}
+html[data-home-theme="winter_snow"] .card.focus .pic,html[data-home-theme="frost_crystal"] .card.focus .pic{box-shadow:0 0 0 2px rgba(190,230,255,.88),0 0 18px rgba(130,200,255,.32)}
+html[data-home-theme="sakura"] .card.focus .pic{box-shadow:0 0 0 2px rgba(255,180,210,.88),0 0 18px rgba(255,140,185,.32)}
+html[data-home-theme="spring_leaves"] .card.focus .pic{box-shadow:0 0 0 2px rgba(155,225,130,.88),0 0 16px rgba(110,200,90,.28)}
+html[data-home-theme="autumn_leaves"] .card.focus .pic,html[data-home-theme="cozy_fireplace"] .card.focus .pic{box-shadow:0 0 0 2px rgba(255,175,90,.88),0 0 18px rgba(235,115,40,.3)}
+html[data-home-theme="cinema_gold"] .card.focus .pic{box-shadow:0 0 0 2px rgba(245,205,110,.9),0 0 18px rgba(245,205,110,.28)}
+html[data-home-theme="neon_vapor"] .card.focus .pic{box-shadow:0 0 0 2px rgba(255,90,200,.9),0 0 18px rgba(40,220,255,.35)}
+html[data-home-theme="cyber_grid"] .card.focus .pic{box-shadow:0 0 0 2px rgba(40,230,255,.9),0 0 16px rgba(40,230,255,.3)}
+html[data-home-theme="ocean_breeze"] .card.focus .pic{box-shadow:0 0 0 2px rgba(80,220,220,.88),0 0 16px rgba(50,180,200,.3)}
 .card.wide .dt{top:.4rem}
 .app.sys .glyph{width:5rem;height:5rem;border-radius:1rem;margin:0 auto .25rem;background:rgba(255,255,255,.12);display:flex;align-items:center;justify-content:center;font-size:2.6rem}
 .app.sys.focus .glyph{background:rgba(0,0,0,.12)}

@@ -4,7 +4,7 @@ var owner = window.__home_scope;
 if (!owner || !owner.profiles_enabled || !owner.ready) return;
 var profile = owner.profile, origin = new URL(owner.server_base).origin;
 var prefix = 'home_user:' + owner.server_id + ':' + profile.id + ':';
-var shared = /^(torrserver_url|torrserver_url_two|tv_afr_v1|home_maxh_v1|parser_torrent_type|jackett_url|jackett_key|protocol|cub_mirrors|cub_domain|cub_alive|language|interface_size|device|platform|invc_.*|home_device_.*)$/;
+var shared = /^(torrserver_url|torrserver_url_two|tv_afr_v1|home_maxh_v1|home_theme_v1|parser_torrent_type|jackett_url|jackett_key|protocol|cub_mirrors|cub_domain|cub_alive|language|interface_size|device|platform|invc_.*|home_device_.*)$/;
 var store = window.localStorage, proto = Storage.prototype;
 var get = proto.getItem, set = proto.setItem, remove = proto.removeItem, key = proto.key;
 function scoped(k) { k=String(k); return shared.test(k) ? k : prefix+k; }
