@@ -252,7 +252,7 @@
     try { prev = Lampa.Controller.enabled().name || 'content'; } catch (e) {}
     var failedBtn = ALT_BTN[rec.src];
     var items = [];
-    [['.view--kinopub', 'Кинопаб'], ['.view--collaps', 'Collaps'], ['.view--anime', 'Аниме (AniLibria / AnimeLib)'], ['.view--local', 'Локальная библиотека'], ['.view--torrent', 'Торренты'], ['.view--lift', 'Lift']].forEach(function (a) {
+    [['.view--kinopub', 'Кинопаб'], ['.view--collaps', 'Collaps'], ['.view--teamplay', 'TV.TEAM'], ['.view--anime', 'Аниме (AniLibria / AnimeLib)'], ['.view--local', 'Локальная библиотека'], ['.view--torrent', 'Торренты'], ['.view--lift', 'Lift']].forEach(function (a) {
       if (a[0] !== failedBtn && render.find(a[0]).length) items.push({ title: 'Играть · ' + a[1], sel: a[0] });
     });
     if (failedBtn && render.find(failedBtn).length) items.push({ title: 'Выбрать вручную · ' + (NAMES[rec.src] || rec.src), sel: failedBtn });
@@ -785,7 +785,7 @@
       try {
         var key=srcKey(), q=SRCQ[key]||{};
         if(p&&p.items)p.items.forEach(function(it){
-          var btn=it.btn&&$(it.btn), source=btn&&btn.is('.view--kinopub')?'kinopub':btn&&btn.is('.view--torrent')?'torrents':btn&&btn.is('.view--anime')?'anime':btn&&btn.is('.view--lift')?'lift':btn&&btn.is('.view--collaps')?'collaps':null;
+          var btn=it.btn&&$(it.btn), source=btn&&btn.is('.view--kinopub')?'kinopub':btn&&btn.is('.view--torrent')?'torrents':btn&&btn.is('.view--anime')?'anime':btn&&btn.is('.view--lift')?'lift':btn&&btn.is('.view--collaps')?'collaps':btn&&btn.is('.view--teamplay')?'teamplay':null;
           if(!source)return;
           var label=qualityLabel(q, source);
           var original=String(it.subtitle||'').replace(/<span class="home-source-quality"[^>]*>[^<]*<\/span>(?:<br>)?/g,'');

@@ -121,11 +121,15 @@
     var card = e.data.movie;
     var render = e.object && e.object.activity && e.object.activity.render ? e.object.activity.render() : null;
     if (!render || render.find('.view--teamplay').length) return;
-    var btn = $('<div class="full-start__button selector view--teamplay" data-subtitle="TV.TEAM"><span>TV.TEAM</span></div>');
+    var icon = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true">'
+      + '<rect x="2.5" y="4" width="19" height="14" rx="2.5" stroke="currentColor" stroke-width="1.8"/>'
+      + '<path d="M8 21h8M12 18v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>'
+      + '<path d="m10 8.5 5.5 2.75L10 14V8.5Z" fill="currentColor"/></svg>';
+    var btn = $('<div class="full-start__button selector view--teamplay" data-subtitle="TV.TEAM">' + icon + '<span>TV.TEAM</span></div>');
     btn.on('hover:enter', function () { openCard(card); });
     var anchor = render.find('.view--lift, .view--kinopub, .view--torrent').last();
     if (anchor.length) anchor.after(btn);
-    else render.find('.full-start__buttons').append(btn);
+    else render.find('.buttons--container, .full-start__buttons, .full-start-new__buttons').first().append(btn);
     try { Lampa.Controller.collectionAppend(btn); } catch (err) {}
   });
 

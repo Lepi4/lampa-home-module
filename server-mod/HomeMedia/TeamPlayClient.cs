@@ -210,6 +210,14 @@ public static class TeamPlayClient
     public static Task<JObject> FetchCatalogDocumentAsync(string url, CancellationToken ct = default)
         => FetchStaticJsonAsync(url, ct);
 
+    public static async Task<JObject> FetchCatalogPageAsync(string kind, int cursor, int limit = 150, CancellationToken ct = default)
+    {
+        string k = kind == "series" ? "series" : "movie";
+        var (status, body) = await AuthedGetAsync($"/api/catalog?kind={k}&locale=ru-RU&cursor={cursor}&limit={limit}", ct);
+        if (status != 200 || string.IsNullOrEmpty(body)) return null;
+        return JObject.Parse(body);
+    }
+
     public static async Task<JObject> FetchMovieDetailsAsync(string slug, CancellationToken ct = default)
     {
         var (status, body) = await AuthedGetAsync($"/api/movies/ru-RU/{Uri.EscapeDataString(slug)}?variants=all&document=1", ct);

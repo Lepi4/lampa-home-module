@@ -65,42 +65,56 @@ public static class TeamPlayScanner
             if (!string.IsNullOrEmpty(movieUrl) && (force || movieUrl != lastMovieHash))
             {
                 var doc = await TeamPlayClient.FetchCatalogDocumentAsync(movieUrl, ct);
-                var cards = doc?["cards"] as JArray;
-                if (cards != null)
+                for (int page = 0; doc != null && page < 20; page++)
                 {
-                    HomeDb.With(c =>
+                    var cards = doc["cards"] as JArray;
+                    if (cards != null && cards.Count > 0)
                     {
-                        foreach (var card in cards.Children<JObject>())
+                        HomeDb.With(c =>
                         {
-                            string slug = (string)card["movie_id"] ?? "";
-                            if (slug.Length == 0) continue;
-                            HomeDb.Exec(c, @"INSERT INTO tp_movies_raw(slug,title,orig_title,year,asset_id,details_url,updated_at)
-                                VALUES(@s,@t,@o,@y,@a,@d,@now)
-                                ON CONFLICT(slug) DO UPDATE SET title=excluded.title,orig_title=excluded.orig_title,year=excluded.year,asset_id=excluded.asset_id,details_url=excluded.details_url,updated_at=excluded.updated_at",
-                                ("@s", slug), ("@t", (string)card["title"] ?? ""), ("@o", (string)card["original_title"] ?? ""),
-                                ("@y", (int?)card["year"] ?? 0), ("@a", (string)card["asset_id"] ?? (string)card["preferred_asset_id"] ?? ""),
-                                ("@d", (string)card["details_url"] ?? ""), ("@now", now));
-                            movies++;
-                        }
-                    });
-                    lastMovieHash = movieUrl;
+                            foreach (var card in cards.Children<JObject>())
+                            {
+                                string slug = (string)card["movie_id"] ?? "";
+                                if (slug.Length == 0) continue;
+                                HomeDb.Exec(c, @"INSERT INTO tp_movies_raw(slug,title,orig_title,year,asset_id,details_url,updated_at)
+                                    VALUES(@s,@t,@o,@y,@a,@d,@now)
+                                    ON CONFLICT(slug) DO UPDATE SET title=excluded.title,orig_title=excluded.orig_title,year=excluded.year,asset_id=excluded.asset_id,details_url=excluded.details_url,updated_at=excluded.updated_at",
+                                    ("@s", slug), ("@t", (string)card["title"] ?? ""), ("@o", (string)card["original_title"] ?? ""),
+                                    ("@y", (int?)card["year"] ?? 0), ("@a", (string)card["asset_id"] ?? (string)card["preferred_asset_id"] ?? ""),
+                                    ("@d", (string)card["details_url"] ?? ""), ("@now", now));
+                                movies++;
+                            }
+                        });
+                    }
+                    int? nextCursor = (int?)doc["next_cursor"];
+                    if (!nextCursor.HasValue || nextCursor.Value <= 0 || cards == null || cards.Count == 0) break;
+                    await Task.Delay(250, ct);
+                    doc = await TeamPlayClient.FetchCatalogPageAsync("movie", nextCursor.Value, 150, ct);
                 }
+                lastMovieHash = movieUrl;
             }
             if (!string.IsNullOrEmpty(seriesUrl) && (force || seriesUrl != lastSeriesHash))
             {
                 var doc = await TeamPlayClient.FetchCatalogDocumentAsync(seriesUrl, ct);
-                var cards = doc?["cards"] as JArray;
-                if (cards != null)
+                for (int page = 0; doc != null && page < 20; page++)
                 {
-                    foreach (var card in cards.Children<JObject>())
+                    var cards = doc["cards"] as JArray;
+                    if (cards != null && cards.Count > 0)
                     {
-                        string sk = (string)card["series_key"] ?? "";
-                        if (!sk.StartsWith("tmdb-", StringComparison.OrdinalIgnoreCase) || !long.TryParse(sk.Substring(5), out long tid) || tid <= 0) continue;
-                        TeamPlayStore.UpsertCatalog("tv", tid, sk, (string)card["title"] ?? "", (string)card["original_title"] ?? "", (int?)card["year"] ?? 0, new JArray(), new JArray(), seriesUrl);
-                        series++;
+                        foreach (var card in cards.Children<JObject>())
+                        {
+                            string sk = (string)card["series_key"] ?? "";
+                            if (!sk.StartsWith("tmdb-", StringComparison.OrdinalIgnoreCase) || !long.TryParse(sk.Substring(5), out long tid) || tid <= 0) continue;
+                            TeamPlayStore.UpsertCatalog("tv", tid, sk, (string)card["title"] ?? "", (string)card["original_title"] ?? "", (int?)card["year"] ?? 0, new JArray(), new JArray(), seriesUrl);
+                            series++;
+                        }
                     }
-                    lastSeriesHash = seriesUrl;
+                    int? nextCursor = (int?)doc["next_cursor"];
+                    if (!nextCursor.HasValue || nextCursor.Value <= 0 || cards == null || cards.Count == 0) break;
+                    await Task.Delay(250, ct);
+                    doc = await TeamPlayClient.FetchCatalogPageAsync("series", nextCursor.Value, 150, ct);
                 }
+                lastSeriesHash = seriesUrl;
             }
             SaveStatus(now, movies, series, 0, "", 0);
         }
@@ -144,9 +158,22 @@ public static class TeamPlayScanner
                 string orig = (string)card?["original_title"] ?? "";
                 string date = ((string)card?["release_date"] ?? "").Split('-')[0];
                 int year = int.TryParse(date, out int y) ? y : 0;
-                var raw = TeamPlayStore.FindRawMovie(title, orig, year);
-                if (raw == null) return cached;
-                var d = await TeamPlayClient.FetchMovieDetailsAsync(raw.Value.slug, ct);
+
+                // Direct TMDB lookup works even when the movie is beyond the scanned catalog pages
+                string slug = $"tmdb-{tmdb}";
+                var d = await TeamPlayClient.FetchMovieDetailsAsync(slug, ct);
+                if (d == null)
+                {
+                    var raw = TeamPlayStore.FindRawMovie(title, orig, year);
+                    if (raw == null) return cached;
+                    slug = raw.Value.slug;
+                    d = await TeamPlayClient.FetchMovieDetailsAsync(slug, ct);
+                }
+                else
+                {
+                    string mid = (string)d["movie_id"];
+                    if (!string.IsNullOrWhiteSpace(mid)) slug = mid;
+                }
                 var varsRaw = d?["variants"] as JArray;
                 if (varsRaw == null || varsRaw.Count == 0) return cached;
                 var normVars = new JArray();
@@ -167,7 +194,7 @@ public static class TeamPlayScanner
                         ["order_idx"] = idx++
                     });
                 }
-                TeamPlayStore.UpsertCatalog("movie", tmdb, raw.Value.slug, (string)d?["title"] ?? title, (string)d?["original_title"] ?? orig, (int?)d?["year"] ?? year, normVars, new JArray());
+                TeamPlayStore.UpsertCatalog("movie", tmdb, slug, (string)d?["title"] ?? title, (string)d?["original_title"] ?? orig, (int?)d?["year"] ?? year, normVars, new JArray());
                 return TeamPlayStore.Get("movie", tmdb);
             }
         }
