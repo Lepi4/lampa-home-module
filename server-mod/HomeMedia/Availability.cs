@@ -458,13 +458,35 @@ public static class Availability
                     c["lf_has"] = true;
                 }
             }
-            if (!remote && !jacred && !kp && !anime && !lift)
+            bool teamplay = false;
+            bool tpActive = TeamPlayEnabledFor(profileId) && TeamPlayStore.LoadAuth() != null;
+            if (tpActive)
             {
-                if (!unknown && !allowKp && !wasAnime && !(LiftEnabledFor(profileId) && LiftRuntime.IsConfigured))
+                var tpe = TeamPlayStore.Get(media, id);
+                if ((tpe == null || (media == "movie" && tpe.Variants.Count == 0) || (media == "tv" && tpe.Seasons.Count == 0))
+                    && remote && !jacred && !kp && !anime && !lift)
+                {
+                    try
+                    {
+                        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+                        tpe = await TeamPlayScanner.EnsureResolvedAsync(media, id, cts.Token);
+                    }
+                    catch { }
+                }
+                int devCap = DeviceStore.EffectiveMaxHeight(Profiles.Current?.Device);
+                if (TeamPlayStore.HasEligibleVariant(tpe, devCap))
+                {
+                    teamplay = true;
+                    c["tt_has"] = true;
+                }
+            }
+            if (!remote && !jacred && !kp && !anime && !lift && !teamplay)
+            {
+                if (!unknown && !allowKp && !wasAnime && !(LiftEnabledFor(profileId) && LiftRuntime.IsConfigured) && !tpActive)
                     Remember(key, media, false, kp, anime, hit?.asked ?? 0, hit?.tries ?? 0, wasAnime, c, epoch);
                 return !strict;
             }
-            bool show = jacred || kp || anime || lift || (!remote && !strict && unknown);
+            bool show = jacred || kp || anime || lift || teamplay || (!remote && !strict && unknown);
             if (remote && !show && unknown) return !strict;
             Remember(key, media, show, kp, anime, remote ? Now : (hit?.asked ?? 0), remote ? (hit?.tries ?? 0) + 1 : (hit?.tries ?? 0), wasAnime, c, epoch);
             return show || (remote && unknown);

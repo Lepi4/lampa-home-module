@@ -1241,6 +1241,11 @@ public class KinoPubCardsController : BaseController
                             {
                                 rc["tt_has"] = true;
                                 var tpEps = TeamPlayStore.EpisodeSet(tpe);
+                                if (tpEps.Count == 0 && TeamPlayStore.LoadAuth() != null)
+                                    _ = System.Threading.Tasks.Task.Run(() => TeamPlayScanner.EnsureResolvedAsync("tv", tid));
+                                bool tpBehind = aired != null && aired.Any(kv => kv.Key > 0 && Enumerable.Range(1, kv.Value).Any(e => !tpEps.Contains((kv.Key, e))));
+                                if (tpBehind && TeamPlayStore.LoadAuth() != null)
+                                    _ = System.Threading.Tasks.Task.Run(() => TeamPlayScanner.EnsureResolvedAsync("tv", tid));
                                 if (tpEps.Count > 0)
                                 {
                                     var tpPos = tpEps.Where(x => x.s > 0).ToList();
