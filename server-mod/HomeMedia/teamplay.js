@@ -137,18 +137,37 @@
   var ttCache = {};
   var ttQueue = {};
   var ttTimer = null;
+  function ensureTtStack(view) {
+    var s = view.querySelector('.card__kstack');
+    if (s) return s;
+    s = document.createElement('div');
+    s.className = 'card__kstack';
+    view.appendChild(s);
+    return s;
+  }
   function ttBadge(el, n) {
     if (!el || !el.querySelector) return;
-    var view = el.querySelector('.card__view') || el;
-    var old = view.querySelector('.card__tt');
+    var view = el.querySelector('.card__view');
+    if (!view) return;
+    var stack = ensureTtStack(view);
+    var old = stack.querySelector('.card__tt') || view.querySelector('.card__tt');
     var text = n > 0 ? ('TT+' + n) : 'TT';
-    if (old) { old.textContent = text; return; }
-    var stack = view.querySelector('.card__kstack');
+    if (old) {
+      if (old.textContent !== text) old.textContent = text;
+      if (old.parentNode !== stack) stack.appendChild(old);
+      return;
+    }
     var b = document.createElement('div');
     b.className = 'card__tt';
     b.textContent = text;
-    if (stack) stack.appendChild(b);
-    else view.appendChild(b);
+    stack.appendChild(b);
+  }
+  function ttVisible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    var r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 &&
+      r.bottom >= -120 && r.top <= (window.innerHeight || 1080) + 120 &&
+      r.right >= -120 && r.left <= (window.innerWidth || 1920) + 120;
   }
   function flushTt() {
     ttTimer = null;
@@ -179,14 +198,17 @@
   }
   function paintVisible() {
     var nodes = document.querySelectorAll('.card');
+    var now = Date.now();
     for (var i = 0; i < nodes.length; i++) {
       var el = nodes[i], cd = el.card_data;
       if (!cd || !cd.id || !(parseInt(cd.id, 10) > 0)) continue;
+      if (!ttVisible(el)) continue;
       var m = cardMedia(cd);
       var id = parseInt(cd.id, 10);
       var k = m + ':' + id;
       var c = ttCache[k];
-      if (c && Date.now() - c.at < 6 * 3600000) {
+      var ttl = c && c.has ? 6 * 3600000 : 120000;
+      if (c && now - c.at < ttl) {
         if (c.has) ttBadge(el, c.n);
       } else if (!ttQueue[k]) {
         ttQueue[k] = {

@@ -726,11 +726,22 @@ public class AltsController : BaseController
                 ["codec"] = v.Codec, ["duration_sec"] = v.DurationSec,
                 ["audio_languages"] = new JArray(v.AudioLanguages), ["order_idx"] = v.OrderIdx
             }));
+            var voices = (e.Voices ?? Array.Empty<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+            if (voices.Count == 0)
+            {
+                var langs = e.Variants.SelectMany(v => v.AudioLanguages ?? Array.Empty<string>()).Distinct(StringComparer.OrdinalIgnoreCase);
+                foreach (var l in langs)
+                {
+                    if (l.StartsWith("ru", StringComparison.OrdinalIgnoreCase)) { if (!voices.Contains("Русский")) voices.Add("Русский"); }
+                    else if (l.StartsWith("en", StringComparison.OrdinalIgnoreCase)) { if (!voices.Contains("Английский")) voices.Add("Английский"); }
+                }
+                if (voices.Count == 0 && (e.Variants.Count > 0 || (e.Seasons?.Count ?? 0) > 0)) voices.Add("Русский");
+            }
             return new JObject
             {
                 ["ok"] = true, ["title"] = e.Title, ["slug"] = e.Slug,
                 ["variants"] = vars, ["seasons"] = e.Seasons ?? new JArray(),
-                ["voices"] = new JArray(e.Voices ?? Array.Empty<string>())
+                ["voices"] = new JArray(voices)
             };
         });
     }

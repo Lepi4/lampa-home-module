@@ -649,6 +649,7 @@
     if (st.kinopub && st.kinopub.length) rows.push({ name: 'Кинопаб', q: st.kinopub_q, items: st.kinopub, max: 6 });
     if (st.collaps && st.collaps.length) rows.push({ name: 'Collaps', q: st.collaps_q, items: st.collaps, max: 6 });
     if (st.lift && st.lift.length) rows.push({ name: 'Lift', q: st.lift_q, items: st.lift, max: 6 });
+    if ((st.teamplay && st.teamplay.length) || st.teamplay_q) rows.push({ name: 'TV.TEAM', q: st.teamplay_q, items: (st.teamplay && st.teamplay.length) ? st.teamplay : ['Русский'], max: 6 });
     if (st.torrents && st.torrents.length) rows.push({ name: 'Торренты', q: st.torrents_q, items: st.torrents.map(function (t) { return t.voice; }), max: 7 });
     if (st.anime && st.anime.length) rows.push({ name: 'Аниме', q: st.anime_q, items: st.anime.map(function (a) { return a.voice; }), max: 6 });
     if (!rows.length) return;
@@ -704,6 +705,7 @@
       };
       var voiceParts = window.__kp_inactive ? ['anime', 'torrents', 'collaps'] : ['kinopub', 'anime', 'torrents', 'collaps'];
       if (window.__home_lift_enabled) voiceParts.push('lift');
+      if (window.__home_teamplay_enabled) voiceParts.push('teamplay');
       voiceParts.forEach(function (part) {
         $.ajax({
           url: BASE + '/home/voices?media=' + media + '&tmdb=' + id + '&part=' + part + kpq() + maxhQ(), dataType: 'json', cache: false, timeout: 45000,
@@ -825,6 +827,7 @@
       var key = media + ':' + id;
       var srcqParts = window.__kp_inactive ? ['anime', 'torrents', 'collaps'] : ['kinopub', 'anime', 'torrents', 'collaps'];
       if (window.__home_lift_enabled) srcqParts.push('lift');
+      if (window.__home_teamplay_enabled) srcqParts.push('teamplay');
       srcqParts.forEach(function (part) {
         $.ajax({
           url: BASE + '/home/srcq?media=' + media + '&tmdb=' + id + '&part=' + part + kpq() + maxhQ(), dataType: 'json', cache: false,
