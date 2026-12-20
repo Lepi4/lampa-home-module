@@ -155,32 +155,46 @@
     var keys = Object.keys(ttQueue);
     if (!keys.length) return;
     var batch = keys.slice(0, 60);
-    batch.forEach(function (k) { delete ttQueue[k]; });
-    $.ajax({
-      url: BASE + '/home/tp/has?keys=' + encodeURIComponent(batch.join(',')) + '&max_height=' + getMaxH(),
-      dataType: 'json', cache: false, timeout: 10000,
-      success: function (d) {
-        if (!d) return;
-        batch.forEach(function (k) {
-          var row = d[k];
-          ttCache[k] = { at: Date.now(), has: !!(row && row.has), n: (row && row.new) || 0 };
-        });
-        paintVisible();
-      }
+    var items = [];
+    batch.forEach(function (k) {
+      var meta = ttQueue[k];
+      delete ttQueue[k];
+      if (meta && meta.id) items.push(meta);
     });
+    if (!items.length) return;
+    postJson('/home/tp/has', { max_height: getMaxH(), items: items }, function (d) {
+      if (!d) return;
+      batch.forEach(function (k) {
+        var row = d[k];
+        ttCache[k] = { at: Date.now(), has: !!(row && row.has), n: (row && row.new) || 0 };
+      });
+      paintVisible();
+    }, function () {});
     if (Object.keys(ttQueue).length) ttTimer = setTimeout(flushTt, 400);
+  }
+  function cardYear(cd) {
+    var s = String((cd && (cd.release_date || cd.first_air_date)) || '');
+    var y = parseInt(s.slice(0, 4), 10);
+    return (y >= 1900 && y <= 2100) ? y : 0;
   }
   function paintVisible() {
     var nodes = document.querySelectorAll('.card');
     for (var i = 0; i < nodes.length; i++) {
       var el = nodes[i], cd = el.card_data;
       if (!cd || !cd.id || !(parseInt(cd.id, 10) > 0)) continue;
-      var k = cardMedia(cd) + ':' + cd.id;
+      var m = cardMedia(cd);
+      var id = parseInt(cd.id, 10);
+      var k = m + ':' + id;
       var c = ttCache[k];
-      if (c && Date.now() - c.at < 6 * 3600_000) {
+      if (c && Date.now() - c.at < 6 * 3600000) {
         if (c.has) ttBadge(el, c.n);
       } else if (!ttQueue[k]) {
-        ttQueue[k] = true;
+        ttQueue[k] = {
+          m: m, id: id,
+          t: String(cd.title || cd.name || '').slice(0, 120),
+          o: String(cd.original_title || cd.original_name || '').slice(0, 120),
+          y: cardYear(cd)
+        };
       }
     }
     if (!ttTimer && Object.keys(ttQueue).length) ttTimer = setTimeout(flushTt, 250);

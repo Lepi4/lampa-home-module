@@ -463,18 +463,25 @@ public static class Availability
             if (tpActive)
             {
                 var tpe = TeamPlayStore.Get(media, id);
-                if ((tpe == null || (media == "movie" && tpe.Variants.Count == 0) || (media == "tv" && tpe.Seasons.Count == 0))
-                    && remote && !jacred && !kp && !anime && !lift)
-                {
-                    try
-                    {
-                        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
-                        tpe = await TeamPlayScanner.EnsureResolvedAsync(media, id, cts.Token);
-                    }
-                    catch { }
-                }
                 int devCap = DeviceStore.EffectiveMaxHeight(Profiles.Current?.Device);
                 if (TeamPlayStore.HasEligibleVariant(tpe, devCap))
+                {
+                    teamplay = true;
+                    c["tt_has"] = true;
+                }
+                else if (media == "movie" && tpe == null)
+                {
+                    string tt = (string)c["title"] ?? (string)c["name"] ?? "";
+                    string to = (string)c["original_title"] ?? (string)c["original_name"] ?? "";
+                    string dt = ((string)c["release_date"] ?? "").Split('-')[0];
+                    int yr = int.TryParse(dt, out int py) ? py : 0;
+                    if (TeamPlayStore.FindRawMovie(tt, to, yr) != null)
+                    {
+                        teamplay = true;
+                        c["tt_has"] = true;
+                    }
+                }
+                else if (media == "tv" && tpe != null && tpe.Entitled)
                 {
                     teamplay = true;
                     c["tt_has"] = true;

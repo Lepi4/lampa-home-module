@@ -1648,7 +1648,7 @@
       var index=cards.length;
       cards.push(card);
       var prevFocus=card.onFocus;
-      card.onFocus=function(){focused=index;if(typeof prevFocus==='function')prevFocus.apply(card,arguments);pump();};
+      card.onFocus=function(){focused=index;if(ageTries>=ageWait.length&&nearEnd()){ageTries=0;}if(typeof prevFocus==='function')prevFocus.apply(card,arguments);pump();};
       if(element.history_card)card.onMenu=function(){rowMenu('history',card.render(),element);};
       if (element.provider === 'youtube') {
         card.onEnter = function () { if (window.__yt) window.__yt.play(element.video_id, element.title); };

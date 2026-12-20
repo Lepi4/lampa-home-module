@@ -45,29 +45,60 @@ public class TeamPlayController : BaseController
     {
         Response.Headers["Cache-Control"] = "no-store";
         if (!TeamPlayRuntime.IsEnabled || !ProfilePolicy.SourceEnabled("teamplay")) return J(new { });
-        int cap = EffectiveCap(max_height);
-        var parsed = new List<(string media, long tmdb, string key)>();
+        var parsed = new List<(string media, long tmdb, string key, string title, string orig, int year)>();
         foreach (var raw in (keys ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Take(80))
         {
             var p = raw.Split(':');
             if (p.Length == 2 && (p[0] == "movie" || p[0] == "tv") && long.TryParse(p[1], out long tid) && tid > 0)
-                parsed.Add((p[0], tid, raw));
+                parsed.Add((p[0], tid, raw, "", "", 0));
         }
+        return await HasCore(parsed, max_height);
+    }
+
+    [HttpPost, AllowAnonymous, Route("home/tp/has")]
+    public async Task<ActionResult> HasPost()
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (!TeamPlayRuntime.IsEnabled || !ProfilePolicy.SourceEnabled("teamplay")) return J(new { });
+        JObject b;
+        try { b = await BodyAsync(); } catch { return J(new { }); }
+        int maxH = (int?)b["max_height"] ?? 0;
+        var parsed = new List<(string media, long tmdb, string key, string title, string orig, int year)>();
+        foreach (var it in (b["items"] as JArray ?? new JArray()).Children<JObject>().Take(80))
+        {
+            string m = (string)it["m"] == "tv" ? "tv" : "movie";
+            long tid = (long?)it["id"] ?? 0;
+            if (tid <= 0) continue;
+            parsed.Add((m, tid, $"{m}:{tid}", (string)it["t"] ?? "", (string)it["o"] ?? "", (int?)it["y"] ?? 0));
+        }
+        return await HasCore(parsed, maxH);
+    }
+
+    async Task<ActionResult> HasCore(List<(string media, long tmdb, string key, string title, string orig, int year)> parsed, int max_height)
+    {
+        int cap = EffectiveCap(max_height);
         var entries = TeamPlayStore.GetBatch(parsed.Select(x => (x.media, x.tmdb)));
         var res = new JObject();
         bool needTv = parsed.Any(x => x.media == "tv");
         var wsets = needTv ? await KpUnified.WatchedSets() : new();
         var resets = needTv ? await KpUnified.RecentResets() : new();
-        foreach (var (media, tid, k) in parsed)
+        foreach (var (media, tid, k, title, orig, year) in parsed)
         {
             if (!entries.TryGetValue(k, out var e))
             {
+                if (media == "movie" && (title.Length > 0 || orig.Length > 0) && TeamPlayStore.FindRawMovie(title, orig, year) != null)
+                {
+                    res[k] = new JObject { ["has"] = true, ["new"] = 0 };
+                    continue;
+                }
                 res[k] = new JObject { ["has"] = false, ["new"] = 0 };
                 continue;
             }
             if (media == "movie")
             {
-                bool has = TeamPlayStore.HasEligibleVariant(e, cap);
+                bool has = e.Variants.Count > 0
+                    ? TeamPlayStore.HasEligibleVariant(e, cap)
+                    : (e.Entitled && (title.Length > 0 || orig.Length > 0) && TeamPlayStore.FindRawMovie(title, orig, year) != null);
                 res[k] = new JObject { ["has"] = has, ["new"] = 0 };
             }
             else
