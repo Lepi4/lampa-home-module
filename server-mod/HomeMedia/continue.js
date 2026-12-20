@@ -962,8 +962,10 @@
       '.cp-compact .full-start-new__right{flex:1 !important;min-width:0 !important;padding-top:0 !important}' +
       '.cp-compact .full-start-new__title{font-size:2.3em !important;line-height:1.1 !important;margin:2px 0 4px !important;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}' +
       '.cp-compact .full-start-new__tagline{font-size:.98em !important;margin:0 0 6px !important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
-      '.cp-compact .cp-inline-descr{margin:0 0 8px;padding:7px 11px;background:rgba(0,0,0,.48);border-radius:6px;color:#fff;font-size:.92em;line-height:1.32;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}' +
+      '.cp-compact .cp-inline-descr{margin:0 0 8px;padding:7px 11px;background:rgba(0,0,0,.48);border-radius:6px;color:#fff;font-size:.92em;line-height:1.32}' +
+      '.cp-compact .cp-inline-descr__t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;max-height:3.96em}' +
       '.cp-compact .cp-voices{margin:4px 0 8px !important;font-size:.96em !important;line-height:1.28 !important;background:rgba(0,0,0,.52);border-radius:6px;padding:6px 10px}' +
+      '.cp-compact .cp-voices:empty{display:none !important;padding:0 !important;margin:0 !important;background:none !important}' +
       '.cp-compact .cp-voices-grid{grid-template-columns:105px 145px 1fr;column-gap:10px;row-gap:4px}' +
       '.cp-compact .cp-v-name{font-size:1em !important}' +
       '.cp-compact .cp-v-t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
@@ -985,7 +987,7 @@
         // 1) Краткое описание напрямую из e.data.movie.overview
         var ov = movie && movie.overview ? String(movie.overview).trim() : '';
         if (ov && !render.find('.cp-inline-descr').length) {
-          var ovEl = $('<div class="cp-inline-descr"></div>').text(ov);
+          var ovEl = $('<div class="cp-inline-descr"></div>').append($('<div class="cp-inline-descr__t"></div>').text(ov));
           var vBox = render.find('.cp-voices').first();
           if (vBox.length) vBox.before(ovEl);
           else {
