@@ -679,7 +679,7 @@
   function paintVoices(box, st) {
     box.empty();
     var rows = [];
-    if (st.kinopub && st.kinopub.length) rows.push({ name: 'Кинопаб', q: st.kinopub_q, items: st.kinopub, max: 6 });
+    if ((st.kinopub && st.kinopub.length) || st.kinopub_q) rows.push({ name: 'Кинопаб', q: st.kinopub_q, items: (st.kinopub && st.kinopub.length) ? st.kinopub : ['Русский'], max: 6 });
     if (st.collaps && st.collaps.length) rows.push({ name: 'Collaps', q: st.collaps_q, items: st.collaps, max: 6 });
     if (st.lift && st.lift.length) rows.push({ name: 'Lift', q: st.lift_q, items: st.lift, max: 6 });
     if ((st.teamplay && st.teamplay.length) || st.teamplay_q) rows.push({ name: 'TV.TEAM', q: st.teamplay_q, items: (st.teamplay && st.teamplay.length) ? st.teamplay : ['Русский'], max: 6 });

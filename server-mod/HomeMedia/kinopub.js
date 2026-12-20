@@ -2391,6 +2391,10 @@
         kpStatus = $('<div class="home-kp-lookup-status" role="status"></div>');
         kpRender.find('.full-start__buttons, .full-start-new__buttons').first().after(kpStatus);
       }
+      if (kpInactive) {
+        kpStatus.remove();
+        return;
+      }
       kpStatus.text('Кинопаб: проверка доступности…');
       var kpPolls = 0;
       var kpMetaRefreshed = false;
