@@ -1593,7 +1593,7 @@
       return res;
     }
     function nearEnd(){
-      return shown<36||(focused>=0&&cards.length-focused<=12);
+      return shown<80||(focused>=0&&cards.length-focused<=60);
     }
     function pump(){
       if(destroyed)return;
