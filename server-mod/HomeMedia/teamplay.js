@@ -4,8 +4,8 @@
   window.plugin_home_teamplay_ready = true;
 
   var BASE = '{localhost}'.replace(/\/$/, '');
-  var CSS = '.card__tt{position:absolute;right:0.4em;bottom:0.4em;background:rgba(16,130,220,.92);color:#fff;font-size:0.78em;font-weight:700;padding:0.15em 0.45em;border-radius:0.3em;z-index:4;line-height:1.2}'
-    + '.card__kstack .card__tt{position:static;display:inline-block}';
+  var CSS = '.card__kstack{position:absolute;top:.45em;right:.45em;z-index:3;display:flex;flex-direction:row;flex-wrap:wrap;justify-content:flex-end;align-items:flex-start;gap:.22em;max-width:calc(100% - .9em)}'
+    + '.card__tt{background:#0b84f3;color:#fff;font-weight:700;font-size:.72em;line-height:1.15;padding:.22em .45em;border-radius:.3em;box-shadow:0 0 .3em rgba(0,0,0,.5);white-space:nowrap}';
   try {
     var st = document.createElement('style');
     st.textContent = CSS;
@@ -226,5 +226,11 @@
     }
     if (!ttTimer && Object.keys(ttQueue).length) ttTimer = setTimeout(flushTt, 250);
   }
-  setInterval(paintVisible, 2500);
+  var ttMoTimer = null;
+  if (typeof MutationObserver !== 'undefined' && document.body) {
+    new MutationObserver(function () { if (!ttMoTimer) ttMoTimer = setTimeout(function () { ttMoTimer = null; paintVisible(); }, 350); })
+      .observe(document.body, { childList: true, subtree: true });
+  }
+  setInterval(paintVisible, 1200);
+  paintVisible();
 })();

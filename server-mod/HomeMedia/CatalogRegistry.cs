@@ -129,7 +129,7 @@ public static class CatalogRegistry
             try { BootstrapFromLegacy(); } catch { }
         });
         refreshTimer ??= new Timer(_ => _ = RefreshAllAsync(force: false), null, TimeSpan.FromMinutes(3), TimeSpan.FromHours(3));
-        enrichTimer ??= new Timer(_ => _ = EnrichTickAsync(), null, TimeSpan.FromMinutes(4), TimeSpan.FromMinutes(5));
+        enrichTimer ??= new Timer(_ => _ = EnrichTickAsync(), null, TimeSpan.FromSeconds(45), TimeSpan.FromSeconds(90));
         seenTimer ??= new Timer(_ => FlushSeen(), null, TimeSpan.FromMinutes(3), TimeSpan.FromMinutes(3));
     }
 
@@ -384,8 +384,8 @@ public static class CatalogRegistry
                 foreach (var r in sRows) list.Add((r[0] as string, Convert.ToInt64(r[1])));
                 var fRows = HomeDb.Query(c, @"SELECT fi.media, fi.tmdb FROM catalog_feed_items fi
                     LEFT JOIN catalog_signals cs ON cs.media=fi.media AND cs.tmdb=fi.tmdb
-                    WHERE fi.rank <= 60 AND (cs.tp_status IS NULL OR cs.tp_checked_at < @stale)
-                    ORDER BY CASE WHEN cs.tp_status IS NULL THEN 0 ELSE 1 END, fi.rank ASC LIMIT 12",
+                    WHERE fi.rank <= 80 AND (cs.tp_status IS NULL OR cs.tp_checked_at < @stale)
+                    ORDER BY CASE WHEN cs.tp_status IS NULL THEN 0 ELSE 1 END, fi.rank ASC LIMIT 20",
                     ("@stale", now - 24L * 3600_000));
                 foreach (var r in fRows)
                 {
@@ -395,7 +395,7 @@ public static class CatalogRegistry
                 return list;
             });
 
-            foreach (var (m, tid) in todo.Take(12))
+            foreach (var (m, tid) in todo.Take(25))
             {
                 try
                 {
@@ -444,7 +444,7 @@ public static class CatalogRegistry
                     Volatile.Write(ref tpBackoffUntil, HomeDb.Now() + 15 * 60_000L);
                     break;
                 }
-                await Task.Delay(1800);
+                await Task.Delay(1200);
             }
         }
         finally { Interlocked.Exchange(ref enriching, 0); }
