@@ -751,6 +751,8 @@
     window.HomeKpQuality = window.HomeKpQuality || {};
     window.HomeKpQuality[key + ':' + source] = value || '';
     if (source === 'kinopub' || source === 'lift' || source === 'collaps' || source === 'teamplay') {
+      if (source === 'teamplay' && value && value !== 'слоты воспроизведения заняты' && window.HomeTpMark)
+        window.HomeTpMark(key, true, 0);
       var sLabel = source === 'lift' ? 'Lift' : source === 'collaps' ? 'Collaps' : source === 'teamplay' ? 'TV.TEAM' : 'Кинопаб';
       $(source === 'lift' ? '.view--lift span' : source === 'collaps' ? '.view--collaps span' : source === 'teamplay' ? '.view--teamplay span' : '.view--kinopub span').each(function () {
         var sp = $(this);

@@ -78,6 +78,7 @@
       dataType: 'json', cache: false, timeout: 15000,
       success: function (d) {
         if (!d || !d.ok) { Lampa.Noty.show('TV.TEAM: нет в каталоге'); return; }
+        if (window.HomeTpMark) window.HomeTpMark(media + ':' + card.id, true, 0);
         if (media === 'movie') { playAsset(card, 0, 0, 0); return; }
         var seasons = d.seasons || [];
         if (!seasons.length) { Lampa.Noty.show('TV.TEAM: серии не найдены'); return; }
@@ -226,6 +227,19 @@
     }
     if (!ttTimer && Object.keys(ttQueue).length) ttTimer = setTimeout(flushTt, 250);
   }
+  window.HomeTpMark = function (key, has, n) {
+    if (!key) return;
+    ttCache[key] = { at: Date.now(), has: !!has, n: n || 0 };
+    var nodes = document.querySelectorAll('.card');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i], cd = el.card_data;
+      if (!cd || !cd.id) continue;
+      if ((cardMedia(cd) + ':' + parseInt(cd.id, 10)) === key) {
+        cd.tt_has = !!has;
+        if (has) ttBadge(el, n || 0);
+      }
+    }
+  };
   var ttMoTimer = null;
   if (typeof MutationObserver !== 'undefined' && document.body) {
     new MutationObserver(function () { if (!ttMoTimer) ttMoTimer = setTimeout(function () { ttMoTimer = null; paintVisible(); }, 350); })
