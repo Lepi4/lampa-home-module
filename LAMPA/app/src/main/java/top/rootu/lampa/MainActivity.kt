@@ -1075,8 +1075,15 @@ class MainActivity : BaseActivity(),
                     }
                 }
                 if (!has("headers")) {
-                    (state.extras["headers"] as? Map<*, *>)?.let { m ->
-                        put("headers", JSONObject().apply { m.forEach { (hk, hv) -> if (hk != null && hv != null) put(hk.toString(), hv.toString()) } })
+                    val ha = (state.extras["headers_array"] as? List<*>)?.filterIsInstance<String>()
+                    if (ha != null && ha.size >= 2) {
+                        put("headers", JSONObject().apply {
+                            var idx = 0
+                            while (idx + 1 < ha.size) {
+                                put(ha[idx], ha[idx + 1])
+                                idx += 2
+                            }
+                        })
                     }
                 }
                 currentItem.title?.takeIf { it.isNotEmpty() }?.let { if (!has("title")) put("title", it) }
@@ -3155,8 +3162,9 @@ class MainActivity : BaseActivity(),
                 } else false
             val source = jsonObject.optString("home_source")
             val selectedPlayer = when {
-                source == "lift" || source == "kinopub" || source == "vk" || (ProfileRuntime.enabled() && ProfileRuntime.isChild()) -> packageName
+                source == "lift" || source == "kinopub" || (ProfileRuntime.enabled() && ProfileRuntime.isChild()) -> packageName
                 launchPlayer.isNotBlank() -> launchPlayer
+                source == "vk" -> packageName
                 isIPTV || isLIVE -> tvPlayer.takeUnless { it.isNullOrBlank() } ?: packageName
                 homePlayer -> packageName
                 isTorrentLaunch -> torrentPlayer.takeUnless { it.isNullOrBlank() }
@@ -3219,6 +3227,8 @@ class MainActivity : BaseActivity(),
                     // YouTube: звук отдельной дорожкой и сегменты рекламы, которые плеер перепрыгивает
                     jsonObject.optString("yt_audio").takeIf { it.isNotBlank() }?.let { put("yt_audio", it) }
                     jsonObject.optString("home_youtube_id").takeIf { it.isNotBlank() }?.let { put("home_youtube_id", it) }
+                    jsonObject.optString("home_vk_id").takeIf { it.isNotBlank() }?.let { put("home_vk_id", it) }
+                    if (timelineOnly) put("home_timeline_only", true)
                     jsonObject.optString("yt_skip").takeIf { it.isNotBlank() }?.let { put("yt_skip", it) }
                     jsonObject.optString("yt_quals").takeIf { it.isNotBlank() }?.let { put("yt_quals", it) }
                     jsonObject.optString("tl_meta").takeIf { it.isNotBlank() }?.let { put("tl_meta", it) }

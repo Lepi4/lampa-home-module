@@ -472,8 +472,8 @@
     c.id = 'home-theme-fx';
     var iw = window.innerWidth || 1280, ih = window.innerHeight || 720;
     var scale = Math.min(1, 1280 / Math.max(1, iw), 720 / Math.max(1, ih));
-    var w = Math.max(320, Math.round(iw * Math.max(0.65, scale)));
-    var h = Math.max(180, Math.round(ih * Math.max(0.65, scale)));
+    var w = Math.max(320, Math.round(iw * scale));
+    var h = Math.max(180, Math.round(ih * scale));
     c.width = w; c.height = h;
     document.body.appendChild(c);
     var ctx = c.getContext('2d');
