@@ -23,7 +23,8 @@ public static class Availability
 {
     static readonly string path = Path.Combine(Directory.GetCurrentDirectory(), "database", "availability_cache.json");
     static readonly ConcurrentDictionary<string, AEntry> cache = Load();
-    static readonly SemaphoreSlim gate = new(6, 6);
+    static readonly SemaphoreSlim gate = new(12, 12);
+    static readonly SemaphoreSlim bgGate = new(3, 3);
     static readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(12) };
     static readonly object saveLock = new();
     static long clearEpoch;
@@ -369,7 +370,8 @@ public static class Availability
         }
 
         long epoch = Volatile.Read(ref clearEpoch);
-        await gate.WaitAsync();
+        var sem = remote ? bgGate : gate;
+        await sem.WaitAsync();
         try
         {
             marks.TryGetValue(key, out hit);
@@ -498,7 +500,7 @@ public static class Availability
             Remember(key, media, show, kp, anime, remote ? Now : (hit?.asked ?? 0), remote ? (hit?.tries ?? 0) + 1 : (hit?.tries ?? 0), wasAnime, c, epoch);
             return show || (remote && unknown);
         }
-        finally { gate.Release(); }
+        finally { sem.Release(); }
     }
 
     static async Task<bool> Check(JObject c, string media, string tok, string prof, string profileId, bool strict = false, bool noCam = false)
