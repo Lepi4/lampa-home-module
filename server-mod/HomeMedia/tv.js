@@ -135,6 +135,7 @@
   function getWall() { try { return localStorage.getItem(WALL_KEY) || ''; } catch (e) { return ''; } }
   // заставка Lampa выключена по умолчанию; обои — картинка с сервера вместо фона карточек
   function applyLook() {
+    try { if (window.HomeThemes) window.HomeThemes.apply(getTheme(), false); } catch (e) {}
     try { if (window.Lampa && Lampa.Storage) Lampa.Storage.set('screensaver', getSaver() ? 'true' : 'false'); } catch (e) {}
     try { if (!getSaver() && Lampa.Screensaver && Lampa.Screensaver.disable) Lampa.Screensaver.disable(); } catch (e) {}
     try {

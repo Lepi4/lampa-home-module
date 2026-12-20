@@ -53,21 +53,36 @@
       playXhr = null;
       if (stale()) return;
       if (!d || !d.video) return noty('VK: нет подходящего MP4');
-      var data = { url: d.video, title: title || d.title || 'VK Видео', headers: d.headers || {}, home_player: true, home_timeline_only: true, home_vk_id: d.id, home_base: BASE };
+      var data = { url: d.video, title: title || d.title || 'VK Видео', headers: d.headers || {}, home_player: true, home_source: 'vk', home_timeline_only: true, home_vk_id: d.id, home_base: BASE };
+      var hash = (window.Lampa && Lampa.Utils && Lampa.Utils.hash) ? String(Lampa.Utils.hash('vk:' + d.id)) : '';
       function launch(progress) {
         if (stale()) return;
-        if (window.HomeUser && window.Lampa && Lampa.Utils && Lampa.Utils.hash) {
-          var hash = String(Lampa.Utils.hash('vk:' + d.id));
+        if (window.HomeUser && hash) {
+          var pos = (progress && progress.position) || 0;
+          var dur = d.duration || (progress && progress.duration) || 0;
+          var pct = (progress && progress.percent) || 0;
+          var isDone = !!(progress && progress.done);
+          if (!isDone && !(pos > 0) && window.Lampa && Lampa.Timeline && typeof Lampa.Timeline.view === 'function') {
+            try {
+              var local = Lampa.Timeline.view(hash);
+              if (local && local.time > 0 && !(local.percent >= 90)) {
+                pos = local.time;
+                if (!dur && local.duration > 0) dur = local.duration;
+                pct = local.percent || 0;
+              }
+            } catch (e) {}
+          }
           data.audio_key = 'vk_' + d.id;
           data.tl_meta = JSON.stringify([{ id: 'vk-' + d.id, h: hash, c: 'vk_' + d.id }]);
-          data.timeline = { hash: hash, time: (progress && progress.position) || 0, duration: d.duration || (progress && progress.duration) || 0, percent: (progress && progress.percent) || 0 };
+          data.timeline = { hash: hash, time: pos, duration: dur, percent: pct };
         }
         if (window.__kp_release) window.__kp_release();
         try { Lampa.Player.play(data); } catch (e) { noty('VK: не удалось запустить плеер'); }
         setTimeout(function () { if (stale()) return; try { Lampa.Controller.toggle(back); } catch (e) {} }, 700);
       }
       if (window.HomeUser) {
-        playProgressXhr = api('/vk/progress?id=' + encodeURIComponent(d.id), function (p) { playProgressXhr = null; if (!stale()) launch(p); }, function () { playProgressXhr = null; if (!stale()) launch(null); });
+        var pq = '/vk/progress?id=' + encodeURIComponent(d.id) + (hash ? '&h=' + encodeURIComponent(hash) : '');
+        playProgressXhr = api(pq, function (p) { playProgressXhr = null; if (!stale()) launch(p); }, function () { playProgressXhr = null; if (!stale()) launch(null); });
       } else launch(null);
     }, function (x) {
       playXhr = null;

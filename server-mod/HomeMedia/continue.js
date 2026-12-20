@@ -951,28 +951,33 @@
       '.cp-continue-row>.view--continue-better{margin-left:12px !important}' +
       '.cp-cont-lbl{display:block;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.9em;line-height:1.2}' +
       '.cont-note{font-size:.76em;opacity:.72;margin-top:2px;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
-      // компактная 1-экранная карточка (1920x1080 TV, без прокрутки)
-      '@media (min-width:1000px){' +
-      'body.cp-card .activity--active .scroll__content{padding-top:.25em !important}' +
+      // компактная 1-экранная карточка (работает и при dpr=1 1920px, и при dpr=2 960px на Android TV)
+      '@media (min-width:700px) and (orientation:landscape){' +
+      'body.cp-card .activity--active .scroll__content{padding-top:.15em !important}' +
+      'body.cp-card .activity--active .scroll__body{padding-top:0 !important}' +
       '.cp-compact .full-start-new{min-height:0 !important;padding-top:0 !important;margin-top:0 !important}' +
-      '.cp-compact .full-start-new__body{display:flex !important;align-items:flex-start !important;padding-top:6px !important;padding-bottom:8px !important}' +
-      '.cp-compact .full-start-new__left{width:280px !important;flex-shrink:0 !important;margin-right:26px !important;padding:0 !important}' +
-      '.cp-compact .full-start-new__poster{width:270px !important;height:405px !important;margin:0 !important}' +
-      '.cp-compact .cp-left-meta{margin-top:10px;width:270px;background:rgba(0,0,0,.46);border-radius:8px;padding:7px 9px;box-sizing:border-box}' +
-      '.cp-compact .cp-left-meta .full-start-new__rate-line{margin:0 !important;flex-wrap:wrap !important;font-size:.86em !important}' +
-      '.cp-compact .cp-left-meta .full-start-new__reactions{margin:6px 0 0 0 !important;width:auto !important;flex-wrap:wrap !important;font-size:.76em !important}' +
+      '.cp-compact .full-start-new__body{display:flex !important;align-items:flex-start !important;padding-top:.15em !important;padding-bottom:.4em !important}' +
+      '.cp-compact .full-start-new__head{margin:0 0 .15em !important;font-size:.95em !important;opacity:.92}' +
+      '.cp-compact .full-start-new__left{width:16.5em !important;flex-shrink:0 !important;margin-right:1.5em !important;padding:0 !important}' +
+      '.cp-compact .full-start-new__poster{width:16em !important;height:24em !important;margin:0 !important}' +
+      '.cp-compact .cp-left-meta{margin-top:.55em;width:16em;background:rgba(0,0,0,.62);border-radius:.45em;padding:.45em .55em;font-size:.92em;box-sizing:border-box}' +
+      '.cp-compact .cp-left-meta .full-start-new__rate-line{margin:0 !important;flex-wrap:wrap !important;font-size:.88em !important}' +
+      '.cp-compact .cp-left-meta .full-start-new__reactions{margin:.35em 0 0 0 !important;width:auto !important;flex-wrap:wrap !important;font-size:.78em !important}' +
       '.cp-compact .full-start-new__right{flex:1 !important;min-width:0 !important;padding-top:0 !important}' +
-      '.cp-compact .full-start-new__title{font-size:2.3em !important;line-height:1.1 !important;margin:2px 0 4px !important;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}' +
-      '.cp-compact .full-start-new__tagline{font-size:.98em !important;margin:0 0 6px !important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
-      '.cp-compact .cp-inline-descr{margin:0 0 8px;padding:7px 11px;background:rgba(0,0,0,.48);border-radius:6px;color:#fff;font-size:.92em;line-height:1.32}' +
-      '.cp-compact .cp-inline-descr__t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;max-height:3.96em}' +
-      '.cp-compact .cp-voices{margin:4px 0 8px !important;font-size:.96em !important;line-height:1.28 !important;background:rgba(0,0,0,.52);border-radius:6px;padding:6px 10px}' +
+      '.cp-compact .full-start-new__title{font-size:2.15em !important;line-height:1.08 !important;margin:0 0 .2em !important;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}' +
+      '.cp-compact .full-start-new__tagline{font-size:1em !important;margin:0 0 .25em !important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+      '.cp-compact .full-start-new__details{font-size:1.06em !important;line-height:1.3 !important;margin:.2em 0 .15em !important;color:#fff !important;text-shadow:0 1px 4px rgba(0,0,0,.95)}' +
+      '.cp-compact .cp-series-meta{color:#ffe082 !important;font-weight:700 !important}' +
+      '.cp-compact .cp-series-schedule{font-size:1.02em !important;line-height:1.28 !important;margin:.1em 0 .35em !important;opacity:1 !important;color:#e0f2fe !important;text-shadow:0 1px 4px rgba(0,0,0,.95)}' +
+      '.cp-compact .cp-inline-descr{margin:.2em 0 .45em !important;padding:.5em .75em !important;background:rgba(0,0,0,.66) !important;border-left:3px solid rgba(255,255,255,.35);border-radius:.4em;color:#f5f7fa !important;font-size:1.08em !important;line-height:1.35 !important}' +
+      '.cp-compact .cp-inline-descr__t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;max-height:4.08em}' +
+      '.cp-compact .cp-voices{margin:.2em 0 .45em !important;font-size:1.08em !important;line-height:1.32 !important;background:rgba(0,0,0,.68) !important;border-radius:.4em;padding:.45em .7em !important}' +
       '.cp-compact .cp-voices:empty{display:none !important;padding:0 !important;margin:0 !important;background:none !important}' +
-      '.cp-compact .cp-voices-grid{grid-template-columns:105px 145px 1fr;column-gap:10px;row-gap:4px}' +
+      '.cp-compact .cp-voices-grid{grid-template-columns:7.4em 10.6em 1fr;column-gap:.75em;row-gap:.28em}' +
       '.cp-compact .cp-v-name{font-size:1em !important}' +
-      '.cp-compact .cp-v-t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
-      '.cp-compact .full-start-new__buttons{margin-top:6px !important;flex-wrap:wrap !important}' +
-      '.cp-compact .full-start-new__buttons>.full-start__button{margin:0 10px 6px 0 !important}' +
+      '.cp-compact .cp-v-t{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+      '.cp-compact .full-start-new__buttons{margin-top:.35em !important;flex-wrap:wrap !important}' +
+      '.cp-compact .full-start-new__buttons>.full-start__button{margin:0 .6em .35em 0 !important}' +
       '}';
     document.head.appendChild(st);
     Lampa.Listener.follow('full', function (e) {

@@ -1044,15 +1044,18 @@ public class VkController : BaseController
 
     [HttpGet, AllowAnonymous]
     [Route("vk/progress")]
-    public ActionResult Progress(string id = null)
+    public ActionResult Progress(string id = null, string h = null)
     {
         if (!Guard.Ok(Request)) return Json(new { error = "forbidden" }, 403);
         if (!ProfilePolicy.SourceEnabled("vk")) return Json(new { error = "source_disabled", source = "vk" }, 403);
         if (!VkStore.TryPair(id, out _, out _)) return Json(new { error = "bad_id" }, 400);
-        var row = HomeDb.With(c => HomeDb.Query(c, "SELECT t,d,p,op FROM timeline WHERE profile_id=@profile AND id=@id", ("@id", "vk-" + id))).FirstOrDefault();
-        if (row == null) return Json(new { position = 0 });
+        string hv = (!string.IsNullOrEmpty(h) && Regex.IsMatch(h, @"^-?\d{1,15}$")) ? h : "";
+        var row = HomeDb.With(c => HomeDb.Query(c,
+            "SELECT t,d,p,op FROM timeline WHERE profile_id=@profile AND (id=@id OR (@h<>'' AND h=@h)) ORDER BY u DESC LIMIT 1",
+            ("@id", "vk-" + id), ("@h", hv))).FirstOrDefault();
+        if (row == null) return Json(new { position = 0, done = false });
         bool done = (row[3] as string) == "completed";
-        return Json(new { position = done ? 0 : Convert.ToInt64(row[0]), duration = Convert.ToInt64(row[1]), percent = Convert.ToDouble(row[2]) });
+        return Json(new { position = done ? 0 : Convert.ToInt64(row[0]), duration = Convert.ToInt64(row[1]), percent = Convert.ToDouble(row[2]), done });
     }
 
     [HttpPost, AllowAnonymous]

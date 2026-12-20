@@ -1066,6 +1066,19 @@ class MainActivity : BaseActivity(),
             val state = playerStateManager.getState(screen)
             val currentItem = state.playlist.getOrNull(state.currentIndex) ?: return@launch
             val playJson = playerStateManager.getStateJson(state).apply {
+                // Promote key state.extras fields to top level (runPlayer reads them at root)
+                val extraKeys = listOf("home_base", "tl_meta", "audio_key", "home_youtube_id", "home_vk_id", "home_source", "home_clock_ms", "home_clock_elapsed", "home_resume_duration_ms", "max_height", "home_timeline_only", "home_capture_pilot", "home_start_mode")
+                for (k in extraKeys) {
+                    if (!has(k) && state.extras.containsKey(k)) {
+                        val v = state.extras[k]
+                        if (v != null) put(k, v)
+                    }
+                }
+                if (!has("headers")) {
+                    (state.extras["headers"] as? Map<*, *>)?.let { m ->
+                        put("headers", JSONObject().apply { m.forEach { (hk, hv) -> if (hk != null && hv != null) put(hk.toString(), hv.toString()) } })
+                    }
+                }
                 currentItem.title?.takeIf { it.isNotEmpty() }?.let { if (!has("title")) put("title", it) }
                 currentItem.timeline?.let { tl ->
                     put("timeline", JSONObject().apply {
@@ -3142,7 +3155,7 @@ class MainActivity : BaseActivity(),
                 } else false
             val source = jsonObject.optString("home_source")
             val selectedPlayer = when {
-                source == "lift" || source == "kinopub" || (ProfileRuntime.enabled() && ProfileRuntime.isChild()) -> packageName
+                source == "lift" || source == "kinopub" || source == "vk" || (ProfileRuntime.enabled() && ProfileRuntime.isChild()) -> packageName
                 launchPlayer.isNotBlank() -> launchPlayer
                 isIPTV || isLIVE -> tvPlayer.takeUnless { it.isNullOrBlank() } ?: packageName
                 homePlayer -> packageName
@@ -3916,9 +3929,13 @@ class MainActivity : BaseActivity(),
             // Handle playback position
             val isCapturePilot = state.extras["home_capture_pilot"] == true
             val captureRestart = state.extras["home_start_mode"] == "restart"
+            val isTimelineOnly = state.extras["home_timeline_only"] == true
             when {
                 isCapturePilot ->
                     putExtra("position", if (captureRestart) 0 else position.toInt().coerceAtLeast(0))
+
+                isTimelineOnly && position > 0 && playerTimeCode != "again" ->
+                    putExtra("position", position.toInt())
 
                 playerTimeCode == "continue" && position > 0 ->
                     putExtra("position", position.toInt())
