@@ -711,39 +711,50 @@ public class AltsController : BaseController
         finally { onlineProbeGate.Release(); }
     }
 
-    static Task<JObject> PartTeamPlay(string media, long tmdb)
+    static async Task<JObject> PartTeamPlay(string media, long tmdb)
     {
+        var empty = new JObject { ["ok"] = false, ["voices"] = new JArray(), ["variants"] = new JArray(), ["seasons"] = new JArray() };
         if (!TeamPlayRuntime.IsEnabled || !ProfilePolicy.SourceEnabled("teamplay"))
-            return Task.FromResult(new JObject { ["ok"] = false, ["voices"] = new JArray(), ["variants"] = new JArray(), ["seasons"] = new JArray() });
-        return Part($"tp:{media}:{tmdb}", async () =>
+            return empty;
+        var e = TeamPlayStore.Get(media, tmdb);
+        bool needsResolve = e == null || (media == "movie" && e.Variants.Count == 0) || (media == "tv" && (e.Seasons?.Count ?? 0) == 0);
+        if (needsResolve && TeamPlayStore.LoadAuth() != null)
         {
-            var empty = new JObject { ["ok"] = false, ["voices"] = new JArray(), ["variants"] = new JArray(), ["seasons"] = new JArray() };
-            var e = TeamPlayStore.Get(media, tmdb);
-            if (e == null || !e.Entitled) return empty;
-            var vars = new JArray(e.Variants.Select(v => new JObject
+            var slotSt = await TeamPlaySlots.TotalStatusAsync(Profiles.Current?.Device);
+            if (!slotSt.full)
             {
-                ["asset_id"] = v.AssetId, ["height"] = v.Height, ["label"] = v.Label,
-                ["codec"] = v.Codec, ["duration_sec"] = v.DurationSec,
-                ["audio_languages"] = new JArray(v.AudioLanguages), ["order_idx"] = v.OrderIdx
-            }));
-            var voices = (e.Voices ?? Array.Empty<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
-            if (voices.Count == 0)
-            {
-                var langs = e.Variants.SelectMany(v => v.AudioLanguages ?? Array.Empty<string>()).Distinct(StringComparer.OrdinalIgnoreCase);
-                foreach (var l in langs)
+                try
                 {
-                    if (l.StartsWith("ru", StringComparison.OrdinalIgnoreCase)) { if (!voices.Contains("Русский")) voices.Add("Русский"); }
-                    else if (l.StartsWith("en", StringComparison.OrdinalIgnoreCase)) { if (!voices.Contains("Английский")) voices.Add("Английский"); }
+                    using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    e = await TeamPlayScanner.EnsureResolvedAsync(media, tmdb, cts.Token) ?? e;
                 }
-                if (voices.Count == 0 && (e.Variants.Count > 0 || (e.Seasons?.Count ?? 0) > 0)) voices.Add("Русский");
+                catch { }
             }
-            return new JObject
+        }
+        if (e == null || !e.Entitled) return empty;
+        var vars = new JArray(e.Variants.Select(v => new JObject
+        {
+            ["asset_id"] = v.AssetId, ["height"] = v.Height, ["label"] = v.Label,
+            ["codec"] = v.Codec, ["duration_sec"] = v.DurationSec,
+            ["audio_languages"] = new JArray(v.AudioLanguages), ["order_idx"] = v.OrderIdx
+        }));
+        var voices = (e.Voices ?? Array.Empty<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+        if (voices.Count == 0)
+        {
+            var langs = e.Variants.SelectMany(v => v.AudioLanguages ?? Array.Empty<string>()).Distinct(StringComparer.OrdinalIgnoreCase);
+            foreach (var l in langs)
             {
-                ["ok"] = true, ["title"] = e.Title, ["slug"] = e.Slug,
-                ["variants"] = vars, ["seasons"] = e.Seasons ?? new JArray(),
-                ["voices"] = new JArray(voices)
-            };
-        });
+                if (l.StartsWith("ru", StringComparison.OrdinalIgnoreCase)) { if (!voices.Contains("Русский")) voices.Add("Русский"); }
+                else if (l.StartsWith("en", StringComparison.OrdinalIgnoreCase)) { if (!voices.Contains("Английский")) voices.Add("Английский"); }
+            }
+            if (voices.Count == 0 && (e.Variants.Count > 0 || (e.Seasons?.Count ?? 0) > 0)) voices.Add("Русский");
+        }
+        return new JObject
+        {
+            ["ok"] = true, ["title"] = e.Title, ["slug"] = e.Slug,
+            ["variants"] = vars, ["seasons"] = e.Seasons ?? new JArray(),
+            ["voices"] = new JArray(voices)
+        };
     }
 
     static int TeamPlayTier(JObject tp, int maxHeight)
