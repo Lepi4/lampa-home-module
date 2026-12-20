@@ -132,6 +132,7 @@ public static class HomeDb
         KpChromeBindings.EnsureSchema(c);
         Profiles.EnsureSchema(c);
         TeamPlayStore.EnsureSchema(c);
+        CatalogRegistry.EnsureSchema(c);
         conn = c;
         try {
             try { Migrate(c); } catch { }

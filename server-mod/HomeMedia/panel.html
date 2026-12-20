@@ -1776,6 +1776,19 @@
     }
     api('/home/admin/cub').then(function (r) { if (document.body.contains(cubBox)) drawCub(r.ok ? r.json : null); });
     api('/home/admin/availability').then(function (r) { if (document.body.contains(availBox)) drawAvail(r.ok ? r.json : null); });
+    var catDbBox = el('div', { style: 'margin-top:10px' });
+    availBox.parentNode && availBox.parentNode.appendChild(catDbBox);
+    function drawCatDb(d) {
+      catDbBox.textContent = '';
+      if (!d) return;
+      var feeds = (d.feeds || []).map(function (f) { return f.feed + ':' + f.items + (f.status === 'ready' ? '' : '(' + f.status + ')'); }).join(' · ');
+      catDbBox.appendChild(kv('БД каталогов (3ч)', el('span', { class: 'muted', text: 'карточек: ' + d.cards + ' · сигналов: ' + d.signals + ' · TV.TEAM: ' + d.tp_matched + (d.refreshing ? ' · обновляется…' : '') + (d.enriching ? ' · обогащается…' : '') })));
+      if (feeds) catDbBox.appendChild(el('div', { class: 'muted', style: 'font-size:12px;margin:2px 0 6px', text: feeds }));
+      catDbBox.appendChild(el('div', { class: 'row' }, el('button', { text: 'Обновить каталоги сейчас', onclick: function () {
+        api('/home/admin/catalog/refresh', { method: 'POST' }).then(function (r) { if (r.ok) { toast('Обновление каталогов запущено'); setTimeout(function () { api('/home/admin/catalog').then(function (r2) { if (document.body.contains(catDbBox) && r2.ok) drawCatDb(r2.json); }); }, 2000); } });
+      } })));
+    }
+    api('/home/admin/catalog').then(function (r) { if (document.body.contains(catDbBox)) drawCatDb(r.ok ? r.json : null); });
   }
 
   function renderRowOrder(box, profData) {

@@ -158,6 +158,7 @@ public class ModInit : IModuleLoaded
         if (!Profiles.IsTest) TvStore.StartEpgTimer();
         if (!Profiles.IsTest) LiftNoveltyRefresher.Start();
         if (!Profiles.IsTest) TeamPlayScanner.Start();
+        if (!Profiles.IsTest) CatalogRegistry.Start();
         _ = System.Threading.Tasks.Task.Run(() => ProfilePolicy.RunAgeQueue(System.Threading.CancellationToken.None));
         CoreInit.BaseModPathWhiteList.Add("/wrestling");
         CoreInit.BaseModPathWhiteList.Add("/kp");
@@ -180,5 +181,6 @@ public class ModInit : IModuleLoaded
         TcWatch.Stop();
         LiftNoveltyRefresher.Stop();
         TeamPlayScanner.Stop();
+        CatalogRegistry.Stop();
     }
 }

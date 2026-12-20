@@ -679,6 +679,32 @@ public class KinoPubCardsController : BaseController
         if(ProfileCatalogPages.Supports(mode))
         {
             if(page<1||page>500)return new ContentResult{Content="{\"error\":\"bad_page\"}",ContentType="application/json",StatusCode=400};
+            if(Profiles.Current?.Child!=true && CatalogRegistry.IsEnabled)
+            {
+                int months = 3; double minRate = 7.9;
+                if(mode=="top_new")
+                {
+                    try
+                    {
+                        string dv = Request.Query["dev"].FirstOrDefault();
+                        if(DeviceStore.ValidId(dv))
+                        {
+                            var dc = DeviceStore.Hello(dv, null, null) ?? new JObject();
+                            if(int.TryParse((string)dc["mc_topnew"], out int mo) && mo>=0 && mo<=120) months = mo;
+                            if(double.TryParse((string)dc["mc_toprate"], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double mr) && mr>=5 && mr<=9.5) minRate = mr;
+                        }
+                        if(int.TryParse(Request.Query["months"].FirstOrDefault(), out int mq) && mq>=0 && mq<=120) months = mq;
+                    } catch { }
+                }
+                int devCap = DeviceStore.EffectiveMaxHeight(Profiles.Current?.Device);
+                var dbPage = await CatalogRegistry.TryReadPageAsync(mode, page, months, minRate, devCap);
+                if(dbPage.handled)
+                {
+                    await CardQuality.Enrich(dbPage.results);
+                    ReleasePolicy.DropBlocked(dbPage.results);
+                    return Json(new{results=dbPage.results,page,total_pages=dbPage.pages,has_more=dbPage.more,retry_page=false});
+                }
+            }
             string poolKey=$"{Profiles.CurrentId}|{Profiles.Current?.PolicyRev ?? 0}|{sbx}|{mode}|{Prof()}|{Request.Query["dev"]}|{Request.Query["months"]}|{Request.Query["catalog_session"]}";
             try
             {

@@ -15,6 +15,14 @@ public static class TeamPlayScanner
     static Timer timer;
     static string lastMovieHash = "", lastSeriesHash = "";
     static int running;
+    static long hashesLoaded;
+
+    static void EnsureHashesLoaded()
+    {
+        if (Interlocked.Exchange(ref hashesLoaded, 1) != 0) return;
+        lastMovieHash = HomeDb.Get("tp_last_movie_hash") ?? "";
+        lastSeriesHash = HomeDb.Get("tp_last_series_hash") ?? "";
+    }
 
     public static void Start()
     {
@@ -50,6 +58,7 @@ public static class TeamPlayScanner
     {
         if (!TeamPlayRuntime.IsEnabled || TeamPlayStore.LoadAuth() == null)
             return Status();
+        EnsureHashesLoaded();
         var cur = Status();
         long now = HomeDb.Now();
         long backoff = (long?)cur["backoff_until"] ?? 0;
@@ -92,6 +101,7 @@ public static class TeamPlayScanner
                     doc = await TeamPlayClient.FetchCatalogPageAsync("movie", nextCursor.Value, 150, ct);
                 }
                 lastMovieHash = movieUrl;
+                HomeDb.Set("tp_last_movie_hash", lastMovieHash);
             }
             if (!string.IsNullOrEmpty(seriesUrl) && (force || seriesUrl != lastSeriesHash))
             {
@@ -115,7 +125,9 @@ public static class TeamPlayScanner
                     doc = await TeamPlayClient.FetchCatalogPageAsync("series", nextCursor.Value, 150, ct);
                 }
                 lastSeriesHash = seriesUrl;
+                HomeDb.Set("tp_last_series_hash", lastSeriesHash);
             }
+            Interlocked.Exchange(ref running, 0);
             SaveStatus(now, movies, series, 0, "", 0);
         }
         catch (Exception ex)
@@ -123,6 +135,7 @@ public static class TeamPlayScanner
             errors++;
             lastErr = ex.Message;
             long waitMs = errors <= 1 ? 15 * 60_000L : errors == 2 ? 60 * 60_000L : 4 * 60 * 60_000L;
+            Interlocked.Exchange(ref running, 0);
             SaveStatus(now, movies, series, errors, lastErr, now + waitMs);
         }
         finally

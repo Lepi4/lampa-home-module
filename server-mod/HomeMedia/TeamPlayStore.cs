@@ -293,20 +293,29 @@ public static class TeamPlayStore
         if (list.Count == 0) return outMap;
         HomeDb.With(c =>
         {
-            foreach (var (m, t) in list)
+            foreach (var grp in list.GroupBy(x => x.media))
             {
-                var rows = HomeDb.Query(c, @"SELECT slug,title,orig_title,year,variants_json,seasons_json,max_height,voices_json,voices_at,entitled,updated_at
-                    FROM tp_catalog WHERE media=@m AND tmdb=@t", ("@m", m), ("@t", t));
-                if (rows.Count == 0) continue;
-                var r = rows[0];
-                JArray seasons;
-                try { seasons = JArray.Parse((r[5] as string) ?? "[]"); } catch { seasons = new JArray(); }
-                string[] voices;
-                try { voices = JsonConvert.DeserializeObject<string[]>((r[7] as string) ?? "[]") ?? Array.Empty<string>(); } catch { voices = Array.Empty<string>(); }
-                outMap[$"{m}:{t}"] = new CatalogEntry(
-                    m, t, r[0] as string ?? "", r[1] as string ?? "", r[2] as string ?? "",
-                    Convert.ToInt32(r[3]), ParseVariants(r[4] as string), seasons, Convert.ToInt32(r[6]),
-                    voices, Convert.ToInt64(r[8]), Convert.ToInt64(r[9]) != 0, Convert.ToInt64(r[10]));
+                string m = grp.Key;
+                var ids = grp.Select(x => x.tmdb).Distinct().ToList();
+                for (int off = 0; off < ids.Count; off += 200)
+                {
+                    var chunk = ids.Skip(off).Take(200).ToList();
+                    string inSql = string.Join(",", chunk);
+                    var rows = HomeDb.Query(c, $@"SELECT tmdb,slug,title,orig_title,year,variants_json,seasons_json,max_height,voices_json,voices_at,entitled,updated_at
+                        FROM tp_catalog WHERE media=@m AND tmdb IN ({inSql})", ("@m", m));
+                    foreach (var r in rows)
+                    {
+                        long t = Convert.ToInt64(r[0]);
+                        JArray seasons;
+                        try { seasons = JArray.Parse((r[6] as string) ?? "[]"); } catch { seasons = new JArray(); }
+                        string[] voices;
+                        try { voices = JsonConvert.DeserializeObject<string[]>((r[8] as string) ?? "[]") ?? Array.Empty<string>(); } catch { voices = Array.Empty<string>(); }
+                        outMap[$"{m}:{t}"] = new CatalogEntry(
+                            m, t, r[1] as string ?? "", r[2] as string ?? "", r[3] as string ?? "",
+                            Convert.ToInt32(r[4]), ParseVariants(r[5] as string), seasons, Convert.ToInt32(r[7]),
+                            voices, Convert.ToInt64(r[9]), Convert.ToInt64(r[10]) != 0, Convert.ToInt64(r[11]));
+                    }
+                }
             }
         });
         return outMap;
@@ -364,6 +373,14 @@ public static class TeamPlayStore
             ("@year", year), ("@vj", (variants ?? new JArray()).ToString(Formatting.None)),
             ("@sj", (seasons ?? new JArray()).ToString(Formatting.None)),
             ("@mh", maxH), ("@ent", entitled ? 1 : 0), ("@ch", catalogHash ?? ""), ("@now", HomeDb.Now())));
+        int mask = 0;
+        if (variants != null)
+            foreach (var v in variants.Children<JObject>())
+                mask |= CatalogRegistry.HeightMask((int?)v["height"] ?? ParseHeight((string)v["resolution"] ?? (string)v["label"]));
+        if (media == "tv" && mask == 0) mask = CatalogRegistry.HeightMask(1080);
+        bool hasResolved = (media == "movie" && variants != null && variants.Count > 0) || (media == "tv" && seasons != null && seasons.Count > 0);
+        if (!entitled || hasResolved)
+            CatalogRegistry.UpsertTeamPlaySignal(media, tmdb, entitled ? 1 : 0, mask, entitled);
     }
 
     public static void UpdateVoices(string media, long tmdb, IEnumerable<string> voices)

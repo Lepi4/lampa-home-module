@@ -206,6 +206,11 @@
       var m = cardMedia(cd);
       var id = parseInt(cd.id, 10);
       var k = m + ':' + id;
+      if (cd.tt_has === true) {
+        ttBadge(el, parseInt(cd.kp_new_tt, 10) || 0);
+        continue;
+      }
+      if (cd.tt_has === false) continue;
       var c = ttCache[k];
       var ttl = c && c.has ? 6 * 3600000 : 120000;
       if (c && now - c.at < ttl) {

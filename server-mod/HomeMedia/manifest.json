@@ -69,6 +69,7 @@
     "TeamPlayStore.cs",
     "TeamPlayClient.cs",
     "TeamPlayScanner.cs",
-    "TeamPlayController.cs"
+    "TeamPlayController.cs",
+    "CatalogRegistry.cs"
   ]
 }

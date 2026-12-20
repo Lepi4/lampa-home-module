@@ -70,6 +70,7 @@ public static class ProfileCatalogPages
             async Task PublishCandidates(){
                 var verified=(JArray)pool.Candidates.DeepClone();
                 await verify(verified).WaitAsync(budget.Token);
+                // Clear only AFTER verify succeeds so a timeout/cancel never drops candidates already marked in Seen.
                 foreach(var card in verified.Children<JObject>())pool.Pending.Enqueue(card);
                 pool.Candidates=new JArray();
             }

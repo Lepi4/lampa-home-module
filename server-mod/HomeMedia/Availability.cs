@@ -395,7 +395,7 @@ public static class Availability
 
             long known = (long?)c["kp_id"] ?? KpMap.CachedKp(media, id);
             if (known > 0) { kp = kpAvailable; c["kp_id"] = known; }
-            if (!jacred)
+            if (!jacred && remote)
             {
                 if (!await JacredAlive()) unknown = true;
                 else
@@ -408,6 +408,11 @@ public static class Availability
                     }
                     catch { unknown = true; }
                 }
+            }
+            else if (!jacred && !remote)
+            {
+                // Strictly local on foreground scroll path: never block page pagination on JacRed HTTP.
+                unknown = true;
             }
             if (remote && allowKp && !kp)
             {
