@@ -174,6 +174,20 @@ public static class CatalogRegistry
         catch { }
     }
 
+    public static void UpsertTorrentSignal(string media, long tmdb, bool hasRu)
+    {
+        if ((media != "movie" && media != "tv") || tmdb <= 0) return;
+        long now = HomeDb.Now();
+        try
+        {
+            HomeDb.With(c => HomeDb.Exec(c, @"INSERT INTO catalog_signals(media,tmdb,tor_has_ru,tor_checked_at,updated_at)
+                VALUES(@m,@t,@ok,@now,@now)
+                ON CONFLICT(media,tmdb) DO UPDATE SET tor_has_ru=excluded.tor_has_ru, tor_checked_at=excluded.tor_checked_at, updated_at=excluded.updated_at",
+                ("@m", media), ("@t", tmdb), ("@ok", hasRu ? 1 : 0), ("@now", now)));
+        }
+        catch { }
+    }
+
     public static void UpsertTeamPlaySignal(string media, long tmdb, int status, int heightMask, bool hasRu = true)
     {
         if ((media != "movie" && media != "tv") || tmdb <= 0) return;
@@ -380,7 +394,8 @@ public static class CatalogRegistry
             var todo = HomeDb.With(c =>
             {
                 var list = new List<(string m, long t)>();
-                var sRows = HomeDb.Query(c, "SELECT media, tmdb FROM tp_catalog WHERE media='tv' AND entitled=1 AND seasons_json='[]' ORDER BY updated_at DESC LIMIT 8");
+                long scStale = now - 24L * 3600_000;
+                var sRows = HomeDb.Query(c, "SELECT media, tmdb FROM tp_catalog WHERE media='tv' AND entitled=1 AND seasons_json='[]' AND seasons_checked_at < @sc ORDER BY seasons_checked_at ASC, updated_at DESC LIMIT 8", ("@sc", scStale));
                 foreach (var r in sRows) list.Add((r[0] as string, Convert.ToInt64(r[1])));
                 var fRows = HomeDb.Query(c, @"SELECT fi.media, fi.tmdb FROM catalog_feed_items fi
                     LEFT JOIN catalog_signals cs ON cs.media=fi.media AND cs.tmdb=fi.tmdb
@@ -402,9 +417,10 @@ public static class CatalogRegistry
                     if (m == "tv")
                     {
                         var d = await TeamPlayClient.FetchSeriesDetailsAsync(tid);
+                        TeamPlayStore.TouchSeasonsChecked("tv", tid);
                         if (d != null)
                         {
-                            var seasons = d["seasons"] as JArray ?? new JArray();
+                            var seasons = TeamPlayStore.CompactSeasons(d["seasons"] as JArray ?? new JArray());
                             TeamPlayStore.UpsertCatalog("tv", tid, $"tmdb-{tid}", (string)d["title"] ?? "", (string)d["original_title"] ?? "", (int?)d["year"] ?? 0, new JArray(), seasons);
                             UpsertTeamPlaySignal("tv", tid, seasons.Count > 0 ? 1 : 0, HeightMask(1080), true);
                         }
@@ -452,21 +468,35 @@ public static class CatalogRegistry
 
     public static void PruneOldCards(int maxCards)
     {
-        long cutoff = HomeDb.Now() - 30L * 86400_000L;
+        long now = HomeDb.Now();
+        long cutoff = now - 30L * 86400_000L;
+        long freshGuard = now - 86400_000L;
         try
         {
             HomeDb.With(c =>
             {
-                int total = Convert.ToInt32(HomeDb.Query(c, "SELECT COUNT(*) FROM catalog_cards")[0][0]);
-                if (total <= maxCards) return;
-                int excess = total - maxCards;
+                // Always prune stale unreferenced cards (>30d)
                 HomeDb.Exec(c, @"DELETE FROM catalog_cards WHERE (media, tmdb) IN (
                     SELECT cc.media, cc.tmdb FROM catalog_cards cc
                     LEFT JOIN catalog_feed_items fi ON fi.media=cc.media AND fi.tmdb=cc.tmdb
-                    WHERE fi.tmdb IS NULL AND cc.last_seen_at < @cut
-                    ORDER BY cc.last_seen_at ASC LIMIT @lim)", ("@cut", cutoff), ("@lim", excess));
+                    WHERE fi.tmdb IS NULL AND cc.last_seen_at < @cut)", ("@cut", cutoff));
+                // Enforce hard cap (protecting anything seen in last 24h between tx)
+                int total = Convert.ToInt32(HomeDb.Query(c, "SELECT COUNT(*) FROM catalog_cards")[0][0]);
+                if (total > maxCards)
+                {
+                    int excess = total - maxCards;
+                    HomeDb.Exec(c, @"DELETE FROM catalog_cards WHERE (media, tmdb) IN (
+                        SELECT cc.media, cc.tmdb FROM catalog_cards cc
+                        LEFT JOIN catalog_feed_items fi ON fi.media=cc.media AND fi.tmdb=cc.tmdb
+                        WHERE fi.tmdb IS NULL AND cc.last_seen_at < @fg
+                        ORDER BY cc.last_seen_at ASC LIMIT @lim)", ("@fg", freshGuard), ("@lim", excess));
+                }
+                // Always clean orphan signals + stale tp_movies_raw (>14d) + WAL maintenance
                 HomeDb.Exec(c, "DELETE FROM catalog_signals WHERE NOT EXISTS (SELECT 1 FROM catalog_cards cc WHERE cc.media=catalog_signals.media AND cc.tmdb=catalog_signals.tmdb)");
-                HomeDb.Exec(c, "PRAGMA optimize;");
+                HomeDb.Exec(c, "DELETE FROM tp_movies_raw WHERE updated_at < @rcut", ("@rcut", now - 14L * 86400_000L));
+                try { HomeDb.Exec(c, "PRAGMA wal_checkpoint(PASSIVE);"); } catch { }
+                try { HomeDb.Exec(c, "PRAGMA incremental_vacuum(200);"); } catch { }
+                try { HomeDb.Exec(c, "PRAGMA optimize;"); } catch { }
             });
         }
         catch { }
@@ -501,7 +531,7 @@ public static class CatalogRegistry
             if (mode == "top_new")
             {
                 string minDate = DateTime.UtcNow.AddMonths(-Math.Max(1, months)).ToString("yyyy-MM-dd");
-                return HomeDb.Query(c, @"SELECT cc.media, cc.tmdb, cc.card_json, cs.tp_status, cs.tp_height_mask, cs.kp_id, cs.lf_item, cs.tor_has_ru, cs.an_has
+                return HomeDb.Query(c, @"SELECT cc.media, cc.tmdb, cc.card_json, cs.tp_status, cs.tp_height_mask, cs.kp_id, cs.lf_item, cs.tor_has_ru, cs.an_has, cs.tor_checked_at
                     FROM catalog_cards cc
                     LEFT JOIN catalog_signals cs ON cs.media=cc.media AND cs.tmdb=cc.tmdb
                     WHERE cc.release_date >= @md AND cc.vote_average >= @mr
@@ -509,7 +539,7 @@ public static class CatalogRegistry
                     LIMIT 500",
                     ("@md", minDate), ("@mr", minRate));
             }
-            return HomeDb.Query(c, @"SELECT cc.media, cc.tmdb, cc.card_json, cs.tp_status, cs.tp_height_mask, cs.kp_id, cs.lf_item, cs.tor_has_ru, cs.an_has
+            return HomeDb.Query(c, @"SELECT cc.media, cc.tmdb, cc.card_json, cs.tp_status, cs.tp_height_mask, cs.kp_id, cs.lf_item, cs.tor_has_ru, cs.an_has, cs.tor_checked_at
                 FROM catalog_feed_items fi
                 JOIN catalog_cards cc ON cc.media=fi.media AND cc.tmdb=fi.tmdb
                 LEFT JOIN catalog_signals cs ON cs.media=fi.media AND cs.tmdb=fi.tmdb
@@ -545,6 +575,12 @@ public static class CatalogRegistry
             bool anOk = (r[8] != null && r[8] is not DBNull && Convert.ToInt32(r[8]) == 1);
 
             bool? avOk = Availability.CachedOk(m, tid, profileId);
+            if (avOk == null && r[7] != null && r[7] is not DBNull)
+            {
+                long torAt = (r[9] != null && r[9] is not DBNull) ? Convert.ToInt64(r[9]) : 0;
+                if (HomeDb.Now() - torAt < 24L * 3600_000)
+                    avOk = Convert.ToInt32(r[7]) == 1;
+            }
             if (avOk == null && enqueued < 25)
             {
                 Availability.EnqueueBackground(card, m, prof, profileId);

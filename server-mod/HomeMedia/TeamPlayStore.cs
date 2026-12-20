@@ -84,6 +84,7 @@ public static class TeamPlayStore
             voices_at INTEGER NOT NULL DEFAULT 0,
             entitled INTEGER NOT NULL DEFAULT 1,
             catalog_hash TEXT NOT NULL DEFAULT '',
+            seasons_checked_at INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (media, tmdb)
         );
@@ -97,7 +98,39 @@ public static class TeamPlayStore
             details_url TEXT NOT NULL DEFAULT '',
             updated_at INTEGER NOT NULL
         );");
+        try { HomeDb.Exec(c, "ALTER TABLE tp_catalog ADD COLUMN seasons_checked_at INTEGER NOT NULL DEFAULT 0"); } catch { }
     }
+
+    public static JArray CompactSeasons(JArray raw)
+    {
+        var outArr = new JArray();
+        if (raw == null || raw.Count == 0) return outArr;
+        foreach (var sObj in raw.Children<JObject>())
+        {
+            int sn = (int?)sObj["season"] ?? (int?)sObj["s"] ?? 0;
+            if (sn <= 0) continue;
+            var epsOut = new JArray();
+            foreach (var ep in (sObj["episodes"] as JArray ?? new JArray()).Children<JObject>())
+            {
+                int en = (int?)ep["episode"] ?? (int?)ep["e"] ?? 0;
+                string aid = (string)ep["asset_id"] ?? "";
+                if (en <= 0 || aid.Length == 0) continue;
+                string t = (string)ep["title"] ?? "";
+                if (t.Length > 80) t = t.Substring(0, 80);
+                var eo = new JObject { ["e"] = en, ["asset_id"] = aid };
+                if (t.Length > 0) eo["title"] = t;
+                int dur = (int?)ep["duration_sec"] ?? 0;
+                if (dur > 0) eo["duration_sec"] = dur;
+                epsOut.Add(eo);
+            }
+            if (epsOut.Count > 0)
+                outArr.Add(new JObject { ["s"] = sn, ["episodes"] = epsOut });
+        }
+        return outArr;
+    }
+
+    public static void TouchSeasonsChecked(string media, long tmdb)
+        => HomeDb.With(c => HomeDb.Exec(c, "UPDATE tp_catalog SET seasons_checked_at=@now WHERE media=@m AND tmdb=@t", ("@now", HomeDb.Now()), ("@m", media), ("@t", tmdb)));
 
     static byte[] SecretKey()
     {
@@ -348,6 +381,7 @@ public static class TeamPlayStore
 
     public static void UpsertCatalog(string media, long tmdb, string slug, string title, string origTitle, int year, JArray variants, JArray seasons, string catalogHash = "", bool entitled = true)
     {
+        seasons = media == "tv" ? CompactSeasons(seasons) : new JArray();
         int maxH = 0;
         if (variants != null)
             foreach (var v in variants.Children<JObject>())

@@ -1790,8 +1790,13 @@
     return 'Без темы (классика)';
   }
   var themeScriptLoaded = false;
+  function normTheme(id) {
+    var s = String(id || '').trim().toLowerCase();
+    for (var i = 0; i < THEME_LIST.length; i++) if (THEME_LIST[i][0] === s) return s;
+    return 'off';
+  }
   function applyTheme() {
-    var t = (state.dev || {}).theme || 'off';
+    var t = normTheme((state.dev || {}).theme || 'off');
     try { localStorage.setItem('home_theme_v1', t); } catch (e) {}
     if (window.HomeThemes) { window.HomeThemes.apply(t, false); return; }
     if (t === 'off' || themeScriptLoaded || !state.server) return;
@@ -1799,7 +1804,7 @@
     var s = document.createElement('script');
     s.src = state.server + '/themes.js';
     s.async = true;
-    s.onload = function () { if (window.HomeThemes) window.HomeThemes.apply((state.dev || {}).theme || 'off', false); };
+    s.onload = function () { if (window.HomeThemes) window.HomeThemes.apply(normTheme((state.dev || {}).theme || 'off'), false); };
     s.onerror = function () { themeScriptLoaded = false; };
     document.head.appendChild(s);
   }

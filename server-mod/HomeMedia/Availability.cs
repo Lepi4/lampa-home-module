@@ -224,7 +224,17 @@ public static class Availability
                 wrote = true;
             }
         }
-        if (wrote) Save();
+        if (wrote)
+        {
+            Save();
+            try
+            {
+                var parts = key.Split(':');
+                if (parts.Length >= 2 && long.TryParse(parts[1], out long tid))
+                    CatalogRegistry.UpsertTorrentSignal(media, tid, show);
+            }
+            catch { }
+        }
     }
 
     public static object Stats()
