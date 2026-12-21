@@ -424,8 +424,9 @@ class MainActivity : BaseActivity(),
             try {
                 if (appUrl.isNotBlank()) {
                     val bootUrl = appUrl
+                    val appCtx = applicationContext
                     CoroutineScope(Dispatchers.IO).launch {
-                        try { ProfileRuntime.bootstrap(this@MainActivity, bootUrl) } catch (_: Exception) {}
+                        try { ProfileRuntime.bootstrap(appCtx, bootUrl) } catch (_: Exception) {}
                     }
                 }
                 mcHost = Class.forName("top.rootu.lampa.shell.ShellHost").getConstructor(MainActivity::class.java).newInstance(this) as McHostApi
@@ -629,8 +630,16 @@ class MainActivity : BaseActivity(),
         super.onPause()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        mcHost?.trimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+            try { if (browserInitComplete && !backgroundAudio) browser?.clearCache(false) } catch (_: Exception) {}
+        }
+    }
+
     override fun onDestroy() {
-        viMuHandler.removeCallbacks(viMuSampler)
+        viMuHandler.removeCallbacksAndMessages(null)
         Log.w(TAG, "onDestroy: finishing=$isFinishing config=$isChangingConfigurations", Throwable("onDestroy"))
         try { mcHost?.destroy() } catch (_: Exception) {}
         mcDocumentJob?.cancel()

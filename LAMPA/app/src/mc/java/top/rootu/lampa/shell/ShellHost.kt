@@ -547,6 +547,7 @@ class ShellHost(private val a: MainActivity) : McHostApi {
 
     override fun onResume(awaySec: Long?) {
         appUpdater.resume()
+        try { web.onResume() } catch (_: Exception) {}
         try { web.resumeTimers() } catch (_: Exception) {}
         ui.removeCallbacks(watchdog); ui.postDelayed(watchdog, 20_000)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !networkRegistered) {
@@ -557,6 +558,7 @@ class ShellHost(private val a: MainActivity) : McHostApi {
 
     override fun onPause() {
         appUpdater.pause()
+        try { web.onPause() } catch (_: Exception) {}
         try { DLog.flush() } catch (_: Exception) {}
         cancelReconnect()
         if (networkRegistered) {
@@ -564,6 +566,15 @@ class ShellHost(private val a: MainActivity) : McHostApi {
             networkRegistered = false
         }
         ui.removeCallbacks(watchdog)
+    }
+
+    override fun trimMemory(level: Int) {
+        iconCache.evictAll()
+        iconWebpCache.evictAll()
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || !shown) {
+            try { web.onPause() } catch (_: Exception) {}
+            js("window.__mc && window.__mc.trim && window.__mc.trim()")
+        }
     }
 
     override fun onResult(requestCode: Int, resultCode: Int, data: Intent?) {

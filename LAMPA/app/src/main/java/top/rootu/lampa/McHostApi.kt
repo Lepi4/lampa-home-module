@@ -17,6 +17,7 @@ interface McHostApi {
     fun onResume(awaySec: Long?)
     fun noteWake(awaySec: Long) {}
     fun onPause()
+    fun trimMemory(level: Int) {}
     fun onResult(requestCode: Int, resultCode: Int, data: Intent?)
     fun back()
     fun dispatchKey(event: KeyEvent): Boolean
