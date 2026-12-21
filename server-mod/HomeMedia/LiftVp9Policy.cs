@@ -70,11 +70,17 @@ public static class LiftVp9Policy
     public const int FixedHeight = 1080;
 
     public static int NormalizeMaxHeight(int maxHeight)
+        => NormalizeMaxHeight(maxHeight, TorrentQuality.MinQualityHeight());
+
+    public static int NormalizeMaxHeight(int maxHeight, int minHeight)
     {
-        if (maxHeight <= 0 || maxHeight >= 2160) return 2160;
-        if (maxHeight <= 720) return 720;
-        if (maxHeight <= 1080) return 1080;
-        return 2160;
+        int cap;
+        if (maxHeight <= 0 || maxHeight >= 2160) cap = 2160;
+        else if (maxHeight <= 720) cap = 720;
+        else if (maxHeight <= 1080) cap = 1080;
+        else cap = 2160;
+        if (minHeight > 0 && cap < minHeight) return 0;
+        return cap;
     }
 
     public static int QualityClass(int width, int height)
@@ -112,10 +118,12 @@ public static class LiftVp9Policy
     public static JObject Describe(JObject item, string xml)
         => Describe(item, xml, FixedHeight, null);
 
-    public static JObject Describe(JObject item, string xml, int maxHeight, string originalLanguage = null)
+    public static JObject Describe(JObject item, string xml, int maxHeight, string originalLanguage = null, int minHeight = -1)
     {
         var uri = Manifest(item);
-        int cap = NormalizeMaxHeight(maxHeight);
+        int minH = minHeight < 0 ? TorrentQuality.MinQualityHeight() : minHeight;
+        int cap = NormalizeMaxHeight(maxHeight, minH);
+        if (cap <= 0) throw new InvalidDataException("no_stream_matching_quality");
         var settings = new XmlReaderSettings
         {
             DtdProcessing = DtdProcessing.Prohibit,
@@ -155,7 +163,7 @@ public static class LiftVp9Policy
                     || width <= 0 || height <= 0) continue;
                 int qClass = QualityClass(width, height);
                 if (qClass > rawMaxHeight) rawMaxHeight = qClass;
-                if (qClass < 720 || qClass > cap) continue;
+                if (qClass < minH || qClass > cap) continue;
                 videos.Add(new JObject
                 {
                     ["id"] = (string)r.Attribute("id"),
@@ -174,7 +182,7 @@ public static class LiftVp9Policy
             .ThenBy(v => (string)v["id"], StringComparer.Ordinal)
             .ToList();
         if (ordered.Count == 0)
-            throw new InvalidDataException(cap >= 1080 ? "lift_1080_unavailable" : "lift_vp9_unavailable");
+            throw new InvalidDataException(minH > 0 ? "no_stream_matching_quality" : (cap >= 1080 ? "lift_1080_unavailable" : "lift_vp9_unavailable"));
 
         int bestClass = (int)ordered[0]["quality_class"];
         string bestId = (string)ordered[0]["id"];
@@ -236,10 +244,12 @@ public static class LiftVp9Policy
         return d;
     }
 
-    public static JObject DescribeHls(JObject item, string m3u8, int maxHeight = 2160, string originalLanguage = null)
+    public static JObject DescribeHls(JObject item, string m3u8, int maxHeight = 2160, string originalLanguage = null, int minHeight = -1)
     {
         var uri = HlsManifest(item);
-        int cap = NormalizeMaxHeight(maxHeight);
+        int minH = minHeight < 0 ? TorrentQuality.MinQualityHeight() : minHeight;
+        int cap = NormalizeMaxHeight(maxHeight, minH);
+        if (cap <= 0) throw new InvalidDataException("no_stream_matching_quality");
         var variants = new List<JObject>();
         var hlsAudios = new List<(string hlsName, string lang)>();
         int rawMaxHeight = 0;
@@ -267,9 +277,9 @@ public static class LiftVp9Policy
                     var parts = res.Split('x', 'X');
                     if (parts.Length == 2) { int.TryParse(parts[0], out w); int.TryParse(parts[1], out h); }
                 }
-                int qClass = (w > 0 && h > 0) ? QualityClass(w, h) : 720;
+                int qClass = (w > 0 && h > 0) ? QualityClass(w, h) : 0;
                 if (qClass > rawMaxHeight) rawMaxHeight = qClass;
-                if (qClass > cap) continue;
+                if (qClass < minH || qClass > cap) continue;
                 attrs.TryGetValue("BANDWIDTH", out var bwStr);
                 long.TryParse(bwStr, out long bw);
                 attrs.TryGetValue("CODECS", out var codecs);
@@ -284,7 +294,7 @@ public static class LiftVp9Policy
             }
         }
 
-        if (variants.Count == 0) throw new InvalidDataException("lift_hls_no_variants");
+        if (variants.Count == 0) throw new InvalidDataException(minH > 0 ? "no_stream_matching_quality" : "lift_hls_no_variants");
         int bestClass = variants.Max(v => (int)v["quality_class"]);
 
         var rawVoices = new List<JObject>();
@@ -341,6 +351,7 @@ public static class LiftStreamPolicy
         int maxHeight, string originalLanguage, bool vp9Hw, CancellationToken ct)
     {
         int cap = LiftVp9Policy.NormalizeMaxHeight(maxHeight);
+        if (cap <= 0) throw new InvalidDataException("no_stream_matching_quality");
         string dashUrl = entry?["streams"]?["dash_vp9"]?.Type == JTokenType.String ? (string)entry["streams"]["dash_vp9"] : null;
         string hlsUrl = entry?["streams"]?["hls"]?.Type == JTokenType.String ? (string)entry["streams"]["hls"] : null;
 
@@ -352,7 +363,7 @@ public static class LiftStreamPolicy
                 string xml = await client.Mpd(dashUrl, ct, videoDomains);
                 return LiftVp9Policy.Describe(entry, xml, cap, originalLanguage);
             }
-            catch (InvalidDataException ex) when (ex.Message is "lift_1080_unavailable" or "lift_vp9_unavailable" && !string.IsNullOrEmpty(hlsUrl))
+            catch (InvalidDataException ex) when (ex.Message is "lift_1080_unavailable" or "lift_vp9_unavailable" or "no_stream_matching_quality" && !string.IsNullOrEmpty(hlsUrl))
             {
                 // Fall back to HLS only when VP9 lacks a suitable representation, never on security errors.
             }

@@ -116,7 +116,13 @@
   var AFR_KEY = 'tv_afr_v1';
   // профиль устройства: максимальное качество фильмов и сериалов (высота кадра), 0 — без ограничения
   var MAXH_KEY = 'home_maxh_v1';
-  var SAVER_KEY = 'home_saver_v1', WALL_KEY = 'home_wall_v1', THEME_KEY = 'home_theme_v1';
+  var SAVER_KEY = 'home_saver_v1', WALL_KEY = 'home_wall_v1', THEME_KEY = 'home_theme_v1', THEME_FX_KEY = 'home_theme_fx_v1';
+  function getThemeFx() {
+    try {
+      var v = localStorage.getItem(THEME_FX_KEY) || 'auto';
+      return window.HomeThemes && window.HomeThemes.normalizeFx ? window.HomeThemes.normalizeFx(v) : v;
+    } catch (e) { return 'auto'; }
+  }
   function getTheme() {
     try {
       var v = localStorage.getItem(THEME_KEY) || 'off';
@@ -135,7 +141,7 @@
   function getWall() { try { return localStorage.getItem(WALL_KEY) || ''; } catch (e) { return ''; } }
   // заставка Lampa выключена по умолчанию; обои — картинка с сервера вместо фона карточек
   function applyLook() {
-    try { if (window.HomeThemes) window.HomeThemes.apply(getTheme(), false); } catch (e) {}
+    try { if (window.HomeThemes) window.HomeThemes.apply(getTheme(), false, getThemeFx()); } catch (e) {}
     try { if (window.Lampa && Lampa.Storage) Lampa.Storage.set('screensaver', getSaver() ? 'true' : 'false'); } catch (e) {}
     try { if (!getSaver() && Lampa.Screensaver && Lampa.Screensaver.disable) Lampa.Screensaver.disable(); } catch (e) {}
     try {
@@ -1704,7 +1710,7 @@
   (function devsync() {
     if (window.plugin_devsync_ready) return;
     window.plugin_devsync_ready = true;
-    var MAP = { maxh: MAXH_KEY, saver: SAVER_KEY, wall: WALL_KEY, theme: THEME_KEY, hidel: HIDEL_KEY, auto: AUTO_KEY, engine: ENG_KEY, buf: BUF_KEY, font: FONT_KEY, alpha: ALPHA_KEY, afr: AFR_KEY, vodbuf: 'home_vodbuf_v1' };
+    var MAP = { maxh: MAXH_KEY, saver: SAVER_KEY, wall: WALL_KEY, theme: THEME_KEY, themefx: THEME_FX_KEY, hidel: HIDEL_KEY, auto: AUTO_KEY, engine: ENG_KEY, buf: BUF_KEY, font: FONT_KEY, alpha: ALPHA_KEY, afr: AFR_KEY, vodbuf: 'home_vodbuf_v1' };
     var REV = {};
     Object.keys(MAP).forEach(function (k) { REV[MAP[k]] = k; });
     var KP_PREF = 'kp_pref_v1';     // настройки плагина Кинопаба (JSON); из них устройство отдаёт серверу только выбранный профиль (kpprof)

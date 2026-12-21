@@ -215,6 +215,9 @@
     var idParam = lid > 0 ? '&item=' + lid : '&tmdb=' + encodeURIComponent(card.id);
     request(c, '/home/lift/item?media=' + encodeURIComponent(media) + idParam + (mh > 0 ? '&max_height=' + mh : ''), null, function (d) {
       var admin = c.owner.profile.is_admin && !c.owner.profile.is_child;
+      if (d.reason === 'no_stream_matching_quality') {
+        return finish(c, false, 'Lift: нет видео в качестве 1080p+');
+      }
       if (!d.matched) {
         if (!admin) return finish(c, false, 'Lift: видео не найдено');
         return bindTitle(c, d.candidates, function () { open(card, media, rec, ok, fail); });

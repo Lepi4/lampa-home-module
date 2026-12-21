@@ -243,30 +243,52 @@ public static class TeamPlayStore
         });
     }
 
-    static readonly Regex rResNum = new(@"(\d{3,4})p?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex rResDims = new(@"(\d{3,4})\s*[x×]\s*(\d{3,4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex rResNum = new(@"(\d{3,4})p\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex rResNumLoose = new(@"\b(2160|1440|1080|720|576|480|360)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex rFhdLbl = new(@"\b(full\s*hd|fhd)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex r4kLbl = new(@"2160|4[kк]|uhd|3840", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public static int ParseHeight(string resolution)
     {
         if (string.IsNullOrWhiteSpace(resolution)) return 0;
         if (r4kLbl.IsMatch(resolution)) return 2160;
+        var md = rResDims.Match(resolution);
+        if (md.Success && int.TryParse(md.Groups[1].Value, out int w) && int.TryParse(md.Groups[2].Value, out int h))
+        {
+            if (w >= 3800 || h >= 2000) return 2160;
+            if (w >= 2400 || h >= 1300) return 1440;
+            if (w >= 1900 || h >= 1000) return 1080;
+            if (w >= 1260 || h >= 700) return 720;
+            return h > 0 ? h : 0;
+        }
         var m = rResNum.Match(resolution);
-        return m.Success && int.TryParse(m.Groups[1].Value, out int h) ? h : 0;
+        if (m.Success && int.TryParse(m.Groups[1].Value, out int hp)) return hp;
+        if (rFhdLbl.IsMatch(resolution)) return 1080;
+        var ml = rResNumLoose.Match(resolution);
+        return ml.Success && int.TryParse(ml.Groups[1].Value, out int hl) ? hl : 0;
     }
 
-    public static TpVariant SelectVariant(IEnumerable<TpVariant> variants, int effectiveCap)
+    public static TpVariant SelectVariant(IEnumerable<TpVariant> variants, int effectiveCap, int minHeight = -1)
     {
         if (variants == null) return null;
+        int minH = minHeight < 0 ? TorrentQuality.MinQualityHeight() : minHeight;
         int cap = effectiveCap <= 0 || effectiveCap >= 2160 ? 2160 : effectiveCap;
         var list = variants.Where(v => v != null && !string.IsNullOrEmpty(v.AssetId)).OrderBy(v => v.OrderIdx).ToList();
-        var eligible = list.Where(v => v.Height > 0 ? v.Height <= cap : !r4kLbl.IsMatch(v.Label ?? "")).ToList();
+        var eligible = list.Where(v =>
+        {
+            int h = v.Height > 0 ? v.Height : ParseHeight(v.Label ?? "");
+            if (h <= 0) return minH <= 0 && !r4kLbl.IsMatch(v.Label ?? "");
+            if (minH > 0 && h < minH) return false;
+            return h <= cap;
+        }).ToList();
         if (eligible.Count == 0) return null;
         // Prefer variants that advertise Russian audio ("rus" / "ru") when available
         var ru = eligible.Where(v => v.AudioLanguages == null || v.AudioLanguages.Length == 0 || v.AudioLanguages.Any(l => l.StartsWith("ru", StringComparison.OrdinalIgnoreCase))).ToList();
         var pool = ru.Count > 0 ? ru : eligible;
-        int maxH = pool.Max(v => v.Height);
+        int maxH = pool.Max(v => v.Height > 0 ? v.Height : ParseHeight(v.Label ?? ""));
         // Tie-breaker: pick the FIRST variant in catalog order
-        return pool.FirstOrDefault(v => v.Height == maxH);
+        return pool.FirstOrDefault(v => (v.Height > 0 ? v.Height : ParseHeight(v.Label ?? "")) == maxH);
     }
 
     public static List<TpVariant> ParseVariants(string json)

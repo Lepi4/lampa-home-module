@@ -24,8 +24,8 @@ for(const [name,file] of [['APK','LAMPA/app/src/main/assets/profile-start.js'],[
  test(name+': first Lift request has exactly one owner session header',()=>{
   const f=fixture(path.join(root,file));f.start();assert.equal(f.requests[0].x.headers['x-home-session'],f.owner.token);
  });
- test(name+': every step through fresh resolve uses one session header',()=>{
-  const f=fixture(path.join(root,file));f.start();f.reply('/home/lift/item?media=movie&tmdb=42',{matched:true,item:99,seasons:[]});f.reply('/home/lift/resolve',f.descriptor);f.reply('/home/lift/position-context',{compatible:true});f.reply('/home/lift/resolve',f.descriptor);
-  assert.equal(f.requests.length,4);f.requests.forEach(r=>assert.equal(r.x.headers['x-home-session'],f.owner.token));assert.equal(f.launched,1);assert.equal(f.errors.length,0);
+ test(name+': every step through compatible auto-resume uses one session header (no redundant resolve)',()=>{
+  const f=fixture(path.join(root,file));f.start();f.reply('/home/lift/item?media=movie&tmdb=42',{matched:true,item:99,seasons:[]});f.reply('/home/lift/resolve',f.descriptor);f.reply('/home/lift/position-context',{compatible:true});
+  assert.equal(f.requests.length,3);f.requests.forEach(r=>assert.equal(r.x.headers['x-home-session'],f.owner.token));assert.equal(f.launched,1);assert.equal(f.errors.length,0);
  });
 }

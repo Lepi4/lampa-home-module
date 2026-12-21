@@ -26,7 +26,7 @@
     var out = {
       url: r.video, title: r.title, card: ctx.card, hs: resume, timeline: tl, playlist: [item],
       home_player: true, home_base: ctx.base, home_source: 'lift', home_mime: r.mime,
-      max_height: qh, home_clock_ms: r.now, headers: r.headers || {},
+      max_height: qh, home_clock_ms: r.now, _resolved_at: Date.now(), headers: r.headers || {},
       lift_protocol: r.protocol, lift_voice_name: voice.name,
       lift_binding_revision: r.binding_revision,
       lift_audio_map: JSON.stringify(r.voices),

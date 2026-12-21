@@ -271,8 +271,8 @@ public class KpSearchController : BaseController
             else if (key.Equals("query", StringComparison.OrdinalIgnoreCase) || key.Equals("title", StringComparison.OrdinalIgnoreCase) || key.Equals("title_original", StringComparison.OrdinalIgnoreCase))
                 nameContext.Append(' ').Append(val);
         }
-        if (cap > 0)
-            order = order.Where(k => TorrentQuality.AllowedForCap(merged[k], cap)).ToList();
+        int minH = TorrentQuality.MinQualityHeight();
+        order = order.Where(k => TorrentQuality.AllowedForCap(merged[k], cap, minH, strictUnknown: false)).ToList();
         // Lampa: сериал приходит как is_serial=2, фильм как 1, ручной поиск как 0. Чужой год убираем у фильма.
         if (movieYear > 0 && serial != 2)
             order = order.Where(k => ReleasePolicy.MovieYearFits((string)merged[k]["Title"], movieYear, nameContext.ToString())).ToList();

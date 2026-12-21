@@ -31,6 +31,12 @@ window.__home_lift_before_native = function (data, next, fail) {
     if (!valid()) return;
     function finish(decision) {
       if (!valid() || sent) return; sent = true;
+      var age = data._resolved_at ? (Date.now() - Number(data._resolved_at)) : 999999;
+      if (context.compatible && data.url && age >= 0 && age < 30000) {
+        LiftFlow.position(data, decision);
+        next();
+        return;
+      }
       var args = Object.assign({}, target, { voice_name: r.voice_name });
       post('/home/lift/resolve', args, function (fresh) {
         var check = {
@@ -50,6 +56,7 @@ window.__home_lift_before_native = function (data, next, fail) {
         if (packet.lift_voice_rep) data.lift_voice_rep = packet.lift_voice_rep; else delete data.lift_voice_rep;
         if (packet.lift_video_formats) data.lift_video_formats = packet.lift_video_formats; else delete data.lift_video_formats;
         data.home_clock_ms = fresh.now;
+        data._resolved_at = packet._resolved_at;
         window.__home_prepare_progress(data, function () {
           if (!valid()) return;
           LiftFlow.position(data, decision); next();
@@ -57,9 +64,10 @@ window.__home_lift_before_native = function (data, next, fail) {
       });
     }
     if (!(data.timeline.time > 0)) return finish('start_zero');
+    if (context.compatible) return finish('resume');
     var time = Math.floor(data.timeline.time), label = Math.floor(time / 60) + ':' + ('0' + time % 60).slice(-2);
     Lampa.Select.show({
-      title: context.compatible ? 'Lift · Продолжение' : 'Lift · Другая версия видео',
+      title: 'Lift · Другая версия видео',
       items: [{ title: 'Продолжить с ' + label, decision: 'resume' }, { title: 'С начала', decision: 'start_zero' }],
       onSelect: function (it) { finish(it.decision); },
       onBack: function () { if (valid()) HomeLift.cancel(); }

@@ -224,7 +224,7 @@ public class LiftController : BaseController
     public Task<ActionResult> Options() => Run(async () =>
     {
         var b = await Body();
-        int maxH = checked((int)N(b, "max_height", 0));
+        int maxH = DeviceStore.CombineCap(DeviceStore.EffectiveMaxHeight(Profiles.Current?.Device), checked((int)N(b, "max_height", 0)));
         bool vp9Hw = b["vp9_hw"]?.Type == JTokenType.Boolean ? (bool)b["vp9_hw"] : true;
         return await LiftRuntime.Service.Resolve(Target(b), (string)b["voice_name"], null, maxH, vp9Hw, HttpContext.RequestAborted);
     });
@@ -235,7 +235,7 @@ public class LiftController : BaseController
         var b = await Body();
         string voice = (string)b["voice_name"];
         string revision = (string)b["binding_revision"];
-        int maxH = checked((int)N(b, "max_height", 0));
+        int maxH = DeviceStore.CombineCap(DeviceStore.EffectiveMaxHeight(Profiles.Current?.Device), checked((int)N(b, "max_height", 0)));
         bool vp9Hw = b["vp9_hw"]?.Type == JTokenType.Boolean ? (bool)b["vp9_hw"] : true;
         return await LiftRuntime.Service.Resolve(Target(b), string.IsNullOrWhiteSpace(voice) ? null : voice,
             string.IsNullOrWhiteSpace(revision) ? null : revision, maxH, vp9Hw, HttpContext.RequestAborted);
@@ -274,6 +274,21 @@ public class LiftController : BaseController
             {
                 matched = false,
                 item = 0,
+                candidates = titleBinding?["candidates"] ?? new JArray(),
+                seasons = new JArray(),
+                last_voice = lastVoice
+            };
+        }
+        int minH = TorrentQuality.MinQualityHeight();
+        var itemMeta = LiftPlaylistCache.Get(itemId, allowStale: true);
+        int itemMaxH = (int?)itemMeta?["max_quality_height"] ?? 0;
+        if (minH > 0 && itemMaxH > 0 && itemMaxH < minH)
+        {
+            return new
+            {
+                matched = false,
+                item = itemId,
+                reason = "no_stream_matching_quality",
                 candidates = titleBinding?["candidates"] ?? new JArray(),
                 seasons = new JArray(),
                 last_voice = lastVoice

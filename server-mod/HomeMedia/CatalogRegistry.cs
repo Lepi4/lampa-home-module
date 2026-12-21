@@ -109,9 +109,17 @@ public static class CatalogRegistry
         return 0;
     }
 
-    public static bool MaskFitsCap(int mask, int maxHeight)
+    public static bool MaskFitsCap(int mask, int maxHeight, int minHeight = -1)
     {
         if (mask <= 0) return false;
+        int minH = minHeight < 0 ? TorrentQuality.MinQualityHeight() : minHeight;
+        if (minH >= 1080)
+        {
+            if (maxHeight <= 0 || maxHeight >= 2160) return (mask & (4 | 8 | 16)) != 0;
+            if (maxHeight >= 1440) return (mask & (4 | 8)) != 0;
+            if (maxHeight >= 1080) return (mask & 4) != 0;
+            return false;
+        }
         if (maxHeight <= 0 || maxHeight >= 2160) return true;
         int allowed = 0;
         if (maxHeight >= 1440) allowed = 1 | 2 | 4 | 8;

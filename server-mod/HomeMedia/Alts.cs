@@ -299,7 +299,9 @@ public class AltsController : BaseController
         string year = ((string)(tv ? card["first_air_date"] : card["release_date"]) ?? "").Split('-')[0];
         if (string.IsNullOrEmpty(title)) return o;
 
-        var qTask = (cap == 0 && year.Length == 4) ? CardQuality.Lookup(tmdb, title, year, tv) : Task.FromResult("");
+        int minH = TorrentQuality.MinQualityHeight();
+        bool filterQ = cap > 0 || minH > 0;
+        var qTask = (!filterQ && year.Length == 4) ? CardQuality.Lookup(tmdb, title, year, tv) : Task.FromResult("");
         var vTask = Task.Run(async () =>
         {
             var tr = new JArray();
@@ -315,9 +317,9 @@ public class AltsController : BaseController
                 if (nt.Length >= 4 && !AnimeCatalog.Norm(t).Contains(nt)) continue;
                 if (AnimeCatalog.UkrOnlyRelease(r)) continue;
                 if (!tv && year.Length == 4 && !System.Text.RegularExpressions.Regex.IsMatch(t, @"(?<!\d)" + year + @"(?!\d)")) continue;
-                if (cap > 0 && !TorrentQuality.AllowedForCap(r, cap)) continue;
+                if (!TorrentQuality.AllowedForCap(r, cap, minH, strictUnknown: true)) continue;
                 int q = (int?)r["info"]?["quality"] ?? 0;
-                if (cap > 0)
+                if (filterQ)
                 {
                     var (dl, ds) = CardQuality.Describe(t, q);
                     if (ds > bestScore) { bestScore = ds; bestLab = dl; }
@@ -336,7 +338,7 @@ public class AltsController : BaseController
         try { var vr = await vTask; o["tvoices"] = vr.tr; filteredLab = vr.bestLab; } catch { }
         try
         {
-            string lab = cap > 0 ? filteredLab : await qTask;
+            string lab = filterQ ? filteredLab : await qTask;
             int t = CardQuality.TierOfLabel(lab);
             if (t >= 0) o["torrent"] = new JObject { ["tier"] = t, ["label"] = lab, ["coarse"] = tv };
         }
@@ -408,6 +410,7 @@ public class AltsController : BaseController
     static int LiftTier(JObject lf, int maxHeight)
     {
         if (lf == null || ((long?)lf["item"] ?? 0) <= 0) return -1;
+        int minH = TorrentQuality.MinQualityHeight();
         int cap = maxHeight <= 0 ? 2160 : maxHeight;
         int rec = (int?)lf["max_quality_height"] ?? 0;
         int rawH;
@@ -424,6 +427,7 @@ public class AltsController : BaseController
         }
         if (rawH <= 0) return -1;
         int h = Math.Min(rawH, cap);
+        if (minH > 0 && h < minH) return -1;
         return h >= 2160 ? 3 : h >= 1080 ? 2 : h >= 720 ? 1 : 0;
     }
 
@@ -842,7 +846,12 @@ public class AltsController : BaseController
         var kp = (JArray)data["kinopub_eps"];
         var kpHit = tv ? kp.Children<JObject>().FirstOrDefault(x => (int)x["s"] == ts && (int)x["e"] == te) : kp.Children<JObject>().FirstOrDefault();
         if (kpHit != null && data["kp"] != null)
-            alts.Add(new JObject { ["src"] = "kinopub", ["name"] = "Кинопаб", ["tier"] = CapTier((int)kpHit["tier"], cap), ["kp"] = (long)data["kp"], ["voices"] = kpHit["voices"] });
+        {
+            int kpMinTier = TorrentQuality.MinQualityHeight() >= 1080 ? 2 : (TorrentQuality.MinQualityHeight() > 0 ? 1 : 0);
+            int kpTier = CapTier((int)kpHit["tier"], cap);
+            if (kpTier >= kpMinTier)
+                alts.Add(new JObject { ["src"] = "kinopub", ["name"] = "Кинопаб", ["tier"] = kpTier, ["kp"] = (long)data["kp"], ["voices"] = kpHit["voices"] });
+        }
         foreach (var a in ((JArray)data["anime"]).Children<JObject>())
         {
             if (tv && (int?)a["season"] != ts) continue;
@@ -899,7 +908,10 @@ public class AltsController : BaseController
         if (part == "kinopub")
         {
             var kp = await PartKp(media, tmdb, KpStore.ResolveProfile(Request.Query["profile"].FirstOrDefault()));
-            int tier = CapTier(((JArray)(kp["kinopub_eps"] ?? new JArray())).Children<JObject>().Select(e => (int)e["tier"]).DefaultIfEmpty(-1).Max(), cap);
+            int kpMinTier = TorrentQuality.MinQualityHeight() >= 1080 ? 2 : (TorrentQuality.MinQualityHeight() > 0 ? 1 : 0);
+            int rawKpTier = ((JArray)(kp["kinopub_eps"] ?? new JArray())).Children<JObject>().Select(e => (int)e["tier"]).DefaultIfEmpty(-1).Max();
+            int tier = CapTier(rawKpTier, cap);
+            if (tier < kpMinTier) tier = -1;
             return new JObject { ["kinopub"] = F(tier) };
         }
         if (part == "anime")
@@ -984,7 +996,10 @@ public class AltsController : BaseController
                     if (!string.IsNullOrEmpty(n)) cnt[n] = cnt.GetValueOrDefault(n) + 1;
                 }
             res["kinopub"] = new JArray(cnt.OrderByDescending(x => x.Value).Select(x => x.Key).Take(14));
-            int kt = CapTier(((JArray)(kp["kinopub_eps"] ?? new JArray())).Children<JObject>().Select(e => (int)e["tier"]).DefaultIfEmpty(-1).Max(), cap);
+            int kpMinTier = TorrentQuality.MinQualityHeight() >= 1080 ? 2 : (TorrentQuality.MinQualityHeight() > 0 ? 1 : 0);
+            int rawKt = ((JArray)(kp["kinopub_eps"] ?? new JArray())).Children<JObject>().Select(e => (int)e["tier"]).DefaultIfEmpty(-1).Max();
+            int kt = CapTier(rawKt, cap);
+            if (kt < kpMinTier) kt = -1;
             res["kinopub_q"] = kt >= 0 ? CardQuality.Labels[kt] : null;
         }
         if (part == null || part == "anime")

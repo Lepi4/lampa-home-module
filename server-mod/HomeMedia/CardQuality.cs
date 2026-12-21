@@ -327,10 +327,35 @@ public static class TorrentQuality
         return false;
     }
 
-    public static bool AllowedForCap(JObject r, int cap)
+    static readonly Regex rLowQualityTitle = new(@"(?i)(?:^|[^a-zа-яё0-9])(720p?|576p?|480p?|360p?|dvdrip|web-?dlrip|hdrip|tvrip|satrip|camrip|hdcam)(?:$|[^a-zа-яё0-9])", RegexOptions.Compiled);
+
+    public static int MinQualityHeight()
     {
-        if (cap <= 0 || cap >= 2160) return true;
+        try
+        {
+            string raw = HomeDb.Get("min_quality_height");
+            if (string.IsNullOrWhiteSpace(raw)) return 1080;
+            if (int.TryParse(raw.Trim(), out int v)) return v <= 0 ? 0 : v;
+            return 1080;
+        }
+        catch { return 1080; }
+    }
+
+    public static bool AllowedForCap(JObject r, int cap, int minH = -1, bool strictUnknown = true)
+    {
+        if (minH < 0) minH = MinQualityHeight();
         int h = Height(r);
+        if (minH > 0)
+        {
+            if (h > 0 && h < minH) return false;
+            if (h == 0)
+            {
+                if (strictUnknown) return false;
+                string title = (string)r?["Title"] ?? "";
+                if (title.Length > 0 && rLowQualityTitle.IsMatch(title)) return false;
+            }
+        }
+        if (cap <= 0 || cap >= 2160) return true;
         if (h > cap) return false;
         if (cap <= 1080 && IsHdr(r)) return false;
         return true;

@@ -3,6 +3,7 @@
   if (typeof window === 'undefined' || window.HomeThemes) return;
 
   var STORAGE_KEY = 'home_theme_v1';
+  var FX_KEY = 'home_theme_fx_v1';
   var THEMES = [
     { id: 'off', name: 'Выкл (классика)', mode: 'off' },
     { id: 'auto', name: 'Авто по сезону', mode: 'auto' },
@@ -32,6 +33,33 @@
   function normalize(id) {
     var s = String(id || '').trim().toLowerCase();
     return BY_ID[s] ? s : 'off';
+  }
+
+  function normalizeFx(mode) {
+    var s = String(mode || '').trim().toLowerCase();
+    if (s === 'on' || s === 'off' || s === 'auto') return s;
+    return 'auto';
+  }
+
+  function readFxStored() {
+    try { return normalizeFx(localStorage.getItem(FX_KEY) || 'auto'); } catch (e) { return 'auto'; }
+  }
+
+  function isLowEndDevice() {
+    try {
+      var cores = Number(navigator.hardwareConcurrency || 0);
+      var mem = Number(navigator.deviceMemory || 0);
+      if (cores > 0 && cores <= 4) return true;
+      if (mem > 0 && mem <= 4) return true;
+    } catch (e) {}
+    return false;
+  }
+
+  function shouldAnimateFx(fxMode) {
+    var m = normalizeFx(fxMode);
+    if (m === 'off') return false;
+    if (m === 'on') return !reducedMotion();
+    return !reducedMotion() && !isLowEndDevice();
   }
 
   function resolveSeason(dateObj) {
@@ -167,11 +195,13 @@
   var state = {
     selected: 'off',
     effective: 'off',
+    fxMode: 'auto',
+    fxActive: false,
     canvas: null,
     ctx: null,
-    raf: 0,
+    timer: 0,
     lastTs: 0,
-    slowCount: 0,
+    slowWin: [],
     degraded: false,
     pausedPlayerEvent: false,
     pausedPlayerCtrl: false,
@@ -200,6 +230,7 @@
     + '#home-theme-garland .ht-ga,#home-theme-garland .ht-gb{position:absolute;top:0;left:0;right:0;bottom:0;background-size:240px 38px;background-repeat:repeat-x;}'
     + '#home-theme-garland .ht-ga{background-image:' + SVG_GARLAND_A + ';animation:htTwinkleA 2.8s ease-in-out infinite;}'
     + '#home-theme-garland .ht-gb{background-image:' + SVG_GARLAND_B + ';animation:htTwinkleB 3.3s ease-in-out infinite;}'
+    + 'html[data-home-theme-fx="static"] #home-theme-garland .ht-ga,html[data-home-theme-fx="static"] #home-theme-garland .ht-gb{animation:none !important;}'
     // Keep all card badges strictly above z-index:2 poster decor (Lampa + APK shell)
     + 'html[data-home-theme] .card__kstack,html[data-home-theme] .card__vote,html[data-home-theme] .card__quality,html[data-home-theme] .card__type,html[data-home-theme] .cp-st,html[data-home-theme] .card .kstack,html[data-home-theme] .card .qtag,html[data-home-theme] .card .rate,html[data-home-theme] .card .badge{z-index:3 !important;}'
     // Background ambient layers per theme
@@ -212,25 +243,21 @@
     + 'html[data-home-theme="cozy_fireplace"] #home-theme-bg{background:radial-gradient(ellipse at 50% 105%,rgba(255,110,35,.16),transparent 52%);}'
     + 'html[data-home-theme="neon_vapor"] #home-theme-bg{background:radial-gradient(ellipse at 12% 18%,rgba(255,60,180,.13),transparent 48%),radial-gradient(ellipse at 88% 82%,rgba(40,220,255,.13),transparent 48%);}'
     + 'html[data-home-theme="cyber_grid"] #home-theme-bg{height:38%;top:auto;opacity:.28;background-image:linear-gradient(rgba(0,220,255,.32) 1px,transparent 1px),linear-gradient(90deg,rgba(0,220,255,.26) 1px,transparent 1px);background-size:48px 48px;}'
-    + 'html[data-home-theme="velvet_minimal"] #home-theme-bg{box-shadow:inset 0 0 150px rgba(0,0,0,.58);}'
-    + 'html[data-home-theme="frost_crystal"] #home-theme-bg{box-shadow:inset 0 0 120px rgba(170,225,255,.18);}'
+    + 'html[data-home-theme="velvet_minimal"] #home-theme-bg{background:radial-gradient(ellipse at 50% 50%,transparent 52%,rgba(0,0,0,.58) 100%);}'
+    + 'html[data-home-theme="frost_crystal"] #home-theme-bg{background:radial-gradient(ellipse at 50% 50%,transparent 56%,rgba(170,225,255,.18) 100%);}'
     + 'html[data-home-theme="ocean_breeze"] #home-theme-bg{background:linear-gradient(to top,rgba(35,175,195,.12),transparent 45%);}'
-    // Shared poster ::before overlay (Lampa .card__view + .full-start-new__poster + APK shell .card .pic; NEVER touches ::after!)
-    + 'html[data-home-theme] .card__view::before,html[data-home-theme] .full-start-new__poster::before,html[data-home-theme] .card .pic::before{content:"";position:absolute;top:0;left:0;right:0;bottom:0;pointer-events:none;z-index:2;border-radius:inherit;background-size:100% 100%;background-repeat:no-repeat;}'
-    + 'html[data-home-theme="christmas"] .card__view::before,html[data-home-theme="christmas"] .full-start-new__poster::before,html[data-home-theme="christmas"] .card .pic::before{background-image:' + SVG_CHRISTMAS_POSTER + ';}'
-    + 'html[data-home-theme="winter_snow"] .card__view::before,html[data-home-theme="winter_snow"] .full-start-new__poster::before,html[data-home-theme="winter_snow"] .card .pic::before{background-image:' + SVG_SNOW_POSTER + ';}'
-    + 'html[data-home-theme="frost_crystal"] .card__view::before,html[data-home-theme="frost_crystal"] .full-start-new__poster::before,html[data-home-theme="frost_crystal"] .card .pic::before{background-image:' + SVG_FROST_POSTER + ';}'
-    + 'html[data-home-theme="sakura"] .card__view::before,html[data-home-theme="sakura"] .full-start-new__poster::before,html[data-home-theme="sakura"] .card .pic::before{background-image:' + SVG_SAKURA_POSTER + ';}'
-    + 'html[data-home-theme="spring_leaves"] .card__view::before,html[data-home-theme="spring_leaves"] .full-start-new__poster::before,html[data-home-theme="spring_leaves"] .card .pic::before{background-image:' + SVG_SPRING_POSTER + ';}'
-    + 'html[data-home-theme="autumn_leaves"] .card__view::before,html[data-home-theme="autumn_leaves"] .full-start-new__poster::before,html[data-home-theme="autumn_leaves"] .card .pic::before{background-image:' + SVG_AUTUMN_POSTER + ';}'
-    + 'html[data-home-theme="cinema_gold"] .card__view::before,html[data-home-theme="cinema_gold"] .full-start-new__poster::before,html[data-home-theme="cinema_gold"] .card .pic::before{background-image:' + SVG_GOLD_CORNERS + ';}'
-    + 'html[data-home-theme="neon_vapor"] .card__view::before,html[data-home-theme="neon_vapor"] .full-start-new__poster::before,html[data-home-theme="neon_vapor"] .card .pic::before{background-image:' + SVG_NEON_CORNERS + ';}'
-    + 'html[data-home-theme="cyber_grid"] .card__view::before,html[data-home-theme="cyber_grid"] .full-start-new__poster::before,html[data-home-theme="cyber_grid"] .card .pic::before{background-image:' + SVG_CYBER_CORNERS + ';}'
-    // Lightweight 1px rim on static posters (no heavy shadow while scrolling), rich glow on focus/detail poster
-    + 'html[data-home-theme="christmas"] .card__view,html[data-home-theme="christmas"] .card .pic{outline:1px solid rgba(255,215,120,.32);}'
-    + 'html[data-home-theme="winter_snow"] .card__view,html[data-home-theme="frost_crystal"] .card__view,html[data-home-theme="winter_snow"] .card .pic,html[data-home-theme="frost_crystal"] .card .pic{outline:1px solid rgba(190,230,255,.30);}'
-    + 'html[data-home-theme="sakura"] .card__view,html[data-home-theme="sakura"] .card .pic{outline:1px solid rgba(255,180,210,.30);}'
-    + 'html[data-home-theme="cinema_gold"] .card__view,html[data-home-theme="cinema_gold"] .card .pic{outline:1px solid rgba(245,205,105,.32);}'
+    // Poster ::before overlay ONLY on focused card and detail poster (prevents GPU/OOM explosion on low-end TV boxes)
+    + 'html[data-home-theme] .card.focus .card__view::before,html[data-home-theme] .full-start-new__poster::before,html[data-home-theme] .card.focus .pic::before{content:"";position:absolute;top:0;left:0;right:0;bottom:0;pointer-events:none;z-index:2;border-radius:inherit;background-size:100% 100%;background-repeat:no-repeat;}'
+    + 'html[data-home-theme="christmas"] .card.focus .card__view::before,html[data-home-theme="christmas"] .full-start-new__poster::before,html[data-home-theme="christmas"] .card.focus .pic::before{background-image:' + SVG_CHRISTMAS_POSTER + ';}'
+    + 'html[data-home-theme="winter_snow"] .card.focus .card__view::before,html[data-home-theme="winter_snow"] .full-start-new__poster::before,html[data-home-theme="winter_snow"] .card.focus .pic::before{background-image:' + SVG_SNOW_POSTER + ';}'
+    + 'html[data-home-theme="frost_crystal"] .card.focus .card__view::before,html[data-home-theme="frost_crystal"] .full-start-new__poster::before,html[data-home-theme="frost_crystal"] .card.focus .pic::before{background-image:' + SVG_FROST_POSTER + ';}'
+    + 'html[data-home-theme="sakura"] .card.focus .card__view::before,html[data-home-theme="sakura"] .full-start-new__poster::before,html[data-home-theme="sakura"] .card.focus .pic::before{background-image:' + SVG_SAKURA_POSTER + ';}'
+    + 'html[data-home-theme="spring_leaves"] .card.focus .card__view::before,html[data-home-theme="spring_leaves"] .full-start-new__poster::before,html[data-home-theme="spring_leaves"] .card.focus .pic::before{background-image:' + SVG_SPRING_POSTER + ';}'
+    + 'html[data-home-theme="autumn_leaves"] .card.focus .card__view::before,html[data-home-theme="autumn_leaves"] .full-start-new__poster::before,html[data-home-theme="autumn_leaves"] .card.focus .pic::before{background-image:' + SVG_AUTUMN_POSTER + ';}'
+    + 'html[data-home-theme="cinema_gold"] .card.focus .card__view::before,html[data-home-theme="cinema_gold"] .full-start-new__poster::before,html[data-home-theme="cinema_gold"] .card.focus .pic::before{background-image:' + SVG_GOLD_CORNERS + ';}'
+    + 'html[data-home-theme="neon_vapor"] .card.focus .card__view::before,html[data-home-theme="neon_vapor"] .full-start-new__poster::before,html[data-home-theme="neon_vapor"] .card.focus .pic::before{background-image:' + SVG_NEON_CORNERS + ';}'
+    + 'html[data-home-theme="cyber_grid"] .card.focus .card__view::before,html[data-home-theme="cyber_grid"] .full-start-new__poster::before,html[data-home-theme="cyber_grid"] .card.focus .pic::before{background-image:' + SVG_CYBER_CORNERS + ';}'
+    // Rich glow strictly on focused card and detail poster
     + 'html[data-home-theme="christmas"] .card.focus .card__view,html[data-home-theme="christmas"] .full-start-new__poster{box-shadow:0 0 0 2px rgba(255,215,120,.9),0 0 20px rgba(229,57,53,.38) !important;}'
     + 'html[data-home-theme="winter_snow"] .card.focus .card__view,html[data-home-theme="frost_crystal"] .card.focus .card__view,html[data-home-theme="winter_snow"] .full-start-new__poster,html[data-home-theme="frost_crystal"] .full-start-new__poster{box-shadow:0 0 0 2px rgba(195,232,255,.9),0 0 18px rgba(130,200,255,.34) !important;}'
     + 'html[data-home-theme="sakura"] .card.focus .card__view,html[data-home-theme="sakura"] .full-start-new__poster{box-shadow:0 0 0 2px rgba(255,180,210,.9),0 0 18px rgba(255,140,185,.35) !important;}'
@@ -374,10 +401,17 @@
     state.bgEl = null;
   }
 
+  function removeStyle() {
+    if (state.styleEl && state.styleEl.parentNode) state.styleEl.parentNode.removeChild(state.styleEl);
+    state.styleEl = null;
+    var el = document.getElementById('home-themes-css');
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+  }
+
   function stopLoop() {
-    if (state.raf) {
-      cancelAnimationFrame(state.raf);
-      state.raf = 0;
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = 0;
     }
     state.lastTs = 0;
   }
@@ -389,45 +423,53 @@
     state.ctx = null;
     state.particles = [];
     state.sprites = [];
+    state.slowWin = [];
   }
 
-  function spawnParticle(kind, w, h, randomY, spriteCount) {
+  function resetParticle(p, kind, w, h, randomY, spriteCount) {
     var edge = Math.random() < 0.72;
-    var x = edge ? (Math.random() < 0.5 ? Math.random() * w * 0.28 : w * (0.72 + Math.random() * 0.28)) : Math.random() * w;
-    var y = randomY ? Math.random() * h : (kind === 'ember' || kind === 'bokeh' || kind === 'bokeh_aqua' || kind === 'firefly' ? h + 20 : -24);
-    var p = {
-      x: x, y: y,
-      vx: (Math.random() - 0.5) * 0.45,
-      vy: 0.45 + Math.random() * 0.75,
-      a: 0.48 + Math.random() * 0.34,
-      ph: Math.random() * 6.283,
-      rot: Math.random() * 6.283,
-      vr: (Math.random() - 0.5) * 0.03,
-      si: spriteCount > 0 ? Math.floor(Math.random() * spriteCount) : 0,
-      sc: 0.72 + Math.random() * 0.55,
-      len: 14 + Math.random() * 12
-    };
-    if (kind === 'rain') { p.vx = -0.6; p.vy = 7.5 + Math.random() * 3.5; p.a = 0.28 + Math.random() * 0.22; }
-    else if (kind === 'ember') { p.vy = -(0.65 + Math.random() * 0.75); p.a = 0.55 + Math.random() * 0.35; }
-    else if (kind === 'bokeh' || kind === 'bokeh_aqua') { p.vy = -(0.18 + Math.random() * 0.25); p.a = 0.45 + Math.random() * 0.3; p.sc = 0.8 + Math.random() * 0.85; }
-    else if (kind === 'firefly' || kind === 'star' || kind === 'dust_gold') { p.vy = (Math.random() - 0.5) * 0.25; p.a = 0.55 + Math.random() * 0.38; p.vr = (Math.random() - 0.5) * 0.015; }
-    else if (kind === 'sakura' || kind === 'leaf_spring' || kind === 'leaf_autumn') { p.vx = 0.35 + (Math.random() - 0.5) * 0.45; p.vy = 0.55 + Math.random() * 0.65; p.a = 0.62 + Math.random() * 0.3; p.vr = (Math.random() - 0.5) * 0.045; }
+    p.x = edge ? (Math.random() < 0.5 ? Math.random() * w * 0.28 : w * (0.72 + Math.random() * 0.28)) : Math.random() * w;
+    p.y = randomY ? Math.random() * h : (kind === 'ember' || kind === 'bokeh' || kind === 'bokeh_aqua' || kind === 'firefly' ? h + 14 : -18);
+    p.vx = (Math.random() - 0.5) * 0.35;
+    p.vy = 0.38 + Math.random() * 0.55;
+    p.a = 0.48 + Math.random() * 0.34;
+    p.ph = Math.random() * 6.283;
+    p.rot = Math.random() * 6.283;
+    p.vr = (Math.random() - 0.5) * 0.03;
+    p.si = spriteCount > 0 ? Math.floor(Math.random() * spriteCount) : 0;
+    p.sc = 0.42 + Math.random() * 0.36;
+    p.len = 9 + Math.random() * 8;
+    if (kind === 'rain') { p.vx = -0.5; p.vy = 5.5 + Math.random() * 2.5; p.a = 0.28 + Math.random() * 0.22; }
+    else if (kind === 'ember') { p.vy = -(0.45 + Math.random() * 0.55); p.a = 0.55 + Math.random() * 0.35; }
+    else if (kind === 'bokeh' || kind === 'bokeh_aqua') { p.vy = -(0.14 + Math.random() * 0.18); p.a = 0.45 + Math.random() * 0.3; p.sc = 0.5 + Math.random() * 0.55; }
+    else if (kind === 'firefly' || kind === 'star' || kind === 'dust_gold') { p.vy = (Math.random() - 0.5) * 0.18; p.a = 0.55 + Math.random() * 0.38; p.vr = (Math.random() - 0.5) * 0.015; }
+    else if (kind === 'sakura' || kind === 'leaf_spring' || kind === 'leaf_autumn') { p.vx = 0.28 + (Math.random() - 0.5) * 0.35; p.vy = 0.42 + Math.random() * 0.48; p.a = 0.62 + Math.random() * 0.3; p.vr = (Math.random() - 0.5) * 0.045; }
     return p;
   }
 
-  function tick(ts) {
-    if (!state.canvas || !state.ctx || state.pausedHidden || state.pausedPlayerEvent || state.pausedPlayerCtrl || state.degraded) {
-      state.raf = 0;
-      return;
-    }
+  function scheduleTick() {
+    if (state.timer || !state.canvas || !state.ctx || state.pausedHidden || state.pausedPlayerEvent || state.pausedPlayerCtrl || state.degraded) return;
+    state.timer = setTimeout(tick, 66);
+  }
+
+  function tick() {
+    state.timer = 0;
+    if (!state.canvas || !state.ctx || state.pausedHidden || state.pausedPlayerEvent || state.pausedPlayerCtrl || state.degraded) return;
+    var ts = Date.now();
     var ctx = state.ctx, w = state.w, h = state.h, spec = state.spec || { kind: 'snow' };
-    if (!state.lastTs) state.lastTs = ts;
-    var dt = ts - state.lastTs;
-    if (dt < 50) { state.raf = requestAnimationFrame(tick); return; }
-    if (dt > 140) {
-      state.slowCount++;
-      if (state.slowCount >= 6) { state.degraded = true; removeCanvas(); return; }
-    } else state.slowCount = 0;
+    if (state.lastTs) {
+      var dt = ts - state.lastTs;
+      state.slowWin.push(dt > 100 ? 1 : 0);
+      if (state.slowWin.length > 10) state.slowWin.shift();
+      var slowTotal = 0;
+      for (var si = 0; si < state.slowWin.length; si++) slowTotal += state.slowWin[si];
+      if (state.slowWin.length >= 10 && slowTotal >= 4) {
+        state.degraded = true;
+        removeCanvas();
+        if (document.documentElement) document.documentElement.setAttribute('data-home-theme-fx', 'static');
+        return;
+      }
+    }
     state.lastTs = ts;
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -436,13 +478,12 @@
     var k = spec.kind, sprites = state.sprites, slen = sprites.length;
     for (var i = 0; i < state.particles.length; i++) {
       var p = state.particles[i];
-      p.ph += 0.045;
+      p.ph += 0.055;
       p.rot += p.vr;
-      p.x += p.vx + (k === 'rain' ? 0 : Math.sin(p.ph) * 0.32);
+      p.x += p.vx + (k === 'rain' ? 0 : Math.sin(p.ph) * 0.25);
       p.y += p.vy;
-      if (p.y > h + 36 || p.y < -40 || p.x < -40 || p.x > w + 40) {
-        state.particles[i] = spawnParticle(k, w, h, false, slen);
-        p = state.particles[i];
+      if (p.y > h + 24 || p.y < -28 || p.x < -28 || p.x > w + 28) {
+        resetParticle(p, k, w, h, false, slen);
       }
       var alpha = (k === 'firefly' || k === 'star' || k === 'dust_gold')
         ? p.a * (0.35 + 0.65 * Math.abs(Math.sin(p.ph)))
@@ -451,8 +492,8 @@
       if (k === 'rain') {
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.strokeStyle = 'rgba(185,220,250,0.9)';
-        ctx.lineWidth = 1.4;
-        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - 3, p.y + p.len); ctx.stroke();
+        ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - 2, p.y + p.len); ctx.stroke();
       } else if (slen > 0) {
         var sp = sprites[p.si % slen];
         var drawSz = sp.width * p.sc;
@@ -463,16 +504,16 @@
       }
     }
     ctx.globalAlpha = 1;
-    state.raf = requestAnimationFrame(tick);
+    scheduleTick();
   }
 
   function startCanvas(spec) {
     removeCanvas();
-    if (!document.body || reducedMotion() || state.degraded) return;
+    if (!document.body || !state.fxActive || state.degraded) return;
     var c = document.createElement('canvas');
     c.id = 'home-theme-fx';
     var iw = window.innerWidth || 1280, ih = window.innerHeight || 720;
-    var scale = Math.min(1, 1280 / Math.max(1, iw), 720 / Math.max(1, ih));
+    var scale = Math.min(1, 640 / Math.max(1, iw), 360 / Math.max(1, ih));
     var w = Math.max(320, Math.round(iw * scale));
     var h = Math.max(180, Math.round(ih * scale));
     c.width = w; c.height = h;
@@ -481,35 +522,51 @@
     if (!ctx) { c.parentNode && c.parentNode.removeChild(c); return; }
     state.canvas = c; state.ctx = ctx; state.spec = spec; state.w = w; state.h = h;
     state.sprites = buildSprites(spec.kind);
-    var count = spec.kind === 'bokeh' || spec.kind === 'bokeh_aqua' ? 14 : (spec.kind === 'rain' ? 28 : 26);
+    var count = spec.kind === 'bokeh' || spec.kind === 'bokeh_aqua' ? 10 : (spec.kind === 'rain' ? 20 : 18);
     state.particles = [];
-    for (var i = 0; i < count; i++) state.particles.push(spawnParticle(spec.kind, w, h, true, state.sprites.length));
-    state.slowCount = 0;
+    for (var i = 0; i < count; i++) state.particles.push(resetParticle({}, spec.kind, w, h, true, state.sprites.length));
+    state.slowWin = [];
     state.lastTs = 0;
-    state.raf = requestAnimationFrame(tick);
+    scheduleTick();
+  }
+
+  function setAnimPaused(el, paused) {
+    if (!el) return;
+    el.style.display = paused ? 'none' : 'block';
+    el.style.animationPlayState = paused ? 'paused' : 'running';
   }
 
   function syncPause() {
-    if (!state.canvas) return;
-    if (state.pausedHidden || state.pausedPlayerEvent || state.pausedPlayerCtrl) {
-      state.canvas.style.display = 'none';
-      stopLoop();
-    } else if (!state.degraded) {
-      state.canvas.style.display = 'block';
-      if (!state.raf) { state.lastTs = 0; state.raf = requestAnimationFrame(tick); }
+    var paused = !!(state.pausedHidden || state.pausedPlayerEvent || state.pausedPlayerCtrl);
+    if (state.canvas) {
+      if (paused) {
+        state.canvas.style.display = 'none';
+        stopLoop();
+      } else if (!state.degraded && state.fxActive) {
+        state.canvas.style.display = 'block';
+        state.lastTs = 0;
+        scheduleTick();
+      }
     }
+    setAnimPaused(state.garlandEl, paused);
+    setAnimPaused(state.bgEl, paused);
   }
 
-  function apply(themeId, persist) {
+  function apply(themeId, persist, fxMode) {
     var clean = normalize(themeId);
+    var cleanFx = fxMode != null ? normalizeFx(fxMode) : readFxStored();
     var eff = clean === 'off' ? 'off' : (clean === 'auto' ? resolveSeason(new Date()) : clean);
     var spec = BY_ID[eff] || BY_ID.off;
-    if (clean === state.selected && eff === state.effective && ((!persist && state.degraded) || spec.mode !== 'canvas' || state.canvas)) {
+    var anim = clean !== 'off' && shouldAnimateFx(cleanFx);
+    if (clean === state.selected && eff === state.effective && cleanFx === state.fxMode && anim === state.fxActive && ((!persist && state.degraded) || spec.mode !== 'canvas' || !anim || state.canvas)) {
       return eff;
     }
     state.selected = clean;
+    state.fxMode = cleanFx;
+    state.fxActive = anim;
     if (persist) {
       try { localStorage.setItem(STORAGE_KEY, clean); } catch (e) {}
+      if (fxMode != null) try { localStorage.setItem(FX_KEY, cleanFx); } catch (e) {}
     }
     removeCanvas();
     removeGarland();
@@ -518,12 +575,24 @@
     var root = document.documentElement;
     if (clean === 'off') {
       state.effective = 'off';
-      if (root) root.removeAttribute('data-home-theme');
+      state.spec = null;
+      state.w = 0;
+      state.h = 0;
+      removeStyle();
+      if (root) {
+        root.removeAttribute('data-home-theme');
+        root.removeAttribute('data-home-theme-fx');
+      }
       return 'off';
     }
     ensureStyle();
     state.effective = eff;
-    if (root) root.setAttribute('data-home-theme', eff);
+    state.spec = spec;
+    if (root) {
+      root.setAttribute('data-home-theme', eff);
+      if (anim) root.removeAttribute('data-home-theme-fx');
+      else root.setAttribute('data-home-theme-fx', 'static');
+    }
     if (document.body) {
       var bg = document.createElement('div');
       bg.id = 'home-theme-bg';
@@ -541,7 +610,7 @@
       document.body.appendChild(g);
       state.garlandEl = g;
     }
-    if (spec.mode === 'canvas') startCanvas(spec);
+    if (spec.mode === 'canvas' && anim) startCanvas(spec);
     syncPause();
     return eff;
   }
@@ -595,14 +664,17 @@
     list: function () { return THEMES.slice(); },
     current: function () { return state.selected; },
     effective: function () { return state.effective; },
+    fxMode: function () { return state.fxMode; },
     normalize: normalize,
-    apply: function (id, persist) { return apply(id, persist !== false); },
+    normalizeFx: normalizeFx,
+    apply: function (id, persist, fxMode) { return apply(id, persist !== false, fxMode); },
+    setFx: function (mode, persist) { return apply(state.selected, persist !== false, mode); },
     resolveSeason: resolveSeason
   };
 
   function boot() {
     hookLifecycle();
-    apply(readStored(), false);
+    apply(readStored(), false, readFxStored());
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
   else boot();

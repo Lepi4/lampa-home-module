@@ -118,6 +118,7 @@ public static class Availability
         string orig = (string)c["original_title"] ?? (string)c["original_name"] ?? "";
         var queries = new[] { ru, orig }.Where(q => !string.IsNullOrWhiteSpace(q) && !reCjk.IsMatch(q)).Distinct().ToList();
         bool ruOrig = (string)c["original_language"] == "ru";
+        int minH = TorrentQuality.MinQualityHeight();
         JObject best = null;
         DateTimeOffset? latest = null;
         bool complete = queries.Count > 0;
@@ -143,6 +144,7 @@ public static class Availability
                 if (movie && int.TryParse(date, out int cardYear) && !ReleasePolicy.MovieYearFits(title, cardYear, ru + " " + orig)) continue;
                 if (ReleasePolicy.Hide(r, profileId)) continue;
                 if (ReleasePolicy.BlockedQuality(r, profileId, noCam ? CamBlock : null)) continue;
+                if (!TorrentQuality.AllowedForCap(r, 0, minH, strictUnknown: true)) continue;
                 if (!ruOrig && !ReleasePolicy.HasRuAudio(r)) continue;
                 if (DateTimeOffset.TryParse((string)r["PublishDate"], System.Globalization.CultureInfo.InvariantCulture,
                         System.Globalization.DateTimeStyles.AssumeUniversal, out var published)
@@ -179,8 +181,14 @@ public static class Availability
         if (id > 0 && LiftEnabledFor(profileId) && LiftRuntime.IsConfigured)
         {
             var lb = LiftBindings.GetTitle(media, id);
-            if ((string)lb?["status"] == "matched" && ((long?)lb?["item"] ?? 0) > 0)
-                c["lf_has"] = true;
+            long lfItemId = (long?)lb?["item"] ?? 0;
+            if ((string)lb?["status"] == "matched" && lfItemId > 0)
+            {
+                int minH = TorrentQuality.MinQualityHeight();
+                int lfMaxH = (int?)LiftPlaylistCache.Get(lfItemId, allowStale: true)?["max_quality_height"] ?? 0;
+                if (minH <= 0 || lfMaxH <= 0 || lfMaxH >= minH)
+                    c["lf_has"] = true;
+            }
         }
         if (id > 0 && TeamPlayEnabledFor(profileId))
         {

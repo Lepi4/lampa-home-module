@@ -48,17 +48,25 @@ function fixture(maxHeight = 0) {
   return { window, requests, dialogs, launched, fail, reply, descriptor, startMovie };
 }
 
-test('Movie launches straight to position check without pre-launch voice dialog and passes refreshed 4K URI', () => {
+test('Movie launches straight to auto-resume without modal or duplicate resolve when compatible and fresh', () => {
   const f = fixture(0); f.startMovie();
   assert.equal(f.dialogs.length, 0);
   f.reply('/home/lift/position-context', { compatible: true });
+  assert.equal(f.dialogs.length, 0);
+  assert.equal(f.launched.length, 1);
+  assert.equal(f.launched[0].url, 'https://media.example/old.mpd');
+  assert.equal(JSON.parse(f.launched[0].data.tl_meta)[0].r.voice_name, 'Дубляж');
+});
+
+test('Incompatible position-context shows modal and performs fresh resolve', () => {
+  const f = fixture(0); f.startMovie();
+  f.reply('/home/lift/position-context', { compatible: false });
   assert.equal(f.dialogs.length, 1);
   f.dialogs[0].onSelect({ decision: 'resume' });
   f.reply('/home/lift/resolve', f.descriptor('https://media.example/fresh.mpd', 'dash', 2160));
   assert.equal(f.launched.length, 1);
   assert.equal(f.launched[0].url, 'https://media.example/fresh.mpd');
   assert.equal(f.launched[0].data.max_height, 2160);
-  assert.equal(JSON.parse(f.launched[0].data.tl_meta)[0].r.voice_name, 'Дубляж');
 });
 
 test('Lift respects 720p max_height and HLS fallback without overwriting max_height to 1080', () => {
@@ -68,12 +76,21 @@ test('Lift respects 720p max_height and HLS fallback without overwriting max_hei
   f.reply('/home/lift/item?media=movie&tmdb=42', { matched: true, item: 99, last_voice: null, seasons: [] });
   f.reply('/home/lift/resolve', f.descriptor('https://media.example/master.m3u8', 'hls', 720));
   f.reply('/home/lift/position-context', { compatible: true });
-  f.dialogs[0].onSelect({ decision: 'start_zero' });
-  f.reply('/home/lift/resolve', f.descriptor('https://media.example/master.m3u8', 'hls', 720));
+  assert.equal(f.dialogs.length, 0);
   assert.equal(f.launched.length, 1);
   assert.equal(f.launched[0].data.max_height, 720);
   assert.equal(f.launched[0].data.home_mime, 'application/x-mpegURL');
   assert.equal(f.launched[0].data.lift_voice_rep, undefined);
+});
+
+test('no_stream_matching_quality shows quality error and never opens bindTitle for admin', () => {
+  const f = fixture(1080);
+  const errors = [];
+  f.window.HomeLift.open({ id: 42, title: 'Fixture' }, 'movie', null, null, (m) => errors.push(m));
+  f.reply('/home/lift/item?media=movie&tmdb=42', { matched: false, reason: 'no_stream_matching_quality', item: 99, candidates: [] });
+  assert.equal(f.dialogs.length, 0);
+  assert.equal(f.launched.length, 0);
+  assert.ok(errors.some(e => e.includes('1080p+')));
 });
 
 test('Series shows Seasons -> Episodes tree and launches chosen episode with last_voice', () => {

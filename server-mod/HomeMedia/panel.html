@@ -252,6 +252,7 @@
     { k: 'kpprof', n: 'Профиль Кинопаба', o: 'kp' },
     { k: 'wall', n: 'Обои', o: null },
     { k: 'theme', n: 'Тема оформления', o: [
+      ['', 'решает устройство'],
       ['off', 'Без темы (классика)'], ['auto', 'Авто по сезону'],
       ['christmas', 'Рождественские огни'], ['winter_snow', 'Тихий снегопад'],
       ['frost_crystal', 'Ледяной иней'], ['aurora', 'Северное сияние'],
@@ -262,6 +263,12 @@
       ['mist', 'Осенний туман'], ['cinema_gold', 'Кинозал (золото)'],
       ['starlight', 'Звёздное небо'], ['neon_vapor', 'Неоновый нуар'],
       ['cyber_grid', 'Кибер-сетка'], ['velvet_minimal', 'Бархатный минимум']
+    ] },
+    { k: 'themefx', n: 'Анимация темы', o: [
+      ['', 'решает устройство'],
+      ['auto', 'Авто (статика на слабых)'],
+      ['off', 'Только статика (без анимаций)'],
+      ['on', 'Полные анимации']
     ] }
   ];
   var walls = [], devList = [];
@@ -1105,6 +1112,44 @@
     })).then(function () { toast((name ? 'Обои применены' : 'Обои сняты') + ' · устройство подхватит в течение минуты'); load(); });
   }
 
+  function renderThemes(box) {
+    var themeDef = SETTINGS.filter(function (s) { return s.k === 'theme'; })[0];
+    var fxDef = SETTINGS.filter(function (s) { return s.k === 'themefx'; })[0];
+    box.appendChild(el('p', { class: 'muted', style: 'margin:0 0 8px;font-size:13px', text: 'Выберите тему оформления и режим анимаций для каждого устройства. На слабых приставках (≤4 ядер или ≤4 ГБ ОЗУ) в режиме «Авто» включается лёгкая статика без canvas и мигания.' }));
+    var offAll = el('button', { class: 'danger', text: 'Выключить тему на всех', onclick: function () {
+      if (!devList.length) { toast('Устройств пока нет'); return; }
+      Promise.all(devList.map(function (d) {
+        return api('/home/dev/set?dev=' + encodeURIComponent(d.id) + '&k=theme&v=off');
+      })).then(function () { toast('Темы выключены на всех устройствах · применятся в течение минуты'); load(); });
+    } });
+    box.appendChild(el('div', { class: 'row' }, offAll));
+    if (!devList.length) { box.appendChild(el('p', { class: 'muted', text: 'Устройств пока нет.' })); return; }
+    var tbl = el('div', { style: 'display:grid;gap:8px;margin-top:6px' });
+    devList.forEach(function (d) {
+      var cfg = d.cfg || {};
+      var tSel = el('select', { 'aria-label': 'Тема' });
+      (themeDef ? themeDef.o : [['off', 'Без темы']]).forEach(function (o) { tSel.appendChild(el('option', { value: o[0], text: o[1] })); });
+      tSel.value = cfg.theme == null ? '' : String(cfg.theme);
+      tSel.addEventListener('change', function () {
+        var v = tSel.value;
+        var url = '/home/dev/set?dev=' + encodeURIComponent(d.id) + '&k=theme' + (v !== '' ? '&v=' + encodeURIComponent(v) : '');
+        api(url).then(function (r) { toast(r.ok ? 'Тема сохранена · применится в течение минуты' : 'Не удалось сохранить'); });
+      });
+      var fSel = el('select', { 'aria-label': 'Анимация' });
+      (fxDef ? fxDef.o : [['auto', 'Авто']]).forEach(function (o) { fSel.appendChild(el('option', { value: o[0], text: o[1] })); });
+      fSel.value = cfg.themefx == null ? '' : String(cfg.themefx);
+      fSel.addEventListener('change', function () {
+        var v = fSel.value;
+        var url = '/home/dev/set?dev=' + encodeURIComponent(d.id) + '&k=themefx' + (v !== '' ? '&v=' + encodeURIComponent(v) : '');
+        api(url).then(function (r) { toast(r.ok ? 'Режим анимаций сохранён' : 'Не удалось сохранить'); });
+      });
+      tbl.appendChild(el('div', { class: 'row', style: 'justify-content:space-between;flex-wrap:wrap;gap:6px;padding:6px 8px;border:1px solid var(--line,rgba(255,255,255,.1));border-radius:8px' },
+        el('strong', { text: d.name || d.id, style: 'min-width:140px' }),
+        el('div', { class: 'row', style: 'margin:0;gap:6px' }, tSel, fSel)));
+    });
+    box.appendChild(tbl);
+  }
+
   function renderWalls(box) {
     var grid = el('div', { class: 'walls' });
     var who = el('select');
@@ -1780,6 +1825,18 @@
           .finally(function () { tog.disabled = false; });
       });
       availBox.appendChild(kv('Фильтр доступности', el('label', {}, tog, ' Строгий режим (strict)')));
+      var mqSel = el('select', { 'aria-label': 'Нижний порог качества' });
+      [['1080', 'Только 1080p и 4K (без 720p/SD)'], ['0', 'Без порога (всё, включая 720p/SD)']].forEach(function (o) {
+        mqSel.appendChild(el('option', { value: o[0], text: o[1] }));
+      });
+      mqSel.value = String(d.min_quality_height != null ? d.min_quality_height : 1080);
+      mqSel.addEventListener('change', function () {
+        var mv = Number(mqSel.value) || 0; mqSel.disabled = true;
+        api('/home/admin/availability', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ min_quality_height: mv }) })
+          .then(function (r) { if (r.ok && r.json) { drawAvail(r.json); toast(mv >= 1080 ? 'Нижний порог: 1080p+' : 'Нижний порог качества отключён'); } })
+          .finally(function () { mqSel.disabled = false; });
+      });
+      availBox.appendChild(kv('Порог качества (кроме Collaps)', mqSel));
       availBox.appendChild(kv('Кеш доступности', el('span', { class: 'muted', text: 'всего: ' + d.entries + ' · доступно: ' + d.ok + ' · отсеяно: ' + d.fail + ' · финальных: ' + d.final_count + ' · очередь: ' + d.queue + ' · ' + fmtBytes(d.cache_bytes || 0) })));
       availBox.appendChild(el('div', { class: 'row' }, el('button', { class: 'danger', text: 'Очистить кеш доступности', onclick: function () {
         if (!confirm('Очистить availability_cache.json и перепроверить карточки?')) return;
@@ -2024,6 +2081,7 @@
       renderVk(secIn(tabs.media, 'VK', 'наборы плейлистов'));
       renderYm(secIn(tabs.media, 'Яндекс.Музыка', 'привязка'), J(4));
       renderWeather(secIn(tabs.media, 'Погода', 'город для часов'));
+      renderThemes(secIn(tabs.media, 'Темы оформления', 'по устройствам и анимация', 'wide'));
       renderWalls(secIn(tabs.media, 'Обои', 'папка database/wallpapers', 'wide'));
 
       // 6. Службы и журналы
