@@ -29,14 +29,19 @@
     try { localStorage.setItem(CACHE_KEY, JSON.stringify(c)); } catch (e) {}
   }
 
-  function tmdbUrl(path) {
+  function tmdb(path, ok, fail) {
     var lang = Lampa.Storage.field('tmdb_lang') || 'ru';
     var sep = path.indexOf('?') >= 0 ? '&' : '?';
-    return Lampa.TMDB.api(path + sep + 'api_key=' + Lampa.TMDB.key() + '&language=' + lang);
-  }
-
-  function tmdb(path, ok, fail) {
-    $.ajax({ url: tmdbUrl(path), dataType: 'json', timeout: 15000, success: ok, error: fail });
+    var tail = path + sep + 'api_key=' + Lampa.TMDB.key() + '&language=' + lang;
+    var url = Lampa.TMDB.api(tail);
+    var fb = BASE + '/tmdb/api/3/' + tail.replace(/^\/+/, '');
+    $.ajax({
+      url: url, dataType: 'json', timeout: 15000, success: ok,
+      error: function () {
+        if (url === fb) return fail();
+        $.ajax({ url: fb, dataType: 'json', timeout: 15000, success: ok, error: fail });
+      }
+    });
   }
 
   // Карточка шоу (RAW/SmackDown) или PPV из TMDB; результат кешируется.
@@ -149,7 +154,11 @@
       }
     } catch (e) {}
   }
-  setInterval(paintMarks, 1200);
+  if (window.__home_dom_bus && typeof window.__home_dom_bus.on === 'function') {
+    window.__home_dom_bus.on(paintMarks);
+  } else {
+    setInterval(paintMarks, 1200);
+  }
 
   // ---------- части PPV: Day 1/2, Night 1/2, Part 1/2, D1/D2 и т.п. ----------
   // Файлы НЕ склеиваются: каждая часть — отдельный эпизод. Название события нужно только затем, чтобы обе части получили
@@ -409,7 +418,7 @@
           original_title: title,
           poster_path: m.poster_path || '',
           backdrop_path: m.backdrop_path || '',
-          img: '',
+          img: m.poster_path ? (BASE + '/tmdb/img/t/p/w300/' + String(m.poster_path).replace(/^\/+/, '')) : (BASE + '/wrestling/poster.svg'),
           overview: m.overview || '',
           vote_average: m.vote_average || 0,
           release_date: date,

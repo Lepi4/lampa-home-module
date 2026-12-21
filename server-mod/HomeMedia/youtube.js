@@ -242,7 +242,11 @@
         view.appendChild(b);
       }
     }
-    new MutationObserver(function () { if (!pending) { pending = true; setTimeout(mark, 150); } }).observe(document.body, { childList: true, subtree: true });
+    if (window.__home_dom_bus && typeof window.__home_dom_bus.on === 'function') {
+      window.__home_dom_bus.on(mark);
+    } else {
+      new MutationObserver(function () { if (!pending) { pending = true; setTimeout(mark, 350); } }).observe(document.body, { childList: true, subtree: true });
+    }
   })();
 
   function ytComponent(object) {

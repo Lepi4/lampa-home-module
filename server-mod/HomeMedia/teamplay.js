@@ -270,11 +270,15 @@
       }
     }
   };
-  var ttMoTimer = null;
-  if (typeof MutationObserver !== 'undefined' && document.body) {
-    new MutationObserver(function () { if (!ttMoTimer) ttMoTimer = setTimeout(function () { ttMoTimer = null; paintVisible(); }, 350); })
-      .observe(document.body, { childList: true, subtree: true });
+  if (window.__home_dom_bus && typeof window.__home_dom_bus.on === 'function') {
+    window.__home_dom_bus.on(paintVisible);
+  } else {
+    var ttMoTimer = null;
+    if (typeof MutationObserver !== 'undefined' && document.body) {
+      new MutationObserver(function () { if (!ttMoTimer) ttMoTimer = setTimeout(function () { ttMoTimer = null; paintVisible(); }, 350); })
+        .observe(document.body, { childList: true, subtree: true });
+    }
+    setInterval(paintVisible, 1200);
   }
-  setInterval(paintVisible, 1200);
   paintVisible();
 })();

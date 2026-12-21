@@ -6,6 +6,72 @@
   var BASE = '{localhost}';
   if (BASE.indexOf('{') === 0) BASE = location.origin;
 
+  // Shared idempotent DOM scan bus for badge plugins (kills 6 overlapping MutationObservers & 900ms intervals).
+  // Emergency rollback: localStorage.setItem('home_nobus', '1').
+  (function initDomBus() {
+    if (window.__home_dom_bus) return;
+    try { if (localStorage.getItem('home_nobus') === '1') return; } catch (e) {}
+    var NOISE_SEL = '.card__kstack,.card__kp,.card__lf,.card__tp,.card__tt,.card__an,.card__al,.cp-st,.yt-date,.wr-st,#home-theme-garland,#home-theme-bg,#home-theme-fx,#cp-clock';
+    var subs = [], timer = 0, mo = null, fbTimer = 0;
+    function paused() {
+      if (typeof document !== 'undefined' && document.hidden) return true;
+      try { if (window.Lampa && Lampa.Player && typeof Lampa.Player.opened === 'function' && Lampa.Player.opened()) return true; } catch (e) {}
+      return false;
+    }
+    function isNoiseNode(n) {
+      if (!n) return true;
+      if (n.nodeType !== 1) return true;
+      try { return !!(n.matches && n.matches(NOISE_SEL)); } catch (e) { return false; }
+    }
+    function isNoiseMutation(m) {
+      var t = m && m.target;
+      if (t && t.nodeType === 1 && t.closest && t.closest(NOISE_SEL)) return true;
+      var a = m.addedNodes, r = m.removedNodes;
+      var total = (a ? a.length : 0) + (r ? r.length : 0);
+      if (total === 0) return true;
+      for (var i = 0; a && i < a.length; i++) if (!isNoiseNode(a[i])) return false;
+      for (var j = 0; r && j < r.length; j++) if (!isNoiseNode(r[j])) return false;
+      return true;
+    }
+    function flush() {
+      timer = 0;
+      if (paused()) return;
+      for (var i = 0; i < subs.length; i++) {
+        (function (fn, delay) {
+          setTimeout(function () { if (!paused()) { try { fn(); } catch (e) {} } }, delay);
+        })(subs[i], i * 25);
+      }
+    }
+    function schedule() {
+      if (timer || paused()) return;
+      timer = setTimeout(flush, 350);
+    }
+    function ensureStarted() {
+      if (!mo && typeof MutationObserver !== 'undefined' && document.body) {
+        mo = new MutationObserver(function (muts) {
+          for (var i = 0; i < muts.length; i++) {
+            if (!isNoiseMutation(muts[i])) { schedule(); return; }
+          }
+        });
+        mo.observe(document.body, { childList: true, subtree: true });
+      }
+      if (!fbTimer) fbTimer = setInterval(function () { ensureStarted(); schedule(); }, 3500);
+    }
+    window.__home_dom_bus = {
+      on: function (fn) {
+        if (typeof fn !== 'function') return;
+        if (subs.indexOf(fn) < 0) subs.push(fn);
+        ensureStarted();
+      },
+      kick: schedule
+    };
+    try {
+      if (window.Lampa && Lampa.Listener && Lampa.Listener.follow) {
+        Lampa.Listener.follow('activity', function () { schedule(); });
+      }
+    } catch (e) {}
+  })();
+
   var ICON = '<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M21 3H3a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5v2h8v-2h5a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm0 14H3V5h18v12z"/></svg>';
   var PAGE = 100;
   var FAV_KEY = 'tv_fav_v1';
@@ -149,13 +215,17 @@
       if (!w) { if (st && st.parentNode) st.parentNode.removeChild(st); return; }
       if (!st) { st = document.createElement('style'); st.id = 'home-wall'; document.head.appendChild(st); }
       // обои — на главной и в списках; на карточке фильма остаётся её собственный фон из кадров (body получает класс cp-card)
-      st.textContent = 'body:not(.cp-card){background:#000 url("' + BASE + '/home/wallpaper?name=' + encodeURIComponent(w) + '") center/cover no-repeat fixed !important}body:not(.cp-card) .background{opacity:0 !important}';
+      st.textContent = 'body:not(.cp-card){background:#000 url("' + BASE + '/home/wallpaper?name=' + encodeURIComponent(w) + '") center/cover no-repeat scroll !important}body:not(.cp-card) .background{opacity:0 !important}';
     } catch (e) {}
   }
   // класс cp-card на body, пока открыта карточка (страница фильма/сериала)
-  setInterval(function () {
+  function syncCpCard() {
     try { var act = Lampa.Activity.active(); document.body.classList.toggle('cp-card', !!(act && act.component === 'full')); } catch (e) {}
-  }, 300);
+  }
+  try {
+    if (window.Lampa && Lampa.Listener && Lampa.Listener.follow) Lampa.Listener.follow('activity', syncCpCard);
+  } catch (e) {}
+  setInterval(function () { if (!document.hidden) syncCpCard(); }, 2000);
   var MAXHS = [{ v: 0, n: 'без ограничения (4K)' }, { v: 1080, n: 'до 1080p (FullHD)' }, { v: 720, n: 'до 720p' }];
   function getMaxH() { try { var v = parseInt(localStorage.getItem(MAXH_KEY), 10); return isNaN(v) ? 0 : v; } catch (e) { return 0; } }
   function maxHName() { for (var i = 0; i < MAXHS.length; i++) if (MAXHS[i].v === getMaxH()) return MAXHS[i].n; return getMaxH() + 'p'; }
@@ -916,12 +986,16 @@
         var row = S.peek().projection[h], ok = false;
         if (!row) return;
         try { Lampa.Timeline.update(copyJson(row)); ok = verifyApplied(h, row); } catch (e) { ok = false; }
-        if (ok) safeChange(function (n) { if (JSON.stringify(n.projection[h]) !== JSON.stringify(row)) return false; delete n.projection[h]; });
+        if (ok) safeChange(function (n) {
+          var cur = n.projection[h];
+          if (!cur || Math.abs((cur.time || 0) - (row.time || 0)) > 1 || Math.abs((cur.duration || 0) - (row.duration || 0)) > 1 || Math.abs((cur.percent || 0) - (row.percent || 0)) >= 0.1 || (cur.updated || 0) !== (row.updated || 0)) return false;
+          delete n.projection[h];
+        });
       });
     }
 
     function cycle() { if (!tryOpen() || !flushMemCapture()) return; drain(); pull(); setTimeout(push, 4000); }
-    setTimeout(cycle, 3000);
+    setTimeout(cycle, 5000);
     setInterval(cycle, 20000);
     // сразу после изменения отметки (серия досмотрена, пауза, сброс) собственное действие фиксируется целиком и уходит на сервер
     var pushTimer = 0;
@@ -1202,6 +1276,7 @@
       return saveState();
     }
     function project(){
+      if(!state.incoming||!state.incoming.length)return true;
       // Persist the incoming projection before touching Favorite; a restart can replay it.
       if(!saveState())return false;
       applying=true;
@@ -1254,7 +1329,7 @@
       if(!project()){busy=false;return;}
       push(function(ok){if(!ok){busy=false;return;}pull(function(){busy=false;});});
     }
-    setTimeout(cycle, 5000);
+    setTimeout(cycle, 7500);
     setInterval(cycle, 20000);
     var soon = 0;
     function pushSoon() { if(applying)return;capture();clearTimeout(soon);soon=setTimeout(cycle,2500); }
@@ -1534,6 +1609,7 @@
       if (activeRoot === root && activeObs) return;
       detachObserver();
       activeRoot = root;
+      var torT = 0, torPending = [];
       activeObs = new MutationObserver(function (muts) {
         if (curSpeed <= 0) return;
         for (var i = 0; i < muts.length; i++) {
@@ -1542,9 +1618,19 @@
             var n = added[j];
             if (!n || n.nodeType !== 1) continue;
             if (n.classList && (n.classList.contains('home-ch-badge') || n.classList.contains('home-ch-legend'))) continue;
-            if (n.classList && n.classList.contains('torrent-item')) decorateItem(n, null);
-            else if (n.querySelectorAll) n.querySelectorAll('.torrent-item').forEach(function (it) { decorateItem(it, null); });
+            torPending.push(n);
           }
+        }
+        if (torPending.length && !torT) {
+          torT = setTimeout(function () {
+            torT = 0;
+            var batch = torPending; torPending = [];
+            for (var k = 0; k < batch.length; k++) {
+              var el = batch[k];
+              if (el.classList && el.classList.contains('torrent-item')) decorateItem(el, null);
+              else if (el.querySelectorAll) el.querySelectorAll('.torrent-item').forEach(function (it) { decorateItem(it, null); });
+            }
+          }, 120);
         }
       });
       activeObs.observe(root, { childList: true, subtree: true });

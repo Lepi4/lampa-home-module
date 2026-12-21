@@ -145,15 +145,19 @@
     st.textContent = '.card__kstack{position:absolute;top:.45em;right:.45em;z-index:3;display:flex;flex-direction:column;align-items:flex-end;gap:.22em;max-width:calc(100% - .9em)}' +
       '.card__al{background:#29b6f6;color:#06202e;font-weight:700;font-size:.75em;line-height:1;padding:.22em .45em;border-radius:.3em;box-shadow:0 0 .3em rgba(0,0,0,.5);white-space:nowrap}';
     document.head.appendChild(st);
-    var t = null;
-    new MutationObserver(function () {
-      if (t) return;
-      t = setTimeout(function () { t = null; scan(); }, 400);
-    }).observe(document.body, { childList: true, subtree: true });
-    if (!window.__al_scan_timer) {
-      window.__al_scan_timer = setInterval(function () {
-        if (!alScanPaused()) scan();
-      }, 900);
+    if (window.__home_dom_bus && typeof window.__home_dom_bus.on === 'function') {
+      window.__home_dom_bus.on(function () { if (!alScanPaused()) scan(); });
+    } else {
+      var t = null;
+      new MutationObserver(function () {
+        if (t) return;
+        t = setTimeout(function () { t = null; scan(); }, 400);
+      }).observe(document.body, { childList: true, subtree: true });
+      if (!window.__al_scan_timer) {
+        window.__al_scan_timer = setInterval(function () {
+          if (!alScanPaused()) scan();
+        }, 900);
+      }
     }
     scan();
   }

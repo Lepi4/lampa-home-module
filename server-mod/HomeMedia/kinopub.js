@@ -1945,9 +1945,32 @@
         folders.forEach(function (c) { r.find('.settings-folder[data-component="' + c + '"]').remove(); });
         params.forEach(function (n) { r.find('.settings-param[data-name="' + n + '"]').remove(); });
       };
-      Lampa.Settings.listener.follow('open', function (e) { apply(e && e.body ? e.body : null); setTimeout(apply, 50); });
-      var mo = new MutationObserver(function () { apply(); });
-      mo.observe(document.body, { childList: true, subtree: true });
+      var settingsMo = null, settingsT = null;
+      function detachSettingsMo() {
+        if (settingsT) { clearTimeout(settingsT); settingsT = null; }
+        if (settingsMo) { try { settingsMo.disconnect(); } catch (e) {} settingsMo = null; }
+      }
+      function attachSettingsMo(rootNode) {
+        detachSettingsMo();
+        if (!rootNode || typeof MutationObserver === 'undefined') return;
+        settingsMo = new MutationObserver(function () {
+          if (settingsT) return;
+          settingsT = setTimeout(function () {
+            settingsT = null;
+            if (!document.body.contains(rootNode)) { detachSettingsMo(); return; }
+            apply(rootNode);
+          }, 80);
+        });
+        settingsMo.observe(rootNode, { childList: true, subtree: true });
+      }
+      Lampa.Settings.listener.follow('open', function (e) {
+        var rootNode = (e && e.body && e.body[0]) ? e.body[0] : (document.querySelector ? document.querySelector('.settings') : null);
+        apply(rootNode);
+        setTimeout(function () { apply(rootNode); }, 100);
+        setTimeout(function () { apply(rootNode); }, 350);
+        attachSettingsMo(rootNode);
+      });
+      Lampa.Settings.listener.follow('close', detachSettingsMo);
     } catch (e) {}
   }
 
@@ -2893,16 +2916,20 @@
       '.card__kp{background:#f9a825;color:#111;font-weight:700;font-size:.72em;line-height:1.15;padding:.22em .45em;border-radius:.3em;box-shadow:0 0 .3em rgba(0,0,0,.5);white-space:normal;text-align:right;max-width:100%}';
     document.head.appendChild(style);
     loadHasCache();
-    var t = null;
-    function scheduleScan() {
-      if (t) return;
-      t = setTimeout(function () { t = null; scanCards(); }, 350);
-    }
-    new MutationObserver(scheduleScan).observe(document.body, { childList: true, subtree: true });
-    if (!window.__kp_scan_timer) {
-      window.__kp_scan_timer = setInterval(function () {
-        if (!kpScanPaused()) scanCards();
-      }, 900);
+    if (window.__home_dom_bus && typeof window.__home_dom_bus.on === 'function') {
+      window.__home_dom_bus.on(function () { if (!kpScanPaused()) scanCards(); });
+    } else {
+      var t = null;
+      function scheduleScan() {
+        if (t) return;
+        t = setTimeout(function () { t = null; scanCards(); }, 350);
+      }
+      new MutationObserver(scheduleScan).observe(document.body, { childList: true, subtree: true });
+      if (!window.__kp_scan_timer) {
+        window.__kp_scan_timer = setInterval(function () {
+          if (!kpScanPaused()) scanCards();
+        }, 900);
+      }
     }
     scanCards();
   }
@@ -3230,7 +3257,13 @@
     blockShotsRow();
     promoteFireRow();
     window.__kp_placeMenu = placeMenu;
-    setInterval(placeMenu, 3000);
+    placeMenu();
+    var pmTries = 0, pmTimer = setInterval(function () {
+      pmTries++;
+      placeMenu();
+      if (pmTries >= 6 && $('.menu .menu__list [data-action="kp_movies"]').length) { clearInterval(pmTimer); pmTimer = 0; }
+      else if (pmTries >= 12) { clearInterval(pmTimer); pmTimer = 0; }
+    }, 2500);
     addPlexMenu();
     setTimeout(fixStack, 3500);
     setTimeout(fixStack, 8000);
@@ -3260,10 +3293,19 @@
       }
     } catch (e) {}
     // Сообщаем приложению выбранные в Lampa типы плеера: решение «встроенный/внешний» принимается нативно (Lampa зовёт AndroidJS.openPlayer мимо JS-обёрток)
+    var lastPlayerPrefs = '';
     function pushPlayerPrefs() {
-      try { if (window.AndroidJS && typeof AndroidJS.mcPlayerPrefs === 'function') AndroidJS.mcPlayerPrefs(String(Lampa.Storage.get('player', 'inner')), String(Lampa.Storage.get('player_torrent', 'inner'))); } catch (eP) {}
+      try {
+        if (!(window.AndroidJS && typeof AndroidJS.mcPlayerPrefs === 'function')) return;
+        var p1 = String(Lampa.Storage.get('player', 'inner'));
+        var p2 = String(Lampa.Storage.get('player_torrent', 'inner'));
+        var key = p1 + '|' + p2;
+        if (key === lastPlayerPrefs) return;
+        AndroidJS.mcPlayerPrefs(p1, p2);
+        lastPlayerPrefs = key;
+      } catch (eP) {}
     }
-    pushPlayerPrefs(); setInterval(pushPlayerPrefs, 3000);
+    pushPlayerPrefs(); setInterval(pushPlayerPrefs, 5000);
     // Страховка: Lampa зовёт AndroidJS.openPlayer напрямую (мимо Lampa.Android.openPlayer) — решение «встроенный/внешний» принимаем и здесь, по настройкам Lampa
     try {
       if (window.AndroidJS && typeof AndroidJS.openPlayer === 'function' && !window.__home_ajs_wrapped) {

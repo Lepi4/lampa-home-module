@@ -314,6 +314,7 @@
   };
 
   setInterval(function () {
+    if ((document.hidden && !pipMode) || (!fullOpen && !pipMode && !cardOpen)) return;
     updateFull();
     if (!cardOpen || !card) return;
     card.css('z-index', dialogOpen() ? 1 : 10050);

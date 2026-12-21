@@ -374,12 +374,14 @@
       }
     }
   }
+  function syncClockVis() {
+    var node = document.getElementById('cp-clock');
+    if (node) node.style.display = onCard() ? 'none' : '';
+  }
   function hookWeather() {
-    if (!window.__cpClock) window.__cpClock = setInterval(paintWeather, 10000);
-    if (!window.__cpClockPlace) window.__cpClockPlace = setInterval(function () {
-      var node = document.getElementById('cp-clock');
-      if (node) node.style.display = onCard() ? 'none' : '';
-    }, 400);
+    if (!window.__cpClock) window.__cpClock = setInterval(function () { if (!document.hidden) paintWeather(); }, 10000);
+    try { if (window.Lampa && Lampa.Listener && Lampa.Listener.follow) Lampa.Listener.follow('activity', syncClockVis); } catch (e) {}
+    if (!window.__cpClockPlace) window.__cpClockPlace = setInterval(function () { if (!document.hidden) syncClockVis(); }, 2000);
     paintWeather();
     Lampa.Listener.follow('full', function (e) {
       if (e.type !== 'complite') return;
@@ -388,16 +390,23 @@
         weatherCache = d; weatherAt = Date.now(); paintWeather();
       }});
     });
-    $.ajax({ url: BASE + '/home/weather', dataType: 'json', timeout: 8000, cache: false, success: function (d) {
-      weatherCache = d; weatherAt = Date.now(); paintWeather();
-    }});
+    setTimeout(function () {
+      $.ajax({ url: BASE + '/home/weather', dataType: 'json', timeout: 8000, cache: false, success: function (d) {
+        weatherCache = d; weatherAt = Date.now(); paintWeather();
+      }});
+    }, 4500);
   }
 
   function start() {
     hookSeriesInfo();
     hookFull();
     hookWeather();
-    setInterval(scan, 900);
+    if (window.__home_dom_bus && typeof window.__home_dom_bus.on === 'function') {
+      window.__home_dom_bus.on(scan);
+      scan();
+    } else {
+      setInterval(scan, 900);
+    }
   }
 
   if (window.appready) start();
