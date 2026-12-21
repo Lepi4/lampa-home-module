@@ -1143,8 +1143,12 @@ class HomePlayerActivity : Activity() {
         val bufSec = intent.getIntExtra("buffer_sec", -1)
         val loadControl = if (bufSec >= 0) {
             val ms = bufSec * 1000
+            val minMs = maxOf(ms, if (ms == 0) 1000 else 2000)
+            // Keep maxBuffer close to minBuffer so ExoPlayer reads continuously
+            // instead of closing the TCP window for 8s (causes server write timeouts & freezes).
+            val maxMs = minMs + 1500
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(maxOf(ms, 1000), maxOf(ms, 1000) + 8000, if (ms == 0) 250 else ms, if (ms == 0) 500 else ms)
+                .setBufferDurationsMs(minMs, maxMs, if (ms == 0) 500 else minOf(ms, 1500), if (ms == 0) 1000 else minOf(ms, 2500))
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
         } else if (!live) {
