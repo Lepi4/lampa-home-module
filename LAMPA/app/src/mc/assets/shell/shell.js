@@ -1043,11 +1043,17 @@
   function trimPosters() {
     var rows = $('rows');
     if (!rows || !posterObserver) return;
+    var vh = window.innerHeight || 1080, vw = window.innerWidth || 1920;
     var imgs = rows.querySelectorAll('img');
     for (var i = 0; i < imgs.length; i++) {
       var im = imgs[i];
       if (!im.src || im.getAttribute('data-poster-src')) continue;
-      if (im.closest && im.closest('.row.hidden')) {
+      var drop = !!(im.closest && im.closest('.row.hidden'));
+      if (!drop && im.getBoundingClientRect) {
+        var r = im.getBoundingClientRect();
+        if (r.bottom < -vh || r.top > vh * 2 || r.right < -vw || r.left > vw * 2) drop = true;
+      }
+      if (drop) {
         im.setAttribute('data-poster-src', im.src);
         im.removeAttribute('src');
         posterObserver.observe(im);
