@@ -307,7 +307,18 @@
   var GENRES = { 28: 'Боевик', 12: 'Приключения', 16: 'Мультфильм', 35: 'Комедия', 80: 'Криминал', 99: 'Документальный', 18: 'Драма', 10751: 'Семейный', 14: 'Фэнтези', 36: 'История', 27: 'Ужасы', 10402: 'Музыка', 9648: 'Детектив', 10749: 'Мелодрама', 878: 'Фантастика', 10770: 'ТВ-фильм', 53: 'Триллер', 10752: 'Военный', 37: 'Вестерн', 10759: 'Боевик и приключения', 10762: 'Детский', 10763: 'Новости', 10764: 'Реалити-шоу', 10765: 'НФ и фэнтези', 10766: 'Мыльная опера', 10767: 'Ток-шоу', 10768: 'Война и политика' };
   var COUNTRY = { US: 'США', RU: 'Россия', GB: 'Великобритания', JP: 'Япония', KR: 'Южная Корея', FR: 'Франция', DE: 'Германия', IN: 'Индия', CN: 'Китай', TR: 'Турция', IT: 'Италия', ES: 'Испания', CA: 'Канада', UA: 'Украина', BR: 'Бразилия', SE: 'Швеция', AU: 'Австралия', DK: 'Дания', NO: 'Норвегия', PL: 'Польша', MX: 'Мексика', HK: 'Гонконг', TW: 'Тайвань', TH: 'Таиланд', SU: 'СССР' };
   function infoOn() { return String((state.dev || {}).mc_info != null ? state.dev.mc_info : '1') !== '0'; }
-  var infoT = null, infoItem = null;
+  var infoT = null, infoItem = null, infoNodes = null;
+  function ensureInfoNodes(box) {
+    if (infoNodes && infoNodes.box === box) return infoNodes;
+    box.textContent = '';
+    var mk = function (cls) { var d = document.createElement('div'); d.className = cls; box.appendChild(d); return d; };
+    infoNodes = { box: box, it: mk('it'), io: mk('io'), im: mk('im'), ig: mk('ig'), io2: mk('io2') };
+    return infoNodes;
+  }
+  function setInfoLine(node, text) {
+    if (text) { if (node.textContent !== text) node.textContent = text; node.style.display = ''; }
+    else { if (node.textContent) node.textContent = ''; node.style.display = 'none'; }
+  }
   function showInfo(item) {
     infoItem = item;
     var box = $('info');
@@ -317,37 +328,40 @@
     infoT = setTimeout(function () {                       // небольшая задержка: при быстрой прокрутке описание не мигает
       var yt = !!item.published || item.channel_id !== undefined || (item.thumb && !item.poster_path);
       var col = !!item.is_collection || item.media_type === 'collection';
-      var h = '', meta = [];
+      var meta = [], orig = '', overview = '';
       var title = item.title || item.name || '';
-      h += '<div class="it">' + esc(title) + '</div>';
       if (col) {
         var cnt = parseInt(item.items_count, 10) || 0;
         var label = cnt > 0 ? ('Подборка · ' + cnt + ' ' + colWord(cnt)) : 'Подборка';
         meta.push(label);
-        if (item.username) meta.push(esc(item.username));
+        if (item.username) meta.push(item.username);
       } else if (yt) {
-        if (item.channel) meta.push(esc(item.channel));
+        if (item.channel) meta.push(item.channel);
         var dd = item.published ? dateLabel(item.published) : (item.ago || ''); if (dd) meta.push(dd);
         var du = fmtDur(item.duration); if (du) meta.push(du);
         if (item.views) meta.push(Math.round(item.views / 1000) + ' тыс. просмотров');
       } else {
-        var orig = item.original_title || item.original_name || '';
-        if (orig && orig !== title) h += '<div class="io">' + esc(orig) + '</div>';
+        var o = item.original_title || item.original_name || '';
+        if (o && o !== title) orig = o;
         var yr = String(item.release_date || item.first_air_date || '').slice(0, 4); if (yr) meta.push(yr);
         var tv = item.wrestling || item.media_type === 'tv' || !!item.name || !!item.first_air_date; meta.push(tv ? 'Сериал' : 'Фильм');
         if (item.origin_country && item.origin_country.length) meta.push(item.origin_country.map(function (c) { return COUNTRY[c] || c; }).join(', '));
         else if (item.countries_ru && item.countries_ru.length) meta.push(item.countries_ru.slice(0, 2).join(', '));
         if (item.vote_average > 0) meta.push('★ ' + item.vote_average.toFixed(1));
-        var q = item.release_quality || item.cp_quality || qcache(item); if (q) meta.push(esc(q));
+        var q = item.release_quality || item.cp_quality || qcache(item); if (q) meta.push(q);
         if (item.kp_new > 0) meta.push('новых серий: ' + item.kp_new);
       }
-      if (meta.length) h += '<div class="im">' + meta.join(' · ') + '</div>';
       var gs = item.genres_ru && item.genres_ru.length ? item.genres_ru : (item.genre_ids || []).map(function (g) { return GENRES[g]; }).filter(Boolean);
-      if (gs.length) h += '<div class="ig">' + esc(gs.join(' · ')) + '</div>';
-      if (item.wrestling && !item.overview) h += '<div class="io2">Raw, SmackDown и PPV по порядку выхода' + (item.wr_new ? ' · не просмотрено: ' + item.wr_new : '') + '</div>';
-      if (item.overview) h += '<div class="io2">' + esc(item.overview) + '</div>';
-      box.innerHTML = h; box.classList.remove('hidden');
-    }, 160);
+      if (item.overview) overview = item.overview;
+      else if (item.wrestling) overview = 'Raw, SmackDown и PPV по порядку выхода' + (item.wr_new ? ' · не просмотрено: ' + item.wr_new : '');
+      var n = ensureInfoNodes(box);
+      setInfoLine(n.it, title);
+      setInfoLine(n.io, orig);
+      setInfoLine(n.im, meta.join(' · '));
+      setInfoLine(n.ig, gs.join(' · '));
+      setInfoLine(n.io2, overview);
+      box.classList.remove('hidden');
+    }, 80);
   }
   function esc(t) { return String(t == null ? '' : t).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
   function colWord(n) { n = Math.abs(n) % 100; if (n > 10 && n < 20) return 'тайтлов'; var r = n % 10; return r === 1 ? 'тайтл' : (r >= 2 && r <= 4 ? 'тайтла' : 'тайтлов'); }
@@ -363,23 +377,25 @@
     var items = nav[r].items;
     if (!items.length) return;
     c = Math.max(0, Math.min(items.length - 1, c));
+    // Read layout metrics before mutating classes/scroll to avoid forced reflow
+    var prev = state.r, e = items[c], strip = nav[r].strip;
+    var sc = $('scroll'), row = nav[r].box, appsEl = $('apps');
+    var wantStrip = -1;
+    if (strip && strip.scrollWidth > strip.clientWidth) {
+      wantStrip = Math.max(0, e.offsetLeft - strip.clientWidth * 0.18);
+    }
+    var wantScroll = -1;
+    if (nav[r].id === 'bar' || nav[r].id === 'apps') wantScroll = 0;
+    else if (row && !soft && appsEl) wantScroll = Math.max(0, row.offsetTop - appsEl.offsetTop - (r > 1 ? 10 : 0));
+
     clearFocus();
-    // ряд, из которого ушёл фокус, показываем с начала: иначе прокрученная лента прячет первые карточки (например, Wrestling)
-    var prev = state.r;
     if (prev !== r && nav[prev] && nav[prev].strip) nav[prev].strip.scrollLeft = 0;
     state.r = r; state.c = c; state.mem[nav[r].id] = c;
-    var e = items[c];
     e.classList.add('focus');
+    if (wantStrip >= 0) strip.scrollLeft = wantStrip;
+    if (wantScroll >= 0) sc.scrollTop = wantScroll;
     for (var near = Math.max(0, c - 2); near <= Math.min(items.length - 1, c + 6); near++) loadCardPoster(items[near]);
     showInfo(e._item || null);
-    var strip = nav[r].strip;
-    if (strip && strip.scrollWidth > strip.clientWidth) {
-      var want = e.offsetLeft - strip.clientWidth * 0.18;
-      strip.scrollLeft = Math.max(0, want);
-    }
-    var sc = $('scroll'), row = nav[r].box;
-    if (row && !soft) sc.scrollTop = Math.max(0, row.offsetTop - $('apps').offsetTop - (r > 1 ? 10 : 0));
-    if (nav[r].id === 'bar' || nav[r].id === 'apps') sc.scrollTop = 0;
   }
 
   function move(dr, dc) {
@@ -1020,7 +1036,7 @@
     if (!window.IntersectionObserver) { img.src = src; return; }
     if (!posterObserver) posterObserver = new IntersectionObserver(function (entries) {
       entries.forEach(function (entry) { if (entry.isIntersecting) loadPoster(entry.target); });
-    }, { rootMargin: '400px 900px' });
+    }, { rootMargin: '150px 300px' });
     img.setAttribute('data-poster-src', src);
     posterObserver.observe(img);
   }
@@ -1448,8 +1464,10 @@
     sys('ТВ', '📺', function () { MC.tv(); });
     pins.forEach(function (pk) {
       var a = byPkg[pk]; if (!a) return;
-      var t = el('div', 'app'); var im = document.createElement('img');
-      var ic = MC.icon(a.p); if (ic) im.src = 'data:image/png;base64,' + ic; t.appendChild(im);
+      var t = el('div', 'app'); var im = document.createElement('img'); im.decoding = 'async';
+      if (MC.iconUrl) im.src = MC.iconUrl(a.p);
+      else { var ic = MC.icon(a.p); if (ic) im.src = 'data:image/png;base64,' + ic; }
+      t.appendChild(im);
       t.appendChild(el('span', null, a.l)); t._act = function () { MC.launch(a.p); }; t._pkg = a.p; t._label = a.l; strip.appendChild(t);
     });
     if ((state.dev || {}).mc_ym === '1') sys('Яндекс Музыка', '♫', function () {
@@ -1757,6 +1775,7 @@
 
   // обновления: периодически и при возвращении на экран; ленты меняются по месту
   setInterval(function () {
+    if (document.hidden) return;
     if(!state.setupOpen&&refreshUserPolicy())return;
     if(!state.setupOpen&&state.server){refreshMyChannels();refreshMyVk();}
     if (!state.setupOpen && state.server) api('/home/kp/lists', function (d) {

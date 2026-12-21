@@ -922,7 +922,7 @@ class HomePlayerActivity : Activity() {
         srcBtn = ctl("⇄", 20f) { pickSource() }.apply { contentDescription = "Источник канала" }
         srcBtn.visibility = View.GONE
         extBtn = ctl("↗", 20f) { openExternal() }.apply { contentDescription = "Внешний плеер" }
-        if (kinoPubSource) extBtn.visibility = View.GONE
+        if (kinoPubSource || liftSource) extBtn.visibility = View.GONE
         rightG.addView(srcBtn); rightG.addView(qualityBtn); rightG.addView(audioBtn); rightG.addView(subsBtn); rightG.addView(extBtn)
         rightG.addView(ctl("⚙", 20f) { showPlaybackSettings() }.apply { contentDescription = "Настройки плеера" })
 
@@ -1440,6 +1440,7 @@ class HomePlayerActivity : Activity() {
                     } else if (live) scheduleLiveRetry("eof") else { completed = true; closePlayer() }
                 }
                 if (state == Player.STATE_READY) {
+                    if (liftSource) liftRetryCount = 0
                     if (checkingResumeDuration) {
                         checkingResumeDuration = false
                         if (player.currentMediaItemIndex == startIndex) {
@@ -1505,6 +1506,37 @@ class HomePlayerActivity : Activity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (liftSource && error.errorCode in 2000..2999 && liftRetryCount < 2) {
+                    var fatalHttp = false
+                    var cause: Throwable? = error.cause
+                    var depth = 0
+                    while (cause != null && depth < 10) {
+                        if (cause is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
+                            && cause.responseCode in setOf(401, 403, 404, 410)) {
+                            fatalHttp = true
+                            break
+                        }
+                        cause = cause.cause
+                        depth++
+                    }
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    if (!fatalHttp && nowMs - liftLastRetryAt > 2500L) {
+                        liftRetryCount++
+                        liftLastRetryAt = nowMs
+                        val idx = player.currentMediaItemIndex
+                        val pos = maxOf(player.currentPosition, tlPos[idx] ?: 0L).coerceAtLeast(0L)
+                        android.util.Log.w("HomeLift", "HTTP recovery retry=$liftRetryCount pos=$pos code=${error.errorCodeName}")
+                        Toast.makeText(this@HomePlayerActivity, "Переподключение Lift ($liftRetryCount/2)…", Toast.LENGTH_SHORT).show()
+                        ui.postDelayed({
+                            if (!finished && ::player.isInitialized) {
+                                player.seekTo(idx, pos)
+                                player.prepare()
+                                player.play()
+                            }
+                        }, 800L)
+                        return
+                    }
+                }
                 if (capturePilot && (error.errorCode in 2000..2999 || error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW)) {
                     var is410 = false
                     var cause: Throwable? = error.cause
@@ -3059,6 +3091,11 @@ class HomePlayerActivity : Activity() {
                 .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, listOf(ti))).build()
             if (liftSource) {
                 tlMeta?.optJSONObject(tlCur)?.optJSONObject("r")?.put("voice_name", label)
+                saveAudioMemory(label, g.getTrackFormat(ti).language ?: "")
+                if (!live && tlMeta != null && homeBase.isNotBlank()) {
+                    ui.removeCallbacks(tlTick)
+                    ui.post(tlTick)
+                }
             } else saveAudioMemory(label, g.getTrackFormat(ti).language ?: "")
         }
     }
@@ -3124,6 +3161,9 @@ class HomePlayerActivity : Activity() {
         }
     }
 
+    private var liftRetryCount = 0
+    private var liftLastRetryAt = 0L
+
     private fun pickResize() {
         show("Формат", resizeNames.toList(), resizeIdx) { i ->
             resizeIdx = i
@@ -3134,7 +3174,7 @@ class HomePlayerActivity : Activity() {
     // ---------- завершение ----------
 
     private fun openExternal() {
-        if (live || kinoPubSource || !::player.isInitialized || finished) return
+        if (live || kinoPubSource || liftSource || !::player.isInitialized || finished) return
         val installed = listOf("net.gtvbox.videoplayer", "net.gtvbox.vimuhd").any {
             try { packageManager.getPackageInfo(it, 0); true } catch (_: Exception) { false }
         }

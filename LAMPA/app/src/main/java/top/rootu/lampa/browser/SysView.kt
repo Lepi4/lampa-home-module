@@ -43,6 +43,10 @@ import top.rootu.lampa.helpers.isAttachedToWindowCompat
 class SysView(override val mainActivity: MainActivity, override val viewResId: Int) : Browser {
     private var browser: WebView? = null
     private val profileLoadGeneration = AtomicLong()
+    private val headTagRegex by lazy { Regex("<head[^>]*>", RegexOption.IGNORE_CASE) }
+    private val cachedProfileStart by lazy {
+        mainActivity.assets.open("profile-start.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+    }
     private var lastLoadedUrl: String? = null
     private var rendererCrashAt = 0L
     private var rendererCrashStreak = 0
@@ -114,9 +118,8 @@ class SysView(override val mainActivity: MainActivity, override val viewResId: I
                     val code = c.responseCode
                     if (code !in 200..299) throw java.io.IOException("Root HTTP $code")
                     val html = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    val script = mainActivity.assets.open("profile-start.js").bufferedReader().use { it.readText() }
-                    val bootstrap = "<script>window.__home_scope=" + owner.toString().replace("<", "\\u003c") + ";" + script + "</script>"
-                    val match = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(html)
+                    val bootstrap = "<script>window.__home_scope=" + owner.toString().replace("<", "\\u003c") + ";" + cachedProfileStart + "</script>"
+                    val match = headTagRegex.find(html)
                     val result = if (match != null) html.substring(0, match.range.last + 1) + bootstrap + html.substring(match.range.last + 1) else bootstrap + html
                     WebResourceResponse("text/html", "UTF-8", 200, "OK", mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(result.toByteArray(Charsets.UTF_8)))
                 } catch (_: Exception) {
@@ -415,6 +418,19 @@ class SysView(override val mainActivity: MainActivity, override val viewResId: I
         lastLoadedUrl = url
         if (!isHomeRoot(url)) { browser?.loadUrl(url); return }
         val generation = profileLoadGeneration.incrementAndGet()
+        val snap = ProfileRuntime.snapshot()
+        val base = mainActivity.appUrl.trim().trimEnd('/')
+        val freshReady = snap.optBoolean("ready", false)
+            && snap.optString("server_base") == base
+            && (snap.optBoolean("legacy", false) || snap.optLong("expires_at") > System.currentTimeMillis() + 30_000L)
+        if (freshReady) {
+            mainActivity.runOnUiThread {
+                if (generation != profileLoadGeneration.get() || isDestroyed) return@runOnUiThread
+                val cookie = if (snap.optBoolean("profiles_enabled", false)) "home_session=" + snap.optString("token") + "; Path=/; HttpOnly; SameSite=Lax" else "home_session=; Path=/; Max-Age=0"
+                CookieManager.getInstance().setCookie(url, cookie) { if(generation==profileLoadGeneration.get()&&!isDestroyed)browser?.loadUrl(url) }
+            }
+            return
+        }
         Thread {
             ProfileRuntime.bootstrap(mainActivity, mainActivity.appUrl)
             val owner = ProfileRuntime.snapshot()

@@ -50,8 +50,11 @@ import java.util.concurrent.Executors
 class ShellHost(private val a: MainActivity) : McHostApi {
     private val appUpdater by lazy { ServerAppUpdater(a) { shown } }
     private lateinit var web: WebView
-    private val pool = Executors.newFixedThreadPool(48)
+    private val pool = Executors.newFixedThreadPool(16)
+    private val fastPool = Executors.newFixedThreadPool(4)
     private val iconCache = LruCache<String, String>(200)
+    private val iconWebpCache = LruCache<String, ByteArray>(200)
+    private val iconDiskDir by lazy { java.io.File(a.cacheDir, "app-icons").apply { mkdirs() } }
     private val ui = android.os.Handler(android.os.Looper.getMainLooper())
     private var lastRestartAt = 0L
     private var destroyed = false
@@ -100,7 +103,67 @@ class ShellHost(private val a: MainActivity) : McHostApi {
     private var wakeReloadAt = 0L
     private var lastShellReloadAt = 0L
 
+    private fun iconWebpBytes(pkg: String): ByteArray? {
+        if (pkg.isBlank() || pkg.contains('/') || pkg.contains("..")) return null
+        iconWebpCache.get(pkg)?.let { return it }
+        val disk = java.io.File(iconDiskDir, pkg.replace(Regex("[^a-zA-Z0-9._-]"), "_") + ".webp")
+        if (disk.exists() && disk.length() > 0) {
+            try {
+                val bytes = disk.readBytes()
+                iconWebpCache.put(pkg, bytes)
+                return bytes
+            } catch (_: Exception) {}
+        }
+        return try {
+            val d = a.packageManager.getApplicationIcon(pkg)
+            val sz = 72
+            val bmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888)
+            val bytes = try {
+                val cv = Canvas(bmp)
+                val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG)
+                if (d is BitmapDrawable && d.bitmap != null) {
+                    cv.drawBitmap(d.bitmap, null, android.graphics.Rect(0, 0, sz, sz), paint)
+                } else {
+                    d.setBounds(0, 0, sz, sz)
+                    d.draw(cv)
+                }
+                val bo = ByteArrayOutputStream()
+                @Suppress("DEPRECATION")
+                val fmt = if (Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP
+                bmp.compress(fmt, 80, bo)
+                bo.toByteArray()
+            } finally {
+                bmp.recycle()
+            }
+            iconWebpCache.put(pkg, bytes)
+            try {
+                val tmp = java.io.File(iconDiskDir, disk.name + ".tmp-" + Thread.currentThread().id)
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(disk)) tmp.delete()
+            } catch (_: Exception) {}
+            bytes
+        } catch (_: Exception) { null }
+    }
+
     private val shellClient = object : WebViewClient() {
+        override fun shouldInterceptRequest(view: WebView?, request: android.webkit.WebResourceRequest?): android.webkit.WebResourceResponse? {
+            val uri = request?.url ?: return null
+            if (uri.host == "mc-assets.local" && uri.path?.startsWith("/icon/") == true) {
+                val pkg = uri.path!!.removePrefix("/icon/").removeSuffix(".webp")
+                val bytes = iconWebpBytes(pkg) ?: return android.webkit.WebResourceResponse(
+                    "image/webp", null, 404, "Not Found",
+                    mapOf("Cache-Control" to "no-store"),
+                    java.io.ByteArrayInputStream(ByteArray(0))
+                )
+                return android.webkit.WebResourceResponse(
+                    "image/webp", null, 200, "OK",
+                    mapOf("Cache-Control" to "public, max-age=86400"),
+                    java.io.ByteArrayInputStream(bytes)
+                )
+            }
+            return null
+        }
+
         override fun onPageFinished(view: WebView?, url: String?) {
             if (destroyed || view == null || view !== web) return
             flushSearch()
@@ -520,6 +583,7 @@ class ShellHost(private val a: MainActivity) : McHostApi {
         appUpdater.destroy()
         ui.removeCallbacks(watchdog)
         pool.shutdownNow()
+        fastPool.shutdownNow()
         cancelReconnect()
         try { a.unregisterReceiver(powerReceiver) } catch (_: IllegalArgumentException) {}
         if (networkRegistered) try { connectivity.unregisterNetworkCallback(networkCallback) } catch (_: Exception) {}
@@ -540,6 +604,16 @@ class ShellHost(private val a: MainActivity) : McHostApi {
         }
         @JavascriptInterface fun profileRefresh(): String = top.rootu.lampa.ProfileRuntime.refresh(a.appUrl)
         private val refreshing=java.util.concurrent.atomic.AtomicBoolean(false)
+        @JavascriptInterface fun iconUrl(pkg: String): String =
+            "https://mc-assets.local/icon/" + android.net.Uri.encode(pkg) + ".webp"
+
+        @JavascriptInterface fun profileBootAsync(pin: String) {
+            pool.execute {
+                val res = profileBoot(pin)
+                js("window.__mc&&window.__mc.profileBooted&&window.__mc.profileBooted($res)")
+            }
+        }
+
         @JavascriptInterface fun profileRefreshAsync(generation:Int) {
             if(!refreshing.compareAndSet(false,true))return
             pool.execute {

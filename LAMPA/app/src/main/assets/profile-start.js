@@ -8,8 +8,9 @@ var shared = /^(torrserver_url|torrserver_url_two|tv_afr_v1|home_maxh_v1|home_th
 var store = window.localStorage, proto = Storage.prototype;
 var get = proto.getItem, set = proto.setItem, remove = proto.removeItem, key = proto.key;
 function scoped(k) { k=String(k); return shared.test(k) ? k : prefix+k; }
-var storageListeners=[];
-function write(k,v){set.call(store,scoped(k),v);storageListeners.slice().forEach(function(fn){try{fn(String(k),String(v));}catch(e){}});}
+var storageListeners=[],cachedVisibleKeys=null;
+function invKeys(){cachedVisibleKeys=null;}
+function write(k,v){set.call(store,scoped(k),v);invKeys();storageListeners.slice().forEach(function(fn){try{fn(String(k),String(v));}catch(e){}});}
 window.HomeStorage={getItem:function(k){return get.call(store,scoped(k));},setItem:write,onChange:function(fn){storageListeners.push(fn);}};
 // The legacy origin belongs only to the primary adult. Copy without deleting it, for rollback.
 if (profile.id === 'u_default' && !get.call(store, prefix+'__imported')) {
@@ -22,15 +23,15 @@ if(get.call(store,'language')===null)set.call(store,'language','ru');
 if(get.call(store,'home_maxh_v1')===null){var sm=get.call(store,prefix+'home_maxh_v1');if(sm!==null)set.call(store,'home_maxh_v1',sm);}
 proto.getItem=function(k){return get.call(this,this===store?scoped(k):k);};
 proto.setItem=function(k,v){return this===store?write(k,v):set.call(this,k,v);};
-proto.removeItem=function(k){return remove.call(this,this===store?scoped(k):k);};
-proto.clear=function(){if(this!==store){while(this.length)remove.call(this,key.call(this,0));return;}var ks=[];for(var i=0;i<this.length;i++){var k=key.call(this,i);if(k.indexOf(prefix)===0)ks.push(k);}ks.forEach(function(k){remove.call(store,k);});};
+proto.removeItem=function(k){invKeys();return remove.call(this,this===store?scoped(k):k);};
+proto.clear=function(){invKeys();if(this!==store){while(this.length)remove.call(this,key.call(this,0));return;}var ks=[];for(var i=0;i<this.length;i++){var k=key.call(this,i);if(k.indexOf(prefix)===0)ks.push(k);}ks.forEach(function(k){remove.call(store,k);});};
 // Property access, key enumeration and backup/export must see this profile only as well.
 var rawLength=Object.getOwnPropertyDescriptor(Storage.prototype,'length').get;
-function visibleKeys(){var out=[];for(var i=0;i<rawLength.call(store);i++){var k=key.call(store,i);if(k.indexOf(prefix)===0)out.push(k.substring(prefix.length));else if(shared.test(k))out.push(k);}return out;}
+function visibleKeys(){if(cachedVisibleKeys)return cachedVisibleKeys;var out=[];for(var i=0;i<rawLength.call(store);i++){var k=key.call(store,i);if(k.indexOf(prefix)===0)out.push(k.substring(prefix.length));else if(shared.test(k))out.push(k);}cachedVisibleKeys=out;return out;}
 var facade=new Proxy(store,{
- get:function(target,p){if(p==='length')return visibleKeys().length;if(p==='getItem')return function(k){return get.call(store,scoped(k));};if(p==='setItem')return write;if(p==='removeItem')return function(k){return remove.call(store,scoped(k));};if(p==='clear')return function(){visibleKeys().forEach(function(k){if(!shared.test(k))remove.call(store,scoped(k));});};if(p==='key')return function(i){return visibleKeys()[i]||null;};if(typeof p!=='string'||p==='constructor'||p==='toString')return Reflect.get(target,p,target);return get.call(store,scoped(p));},
+ get:function(target,p){if(p==='length')return visibleKeys().length;if(p==='getItem')return function(k){return get.call(store,scoped(k));};if(p==='setItem')return write;if(p==='removeItem')return function(k){invKeys();return remove.call(store,scoped(k));};if(p==='clear')return function(){visibleKeys().forEach(function(k){if(!shared.test(k))remove.call(store,scoped(k));});invKeys();};if(p==='key')return function(i){return visibleKeys()[i]||null;};if(typeof p!=='string'||p==='constructor'||p==='toString')return Reflect.get(target,p,target);return get.call(store,scoped(p));},
  set:function(target,p,v){write(p,v);return true;},
- deleteProperty:function(target,p){remove.call(store,scoped(p));return true;},
+ deleteProperty:function(target,p){invKeys();remove.call(store,scoped(p));return true;},
  ownKeys:function(){return visibleKeys();},
  has:function(target,p){return typeof p==='string'&&get.call(store,scoped(p))!==null;},
  getOwnPropertyDescriptor:function(target,p){var v=get.call(store,scoped(p));return v===null?undefined:{value:v,writable:true,enumerable:true,configurable:true};}

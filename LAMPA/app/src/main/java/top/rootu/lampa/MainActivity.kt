@@ -422,6 +422,12 @@ class MainActivity : BaseActivity(),
         if (viMuLaunch != null) viMuHandler.postDelayed(viMuSampler, 1_000L)
         if (BuildConfig.APPLICATION_ID.endsWith(".mc")) {
             try {
+                if (appUrl.isNotBlank()) {
+                    val bootUrl = appUrl
+                    CoroutineScope(Dispatchers.IO).launch {
+                        try { ProfileRuntime.bootstrap(this@MainActivity, bootUrl) } catch (_: Exception) {}
+                    }
+                }
                 mcHost = Class.forName("top.rootu.lampa.shell.ShellHost").getConstructor(MainActivity::class.java).newInstance(this) as McHostApi
                 mcHost?.attach(if (mcLauncherSearchQuery(intent) != null) false else if (mcRecreated) (mcShellHidden && !mcReturnToShell) else !mcIsHomeIntent(intent))
                 mcLauncherSearchQuery(intent)?.let { mcHost?.search(it) }
