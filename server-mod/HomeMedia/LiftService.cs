@@ -62,7 +62,17 @@ public sealed class LiftService
         var card = target.IsDirect ? null : await KpMap.TmdbCard(target.Media, target.Tmdb);
         string origLang = (string)card?["original_language"];
 
-        var d = await LiftStreamPolicy.DescribeAsync(client, entry, videoDomains, maxHeight, origLang, vp9Hw, ct);
+        JObject d;
+        try
+        {
+            d = await LiftStreamPolicy.DescribeAsync(client, entry, videoDomains, maxHeight, origLang, vp9Hw, ct);
+        }
+        catch (LiftQualityFilteredException ex)
+        {
+            if (ex.RawMaxHeight > 0 && LiftPlaylistCache.RecordQualityHeight(itemId, ex.RawMaxHeight) && !target.IsDirect)
+                AltsController.InvalidateLift(target.Media, target.Tmdb);
+            throw;
+        }
         if (LiftPlaylistCache.RecordQualityHeight(itemId, (int?)d["raw_max_height"] ?? (int?)d["quality_height"] ?? 0) && !target.IsDirect)
             AltsController.InvalidateLift(target.Media, target.Tmdb);
         var voices = d["voices"] as JArray;

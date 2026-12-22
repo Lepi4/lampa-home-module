@@ -118,6 +118,7 @@ public static class LiftOnlyStore
     public static List<JObject> List(string media = null)
     {
         long now = HomeDb.Now();
+        int minH = TorrentQuality.MinQualityHeight();
         lock (storeLock)
         {
             var db = LoadLocked();
@@ -126,6 +127,12 @@ public static class LiftOnlyStore
             {
                 if (p.Value is not JObject o || now - ((long?)o["at"] ?? 0) > TtlMs) continue;
                 if (!string.IsNullOrEmpty(media) && (string)o["media_type"] != media) continue;
+                long lid = (long?)o["lift_id"] ?? 0;
+                if (minH > 0 && lid > 0)
+                {
+                    int knownMaxH = (int?)LiftPlaylistCache.Get(lid, allowStale: true)?["max_quality_height"] ?? 0;
+                    if (knownMaxH > 0 && knownMaxH < minH) continue;
+                }
                 var copy = (JObject)o.DeepClone();
                 copy.Remove("at");
                 list.Add(copy);

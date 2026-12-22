@@ -65,6 +65,13 @@ public static class LiftAudioPolicy
     }
 }
 
+public sealed class LiftQualityFilteredException : Exception
+{
+    public int RawMaxHeight { get; }
+    public LiftQualityFilteredException(int rawMaxHeight, string message = "no_stream_matching_quality") : base(message)
+        => RawMaxHeight = rawMaxHeight;
+}
+
 public static class LiftVp9Policy
 {
     public const int FixedHeight = 1080;
@@ -182,7 +189,10 @@ public static class LiftVp9Policy
             .ThenBy(v => (string)v["id"], StringComparer.Ordinal)
             .ToList();
         if (ordered.Count == 0)
-            throw new InvalidDataException(minH > 0 ? "no_stream_matching_quality" : (cap >= 1080 ? "lift_1080_unavailable" : "lift_vp9_unavailable"));
+        {
+            if (minH > 0) throw new LiftQualityFilteredException(rawMaxHeight);
+            throw new InvalidDataException(cap >= 1080 ? "lift_1080_unavailable" : "lift_vp9_unavailable");
+        }
 
         int bestClass = (int)ordered[0]["quality_class"];
         string bestId = (string)ordered[0]["id"];
@@ -294,7 +304,11 @@ public static class LiftVp9Policy
             }
         }
 
-        if (variants.Count == 0) throw new InvalidDataException(minH > 0 ? "no_stream_matching_quality" : "lift_hls_no_variants");
+        if (variants.Count == 0)
+        {
+            if (minH > 0) throw new LiftQualityFilteredException(rawMaxHeight);
+            throw new InvalidDataException("lift_hls_no_variants");
+        }
         int bestClass = variants.Max(v => (int)v["quality_class"]);
 
         var rawVoices = new List<JObject>();
@@ -363,7 +377,7 @@ public static class LiftStreamPolicy
                 string xml = await client.Mpd(dashUrl, ct, videoDomains);
                 return LiftVp9Policy.Describe(entry, xml, cap, originalLanguage);
             }
-            catch (InvalidDataException ex) when (ex.Message is "lift_1080_unavailable" or "lift_vp9_unavailable" or "no_stream_matching_quality" && !string.IsNullOrEmpty(hlsUrl))
+            catch (Exception ex) when (ex is InvalidDataException or LiftQualityFilteredException && ex.Message is "lift_1080_unavailable" or "lift_vp9_unavailable" or "no_stream_matching_quality" && !string.IsNullOrEmpty(hlsUrl))
             {
                 // Fall back to HLS only when VP9 lacks a suitable representation, never on security errors.
             }

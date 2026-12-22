@@ -34,7 +34,10 @@
       error: function (x) {
         if (!c.attempt.valid()) return;
         var code = x.responseJSON && x.responseJSON.error;
-        finish(c, false, code === 'lift_1080_unavailable' ? 'Lift: нет подходящего качества' : (code || 'Lift не отвечает'));
+        var msg = (code === 'lift_1080_unavailable' || code === 'no_stream_matching_quality')
+          ? 'Lift: нет видео в качестве 1080p+'
+          : (code || 'Lift не отвечает');
+        finish(c, false, msg);
       }
     });
     manager.requests.push(xhr);
