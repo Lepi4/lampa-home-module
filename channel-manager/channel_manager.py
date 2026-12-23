@@ -23,6 +23,7 @@ import argparse
 import gzip
 import io
 import time
+import shutil
 from collections import Counter as _Counter, deque
 from urllib.parse import quote, unquote, urljoin, urlsplit
 from xml.etree import ElementTree
@@ -30,6 +31,82 @@ from aiohttp import web
 from contextlib import contextmanager
 
 __version__ = "2026.11.29.1"
+
+# ─── TCP DIAGNOSTICS (freeze snapshot via ss -tinH) ──────────────────────────
+_TCP_DIAG_TASKS: set[asyncio.Task] = set()
+_TCP_DIAG_SEM: asyncio.Semaphore | None = None
+_SS_BIN = shutil.which("ss") or "/bin/ss"
+
+
+def _normalize_ip(addr: str) -> str:
+    s = (addr or "").strip().strip("[]")
+    if s.lower().startswith("::ffff:"):
+        s = s[7:]
+    return s
+
+
+def _parse_ss_tin(text: str, peer_ip: str, peer_port: int) -> str:
+    target_ip = _normalize_ip(peer_ip)
+    port_tok = f":{int(peer_port)}"
+    lines = text.splitlines()
+    matched: list[str] = []
+    i = 0
+    while i < len(lines):
+        hdr = lines[i]
+        if hdr and not hdr[0].isspace():
+            details: list[str] = []
+            j = i + 1
+            while j < len(lines) and (not lines[j] or lines[j][0].isspace()):
+                part = " ".join(lines[j].split())
+                if part:
+                    details.append(part)
+                j += 1
+            hdr_norm = " ".join(hdr.split())
+            peer_ok = (port_tok in hdr_norm) and (not target_ip or target_ip in hdr_norm)
+            if peer_ok:
+                combo = f"{hdr_norm} | {' '.join(details)}" if details else hdr_norm
+                matched.append(combo)
+            i = j
+        else:
+            i += 1
+    if not matched:
+        return "(no matching socket)"
+    summary = " ; ".join(matched)
+    return summary[:450] + ("..." if len(summary) > 450 else "")
+
+
+async def _log_tcp_diag(tag: str, ip: str, local_port: int, peer_port: int, reason: str, *, wait_sem: bool = False) -> None:
+    global _TCP_DIAG_SEM
+    if _TCP_DIAG_SEM is None:
+        _TCP_DIAG_SEM = asyncio.Semaphore(2)
+    if not wait_sem and _TCP_DIAG_SEM.locked():
+        return
+    try:
+        async with _TCP_DIAG_SEM:
+            proc = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    _SS_BIN, "-tinH", "sport", "=", f":{int(local_port)}", "dport", "=", f":{int(peer_port)}",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=1.0)
+                text = out.decode("utf-8", errors="replace") if out else ""
+                summary = _parse_ss_tin(text, ip, peer_port)
+                log.warning(f"{tag} TCP diag ({reason}) {ip}:{peer_port}: {summary}")
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:
+                        pass
+                raise
+    except asyncio.CancelledError:
+        return
+    except Exception as e:
+        log.debug(f"{tag} TCP diag error ({reason}) {ip}:{peer_port}: {e}")
+
 
 # ─── CONFIG ──────────────────────────────────────────────────────────────────
 
@@ -4070,20 +4147,36 @@ class StreamSession:
             await resp.prepare(request)
         except Exception:
             return resp
+        write_timeout = float(CONFIG.get("client_write_timeout_s", 20.0))
         tr = request.transport
+        peer_ip = ""
+        peer_port = 0
+        local_port = 0
         if tr is not None:
+            try:
+                peer = tr.get_extra_info("peername")
+                local = tr.get_extra_info("sockname")
+                if peer and len(peer) >= 2:
+                    peer_ip = _normalize_ip(str(peer[0]))
+                    peer_port = int(peer[1])
+                if local and len(local) >= 2:
+                    local_port = int(local[1])
+            except Exception:
+                peer_ip, peer_port, local_port = "", 0, 0
             try:
                 import socket as _sock
                 sk = tr.get_extra_info("socket")
                 if sk is not None:
                     sk.setsockopt(_sock.SOL_SOCKET, _sock.SO_KEEPALIVE, 1)
                     if hasattr(_sock, "TCP_USER_TIMEOUT"):
-                        sk.setsockopt(_sock.IPPROTO_TCP, _sock.TCP_USER_TIMEOUT, 20000)
+                        sk.setsockopt(_sock.IPPROTO_TCP, _sock.TCP_USER_TIMEOUT, max(5000, int(write_timeout * 1000)))
             except Exception:
                 pass
         # Байтовая очередь ~20 с при 11 Мбит/с (при переполнении сбрасывает старые куски до PAT)
         q   = _ClientQueue(max_bytes=CONFIG.get("client_queue_max_bytes", 28_000_000))
         ip  = request.remote
+        if not peer_ip and ip:
+            peer_ip = _normalize_ip(str(ip))
         self.kill_ip(ip)
         # Prefill последним 1 GOP от PAT, чтобы при реконнекте не ждать ключевой кадр в реальном времени
         if self._src_type == "ts":
@@ -4091,9 +4184,9 @@ class StreamSession:
                 q.put_nowait(pc)
         entry = (ip, q, tr)
         self._clients.append(entry)
-        write_timeout = float(CONFIG.get("client_write_timeout_s", 20.0))
         log.info(f"{self._tag} Клиент {ip} подключён ({len(self._clients)} всего)")
         idle = 0.0
+        last_diag_at = 0.0
         try:
             while True:
                 try:
@@ -4110,9 +4203,18 @@ class StreamSession:
                         await asyncio.wait_for(resp.write(_TS_NULL * 4), timeout=write_timeout)
                     except asyncio.TimeoutError:
                         log.warning(f"{self._tag} Клиент {ip}: таймаут записи")
-                        if tr is not None:
-                            try: tr.abort()
-                            except Exception: pass
+                        try:
+                            if local_port and peer_port:
+                                await asyncio.wait_for(
+                                    _log_tcp_diag(self._tag, peer_ip, local_port, peer_port, "write_timeout", wait_sem=True),
+                                    timeout=1.5,
+                                )
+                        except Exception:
+                            pass
+                        finally:
+                            if tr is not None:
+                                try: tr.abort()
+                                except Exception: pass
                         break
                     continue
                 if chunk is None: break
@@ -4123,11 +4225,29 @@ class StreamSession:
                     if dt > 1.0:
                         # запись блокировалась: приёмник (приставка/сеть) не успевает читать — это не наш источник
                         log.warning(f"{self._tag} Клиент {ip}: запись заблокирована на {dt:.1f} с (очередь клиента {q.qsize()} кусков)")
+                        if dt > 3.0 and local_port and peer_port:
+                            now_d = time.monotonic()
+                            if now_d - last_diag_at >= 15.0:
+                                last_diag_at = now_d
+                                t = asyncio.create_task(
+                                    _log_tcp_diag(self._tag, peer_ip, local_port, peer_port, f"blocked {dt:.1f}s", wait_sem=False)
+                                )
+                                _TCP_DIAG_TASKS.add(t)
+                                t.add_done_callback(_TCP_DIAG_TASKS.discard)
                 except asyncio.TimeoutError:
                     log.warning(f"{self._tag} Клиент {ip}: таймаут записи")
-                    if tr is not None:
-                        try: tr.abort()
-                        except Exception: pass
+                    try:
+                        if local_port and peer_port:
+                            await asyncio.wait_for(
+                                _log_tcp_diag(self._tag, peer_ip, local_port, peer_port, "write_timeout", wait_sem=True),
+                                timeout=1.5,
+                            )
+                    except Exception:
+                        pass
+                    finally:
+                        if tr is not None:
+                            try: tr.abort()
+                            except Exception: pass
                     break
         except (ConnectionResetError, BrokenPipeError): pass
         except Exception as e: log.debug(f"{self._tag} Клиент {ip}: {e}")

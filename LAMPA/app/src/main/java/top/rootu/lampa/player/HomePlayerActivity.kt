@@ -1141,17 +1141,31 @@ class HomePlayerActivity : Activity() {
         }
         // размер буфера для прямого эфира: 0 — минимальная задержка, иначе N секунд
         val bufSec = intent.getIntExtra("buffer_sec", -1)
-        val loadControl = if (bufSec >= 0) {
-            val ms = bufSec * 1000
-            val minMs = maxOf(ms, if (ms == 0) 1000 else 2000)
-            // Keep maxBuffer close to minBuffer so ExoPlayer reads continuously
-            // instead of closing the TCP window for 8s (causes server write timeouts & freezes).
-            val maxMs = minMs + 1500
+        val loadControl = if (live) {
+            val effBufSec = if (bufSec >= 0) bufSec else 3
+            if (bufSec < 0) android.util.Log.i("HomePlayer", "буфер эфира: fallback 3с (buffer_sec не передан)")
+            val ms = effBufSec * 1000
+            // Быстрый старт и восстановление — строго по настройке bufSec (500..1500ms / 1000..2500ms)
+            val playMs = if (ms == 0) 500 else minOf(ms, 1500)
+            val rebufMs = if (ms == 0) 1000 else minOf(ms, 2500)
+            // Непрерывное чтение live-потока без закрытия TCP-окна на GOP-пачках:
+            // minMs=15s и maxMs=60s гарантируют isLoading=true на всём рабочем диапазоне 2..15с;
+            // реальный буфер при 1x-эфире держится у стартовых значений.
+            val minMs = maxOf(ms, 15_000)
+            val maxMs = maxOf(60_000, minMs)
+            val liveCapBytes = (Runtime.getRuntime().maxMemory() / 6L)
+                .coerceIn(16L * 1024 * 1024, 32L * 1024 * 1024).toInt()
+            android.util.Log.i(
+                "HomePlayer",
+                "буфер эфира: play=${playMs}ms rebuf=${rebufMs}ms min=${minMs}ms max=${maxMs}ms cap=${liveCapBytes / 1048576}MB"
+            )
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(minMs, maxMs, if (ms == 0) 500 else minOf(ms, 1500), if (ms == 0) 1000 else minOf(ms, 2500))
-                .setPrioritizeTimeOverSizeThresholds(true)
+                .setBufferDurationsMs(minMs, maxMs, playMs, rebufMs)
+                .setBackBuffer(0, false)
+                .setTargetBufferBytes(liveCapBytes)
+                .setPrioritizeTimeOverSizeThresholds(false)
                 .build()
-        } else if (!live) {
+        } else {
             // фильмы и серии: запас 40–120 с вперёд, 30 с назад (перемотка назад не качает заново);
             // настройка «буфер фильмов» (extra vod_buf_mb) поднимает лимит по объёму до выбранного, но не выше безопасной доли кучи приложения
             val reqMb = intent.getIntExtra("vod_buf_mb", 0)
@@ -1165,7 +1179,7 @@ class HomePlayerActivity : Activity() {
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .apply { if (big) setTargetBufferBytes(bigBytes.toInt()) }
                 .build()
-        } else DefaultLoadControl.Builder().build()
+        }
 
         // туннельное воспроизведение (кадры идут через аппаратный тракт декодера): популярное лекарство от неровного хода
         // кадров на Amlogic; включается extra "tunnel" (true/false), запоминается в настройках
