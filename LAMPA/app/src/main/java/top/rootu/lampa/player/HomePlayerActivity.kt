@@ -182,6 +182,7 @@ class HomePlayerActivity : Activity() {
     private var liveIndex = 0
     private var liveEpoch = 0
     private var pendingLiveRetry: Runnable? = null
+    private var pendingLiveStall: Runnable? = null
     private val liveRetry = LiveRetryPolicy()
     private var liveItems: List<MediaItem> = emptyList()
     private var decoderRetried = false
@@ -1097,8 +1098,10 @@ class HomePlayerActivity : Activity() {
     private fun setupPlayer(data: Uri) {
         frameGate.onItem(null, null, 0L)
         pendingLiveRetry?.let { ui.removeCallbacks(it); pendingLiveRetry = null }
+        cancelLiveStallWatchdog()
         liveEpoch++
         liveRetry.reset()
+        live = intent.getBooleanExtra("live", false)
         val headers = HashMap<String, String>()
         intent.getStringArrayExtra("headers")?.let { h ->
             var i = 0
@@ -1106,13 +1109,11 @@ class HomePlayerActivity : Activity() {
         }
         val http = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(30_000)
+            .setConnectTimeoutMs(if (live) 8_000 else 15_000)
+            .setReadTimeoutMs(if (live) 10_000 else 30_000)
         headers.remove("User-Agent")?.let { http.setUserAgent(it) }
         if (headers.isNotEmpty()) http.setDefaultRequestProperties(headers)
         val source = http
-
-        live = intent.getBooleanExtra("live", false)
         liftSource = intent.getStringExtra("home_source") == "lift"
         liftDash = liftSource && intent.getStringExtra("home_mime") != MimeTypes.APPLICATION_M3U8
         liftVoiceRep = intent.getStringExtra("lift_voice_rep") ?: ""
@@ -1448,6 +1449,10 @@ class HomePlayerActivity : Activity() {
                     }
                 }
                 updateBufferIndicator(state)
+                if (live) {
+                    if (state == Player.STATE_BUFFERING) scheduleLiveStallWatchdog()
+                    else cancelLiveStallWatchdog()
+                }
                 if (state == Player.STATE_ENDED) {
                     if (capturePilot) {
                         if (captureSeeking || captureInitialFrame || !firstFrameSeen || finished) return
@@ -1768,10 +1773,33 @@ class HomePlayerActivity : Activity() {
      * Live recovery is bound to the selected channel epoch. A retry from an
      * older channel is dropped instead of touching the new channel.
      */
+    private fun cancelLiveStallWatchdog() {
+        pendingLiveStall?.let { ui.removeCallbacks(it); pendingLiveStall = null }
+    }
+
+    private fun scheduleLiveStallWatchdog() {
+        if (!live || finished || !::player.isInitialized || pendingLiveRetry != null) return
+        if (pendingLiveStall != null) return
+        val epoch = liveEpoch
+        val index = liveIndex
+        val run = Runnable {
+            pendingLiveStall = null
+            if (!live || finished || epoch != liveEpoch || index != liveIndex || !::player.isInitialized) return@Runnable
+            if (pendingLiveRetry != null) return@Runnable
+            if (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING) {
+                DLog.log("w", "live_stall_watchdog", liveKey(index), "buffer=${player.totalBufferedDuration}")
+                scheduleLiveRetry("stall")
+            }
+        }
+        pendingLiveStall = run
+        ui.postDelayed(run, 7_000L)
+    }
+
     private fun scheduleLiveRetry(reason: String) {
         if (!live || finished || !::player.isInitialized) return
         val epoch = liveEpoch
         val index = liveIndex
+        cancelLiveStallWatchdog()
         pendingLiveRetry?.let { ui.removeCallbacks(it); pendingLiveRetry = null }
         val delay = liveRetry.nextDelay()
         if (delay == null) {
@@ -1802,6 +1830,7 @@ class HomePlayerActivity : Activity() {
         if (!live || !::player.isInitialized || index !in chUris.indices) return
         liveEpoch++
         liveRetry.reset()
+        cancelLiveStallWatchdog()
         pendingLiveRetry?.let { ui.removeCallbacks(it); pendingLiveRetry = null }
         liveIndex = index
         forcedIdx = -1; forcedOrig = null; forcedSrc = -1
